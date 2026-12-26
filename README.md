@@ -23,7 +23,7 @@
   <img src="docs/showcase/workbench.webp" width="100%" alt="星图笔记的 Mac 工作区。左侧切换项目，中间的 ChatGPT 已收到 Claude 和 DeepSeek 两份改动，右侧等待审阅三个文件。">
 </picture>
 
-<p align="center"><sub>macOS 工作区 · <a href="docs/showcase/crew.webp">协作中</a> · <a href="docs/showcase/workbench.webp">浅色</a> · <a href="docs/showcase/workbench-dark.webp">深色</a></sub></p>
+<p align="center"><sub><a href="docs/showcase/crew.webp">协作中</a> · <a href="docs/showcase/workbench.webp">浅色</a> · <a href="docs/showcase/workbench-dark.webp">深色</a> · <a href="https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip">下载离线导览 ↓</a></sub></p>
 
 **Liny 是一个开源的多模型编程客户端。** 在 Mac、Windows 或 Linux 上打开一个文件夹，就能问代码、改文件、跑命令。手机连上电脑，可以接着聊、看差异、合并或撤回。局域网里用一台电脑就能开始，无需 NAS。
 
@@ -214,11 +214,13 @@ Mac 按 **⌥⌘A**，Windows / Linux 按 **Ctrl + ,**。选一个你已有的�
 
 Windows 包未签名。两种架构的安装和卸载已在 Wine 验证，原生 Windows 界面仍待真机验证。手机端使用模拟器和实际连接代码测试。详见[各平台验证记录](docs/Verification-2.1.md)。
 
-[全部下载与版本说明][release]　·　[SHA-256 校验值][sums]　·　[源码包][src]　·　[MIT 许可证](LICENSE)
+[全部下载与版本说明][release]　·　[原始附件校验值][sums]　·　[导览包校验值](docs/Verification-2.1.md#离线图文导览)　·　[源码包][src]　·　[MIT 许可证](LICENSE)
 
 ## 不填密钥试一遍
 
-**两个本地练习，任选一个。** 用下面的 Hello 试一遍换模型、合并与撤回。想比较两份修复，打开主分支的[星图笔记练习](docs/Playbook.md)。
+**只用浏览器就能试。** [下载离线图文导览][guide]（4.8 MiB），解压后双击 `Liny.html`，点右上角「星图练习」。打开第三条再返回，切到方案 A 和 B，看看原笔记被删除时会发生什么。页面内的体验不需要安装 Liny 或 Node.js。
+
+**想让 Liny 真的改文件？** 下面的 Hello 演示可以试换模型、合并与撤回。也可以用导览包里的 [星图笔记项目](docs/Playbook.md)，在两个修复方案中选一个。
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/showcase/preview-dark.png">
@@ -305,6 +307,7 @@ npm start
 
 Liny 使用 [MIT 许可证](LICENSE)。第三方运行时、客户端、模型服务与商标遵循各自的条款。
 
+[guide]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip
 [release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.0
 [mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-macOS-arm64.zip
 [win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-setup.exe

@@ -23,7 +23,7 @@
   <img src="docs/showcase/workbench.webp" width="100%" alt="The Mac workspace. Projects are on the left. ChatGPT has collected two patches from Claude and DeepSeek. The right panel shows the resulting three-file diff.">
 </picture>
 
-<p align="center"><sub>Native macOS app　·　<a href="docs/showcase/crew.webp">Agents at work</a>　·　<a href="docs/showcase/workbench.webp">Light</a>　·　<a href="docs/showcase/workbench-dark.webp">Dark</a></sub></p>
+<p align="center"><sub><a href="docs/showcase/crew.webp">Agents at work</a>　·　<a href="docs/showcase/workbench.webp">Light</a>　·　<a href="docs/showcase/workbench-dark.webp">Dark</a> · <a href="https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip">Offline guide ↓</a></sub></p>
 
 **Liny is an open-source desktop client for coding with multiple models.** Open a folder on a Mac, Windows PC or Linux desktop. Ask about the code, edit files and run commands. Pair a phone over your local network to review changes, apply a patch or undo it. A single computer is enough to host the session.
 
@@ -218,11 +218,13 @@ For Debian packages, run `sudo apt install "./liny_2.1.0_$(dpkg --print-architec
 
 Both Ubuntu architectures were tested in containers with a graphical desktop. Both Windows installers were checked under Wine. Native Windows UI testing is still pending. Phone testing used simulators, emulators and the actual transport code. [Test scope](docs/Verification-2.1.md)
 
-[Release notes][release] · [SHA-256 checksums][sums] · [Source archive][src] · [MIT license](LICENSE)
+[Release notes][release] · [Original checksums][sums] · [Guide checksum](docs/Verification-2.1.md#离线图文导览) · [Source archive][src] · [MIT license](LICENSE)
 
 ## Try it without an API key
 
-**Two local exercises.** The recording below shows how to change a file and undo it. To compare two competing fixes, try [Star Notes](docs/Playbook.md#english) from the current source tree.
+**Start with just a browser.** [Download the illustrated guide][guide] (4.8 MiB), extract it and open `Liny.html`. Select **星图练习**. Open the third note and go back. Switch between A and B to see how each handles a deleted note. The embedded exercise works offline without Liny or Node.js.
+
+**Want to edit a real file in Liny?** Follow the Hello recording below, or use the [Star Notes project](docs/Playbook.md#english) included with the guide to test two competing fixes.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/showcase/preview-dark.png">
@@ -310,6 +312,7 @@ See [component contracts](docs/Contracts.md) and the [provider interface](docs/P
 
 Liny is distributed under the [MIT license](LICENSE). Third-party software, services and trademarks retain their own terms.
 
+[guide]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip
 [release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.0
 [mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-macOS-arm64.zip
 [win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-setup.exe

@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 328" width="1280" height="328" role="img" aria-labelledby="name desc">
+  <title id="name">Liny</title>
+  <desc id="desc">多条模型路线分开、交汇，汇入 Liny 的终端光标。</desc>
+  <style>
+    .paper{fill:#f6f2e9}.word{fill:#24221f}.ink{stroke:#24221f}
+    .orange{stroke:#e65e30}.jade{stroke:#21836f}.ochre{stroke:#e99d35}
+    .station{fill:#fffaf0}.track{stroke:#e2dcca}.signal{stroke:#fff5cc;opacity:0}
+    @media(prefers-color-scheme:dark){
+      .paper{fill:#202123}.word{fill:#fff8ed}.ink{stroke:#fff8ed}
+      .orange{stroke:#ff7846}.jade{stroke:#54bfa7}.ochre{stroke:#f1b55a}
+      .station{fill:#242529}.track{stroke:#343537}
+    }
+    @media(prefers-reduced-motion:no-preference){
+      .signal{animation:pass 5.2s cubic-bezier(.28,.2,.3,1) 2;stroke-dasharray:26 1200;stroke-dashoffset:42}
+      .b{animation-delay:.48s}.c{animation-delay:.88s}
+      @keyframes pass{0%{opacity:0;stroke-dashoffset:42}6%,57%{opacity:1}72%,100%{opacity:0;stroke-dashoffset:-806}}
+    }
+  </style>
+  <defs>
+    <clipPath id="field"><rect width="1280" height="328" rx="26"/></clipPath>
+    <linearGradient id="tile" x2=".28" y2="1"><stop stop-color="#f18251"/><stop offset=".56" stop-color="#dc582c"/><stop offset="1" stop-color="#b33e1c"/></linearGradient>
+    <path id="plan" d="M542-16v40q0 35 35 35h138c81 0 82 105 163 105h240"/>
+    <path id="test" d="M555 348v-43q0-39 39-39h84c86 0 93-102 181-102h260"/>
+    <path id="review" d="M791-15v42c0 48 26 77 75 77h39c59 0 55 60 115 60h140"/>
+    <path id="end" d="M1296 61h-72c-65 0-66 103-133 103h-90c-67 0-66 102-133 102h-21q-51 0-51 51v23"/>
+  </defs>
+  <g clip-path="url(#field)">
+    <path class="paper" d="M0 0h1280v328H0z"/>
+    <g class="word">
+      <path d="M73 79h39v108q0 12 13 12h56v35h-61q-47 0-47-46z"/>
+      <path d="M197 118h37v116h-37z"/>
+      <circle cx="215.5" cy="80" r="21" fill="#e65e30"/>
+      <path d="M256 118h35v16q13-20 38-20c29 0 45 19 45 50v70h-37v-64q0-24-20-24-24 0-24 28v60h-37z"/>
+      <path d="M383 118h40l26 73 23-73h38l-47 125c-10 27-23 38-54 38h-13v-31h11c13 0 19-4 23-15l1-3z"/>
+    </g>
+    <g fill="none" stroke-linejoin="round" stroke-linecap="round">
+      <g class="track" stroke-width="2">
+        <path d="M575-9v21q0 17 17 17h120c96 0 108 106 168 106h413M599 350v-35q0-18 18-18h67c103 0 106-104 183-104h431"/>
+        <path d="M823-10v25q0 58 54 58h39c70 0 61 62 115 62M837 348v-21q0-31 31-31c85 0 95-103 143-103"/>
+      </g>
+      <g stroke-width="13">
+        <use xlink:href="#review" class="ink"/>
+        <use xlink:href="#end" class="ochre"/>
+        <use xlink:href="#test" class="jade"/>
+        <use xlink:href="#plan" class="orange"/>
+        <path d="M1140 164h156" class="ink"/>
+        <path d="M1101 164c81 0 85 103 163 103h29" class="jade"/>
+        <path d="M552 164h538" class="orange"/>
+      </g>
+      <g stroke-width="6">
+        <use xlink:href="#plan" class="signal"/>
+        <use xlink:href="#test" class="signal b"/>
+        <use xlink:href="#review" class="signal c"/>
+      </g>
+      <g stroke-width="8" class="station">
+        <circle cx="656" cy="59" r="13" class="orange"/>
+        <circle cx="608" cy="164" r="13" class="orange"/>
+        <circle cx="671" cy="266" r="13" class="jade"/>
+        <circle cx="886" cy="104" r="13" class="ink"/>
+        <circle cx="877" cy="266" r="13" class="ochre"/>
+        <circle cx="844" cy="164" r="20" class="orange"/>
+        <circle cx="1219" cy="164" r="13" class="ink"/>
+      </g>
+      <g class="orange" stroke-width="12"><path d="M535 147l17 17-17 17"/></g>
+      <rect x="1008" y="85" width="158" height="158" rx="38" fill="url(#tile)"/>
+      <path d="M1053 125v53q0 25 25 25h43" stroke="#fff9f0" stroke-width="22.5"/>
+      <path d="M1095 126l27 23-27 23" stroke="#ffe4b0" stroke-width="17"/>
+    </g>
+  </g>
+</svg>

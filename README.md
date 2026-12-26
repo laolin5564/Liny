@@ -1,82 +1,191 @@
-# Liny
+<p align="center">
+  <img src="docs/showcase/liny.svg" width="100%" alt="Liny · 多模型编程客户端">
+</p>
 
-在电脑上用已经登录的官方客户端或自己的模型 API 写代码。可以随时换模型，查看文件差异，合并或撤回修改。离开电脑后，用手机扫码接着聊。
+<h1 align="center">换个模型，接着写。</h1>
 
-**2.1.0** · 中文界面 · [MIT](LICENSE) · [升级和架构说明](docs/Portable-2.1.md)
+<p align="center">
+  在一条对话里用 Claude Code、Codex、Antigravity、Grok 和自己的模型 API。<br>
+  代码在电脑上改，差异在手机上也能看。
+</p>
 
-| 选择平台 | 运行条件 | 使用说明 |
+<p align="center">
+  <strong><a href="#下载安装">下载 Liny 2.1.0</a></strong>　·　<a href="#不填密钥试一遍">本地演示</a>　·　<a href="#接入模型">接入模型</a>　·　<a href="#用手机接着写">手机配对</a>　·　<a href="README.en.md">English</a>
+</p>
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/showcase/preview-dark.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/preview.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/showcase/walkthrough-dark.webp">
+  <img src="docs/showcase/walkthrough.webp" width="100%" alt="在 Ubuntu 的 Liny 中，先问项目里有什么，换模型编辑 hello.txt，查看差异，合并后撤回。">
+</picture>
+
+<p align="center"><sub>Ubuntu 桌面实录 · 本地模拟接口 · <a href="docs/showcase/preview.png">对话截图</a> · <a href="docs/showcase/diff.png">查看差异</a> · <a href="examples/README.md">自己跑一遍</a></sub></p>
+
+假设你正在查一个偶发的重复提交问题。Claude Code 找到了重试逻辑，你想听听 Codex 的意见。点输入框下方的模型名，换成 Codex，直接追问「如果第二次请求先返回呢？」
+
+Liny 会把前面可见的问答带给新模型。想看两种改法，也可以把同一个任务并行交给它们。每个对话有自己的项目副本。发送前关掉自动合并，就可以先对照差异，再决定采用哪一份。
+
+## 下载安装
+
+在一台电脑上安装桌面版就能开始。手机端连接运行中的电脑，局域网里不用配 NAS、域名或服务器。
+
+| 平台 | 下载 2.1.0 | 安装说明 |
 | --- | --- | --- |
-| macOS | Apple Silicon，macOS 14+ | [原生桌面版](docs/Guide.md) · [从源码构建](#macos) |
-| Windows | 64 位 x64 或 ARM64，安装版或免安装版 | [桌面版安装与使用](Desktop/README.md) |
-| Linux | Ubuntu、Debian 的 amd64 或 arm64，另提供 glibc 桌面环境的压缩包 | [桌面版安装与使用](Desktop/README.md) |
-| Android | Android 8.0+，需保持电脑端在线 | [APK 与配对](Android/README.md) · [界面示例](docs/portable/android.png) |
-| iPhone | iOS 17+，需保持电脑端在线 | [构建、签名与配对](iOS/README.md) |
-| 手机浏览器 | 自己部署 HTTPS 中继 | [Node.js 与 Docker](Relay/README.md) |
+| **macOS** | [Apple Silicon][mac] | 14+，社区版临时签名，未公证。[旧版升级](docs/Portable-2.1.md#从旧版升级) |
+| **Windows** | [x64 安装版][win-x] · [ARM64 安装版][win-a] | 也可整包解压 [x64 免安装版][zip-x] 或 [ARM64 免安装版][zip-a] |
+| **Ubuntu / Debian** | [amd64.deb][deb-x] · [arm64.deb][deb-a] | 在下载目录用 `apt` 安装。[桌面指南](Desktop/README.md) |
+| **其他 Linux** | [x64.tar.gz][linux-x] · [ARM64.tar.gz][linux-a] | 需要 glibc 及图形运行库，解压后运行 `./Liny/liny` |
+| **Android** | [APK][apk] | 8.0+，测试签名。[安装与配对](Android/README.md) |
+| **iPhone** | [未签名 IPA][ipa] | iOS 17+，需要自行签名。也可用 [Xcode 部署](iOS/README.md) |
 
-## 第一次使用
+Windows 包未签名。两种架构的安装和卸载已在 Wine 验证，原生 Windows 界面仍待真机验证。手机端使用模拟器和实际连接代码测试。详见[各平台验证记录](docs/Verification-2.1.md)。
 
-1. **连接模型。** 在 Mac 按 **⌥⌘A**，Windows 和 Linux 按 **Ctrl + ,**。打开「模型与智能体」，选择已登录的官方客户端，或添加模型 API。
-2. **开始对话。** 直接输入消息，或按 **⌘O** / **Ctrl + O** 选择项目。点输入框下方的模型名称可以切换模型。选择问答、编辑或开发模式，按回车发送。
-3. **查看改动。** 项目任务在副本中进行，可以先看差异再合并，也可以启用自动合并。开发模式允许运行本机命令，命令可访问当前用户有权访问的文件和网络。
-4. **接上手机。** 在电脑按 **⇧⌘M** / **Ctrl + Shift + M**，选「局域网直连」并开启。在 Android 或 iPhone 的 Liny 中扫描配对码。两端能直接互访就可以连接，无需 NAS、域名或公共服务器。
+[全部下载与版本说明][release]　·　[SHA-256 校验值][sums]　·　[源码包][src]　·　[MIT 许可证](LICENSE)
 
-![Mac 版的模型与智能体设置，使用示例账号](docs/portable/agents.png)
+## 不填密钥试一遍
 
-## 模型来源
+准备好桌面版和 Node.js 22.14+，下载[演示包][demo]并解压。在包含 `examples` 的目录运行下面这条命令，不用安装依赖。
 
-| 已有条件 | 如何设置 |
+```sh
+node examples/demo.mjs
+```
+
+1. 在「模型与智能体」里点「添加模型 API → 自定义模型 API」。提供商 ID 填 `demo`，名称填 `本地演示`。协议选 **OpenAI Chat Completions**，地址填 `http://127.0.0.1:19981/v1`，密钥留空。开启项目工具，获取并选中两个模型，点「创建并启用」。
+2. 打开 **`examples/hello` 文件夹**。选 `demo-chat` 和「问答」，发送 `这个项目里有什么文件？`
+3. 在原对话切到 `demo-code` 和「编辑」，关闭自动合并，发送 `把问候语改成中文。`
+4. 点开文件变更，检查下面这一行。点「合并」后打开 `hello.txt` 看看，再点「撤回」。
+
+```diff
+-Hello
++你好，世界！
+```
+
+示例服务只在本机按固定剧本回复。读取文件、生成差异、合并和撤回都由 Liny 实际执行。用完按 `Ctrl+C` 停止服务。[查看带截图的演示说明](examples/README.md)
+
+## 接入模型
+
+在 Mac 按 <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>A</kbd>，在 Windows 或 Linux 按 <kbd>Ctrl</kbd> <kbd>,</kbd>，打开「模型与智能体」。
+
+| 你已经有 | 在 Liny 里怎么用 |
 | --- | --- |
-| Claude Code、Codex · ChatGPT、Google Antigravity、Grok Build | 点「刷新连接」，确认账号状态后选择「使用」。Claude 默认在本机运行，Mac 版还可以选择 SSH 连接的另一台 Mac。 |
-| DeepSeek API Key | 在「模型 API」里选择 DeepSeek。Mac 另有内置 DeepSeek 入口，保留余额、思考强度等专有功能。 |
-| OpenAI、Anthropic、Google Gemini 或兼容服务 | 点「添加模型 API」，选择预设或「自定义模型 API」。填写接口根地址、协议和密钥，获取目录、搜索并勾选模型，或手填模型 ID。 |
-| Ollama、LM Studio 等本机服务 | 选择对应预设，核对地址和端口。服务无需认证时密钥可留空。对话模型可关闭项目工具。 |
+| Claude Code、ChatGPT 账号登录的 Codex、Google Antigravity、Grok Build | 在官方命令行工具中登录，回到 Liny 点「刷新连接」。选中已登录的客户端。 |
+| DeepSeek、OpenAI、Anthropic 或 Google Gemini 的 API 密钥 | 点「添加模型 API」，选择预设，填入密钥后获取模型。Mac 另有带余额和思考强度的 DeepSeek 入口。 |
+| Ollama、LM Studio 或其他本地服务 | 选择预设，核对端口。服务不要求认证时密钥留空。 |
+| 自己的模型网关 | 填写地址和协议。支持 OpenAI Chat Completions、Anthropic Messages、Gemini generateContent。没有模型目录时可手填模型 ID。 |
 
-官方登录由对应命令行工具或桌面应用提供的命令入口确认。只安装图形应用或能列出模型，不足以确认付费订阅。只有客户端明确返回具体套餐时才显示。Liny 不读取浏览器 Cookie，不导出官方令牌。API 使用单独的密钥和计费方式。详见 [Mac 官方账号](docs/Official-Clients.md)、[Windows 与 Linux 官方账号](Desktop/docs/Official.md)。
+**订阅和 API 分开管理。** Liny 通过官方命令行入口确认登录。只装图形应用时，命令行可能还没登录。套餐信息以客户端明确返回的内容为准。Liny 不读取浏览器 Cookie，不导出官方登录令牌。使用 API 时，费用由相应服务单独计算。
 
-支持 **OpenAI Chat Completions、Anthropic Messages、Gemini generateContent**。每个服务可以单独配置模型目录、默认模型、流式回复和项目工具。参见 [Mac 模型 API](docs/Custom-API.md) 与 [Windows、Linux 模型 API](Desktop/docs/API.md)。
+<details>
+<summary><strong>查看模型设置、客户端发现规则和 API 配置示例</strong></summary>
 
-![Windows 和 Linux 共用的模型设置，截图来自 Ubuntu](docs/portable/desktop-api.png)
+| 平台 | 官方账号 | 自定义服务 |
+| --- | --- | --- |
+| macOS | [识别登录、选择 Claude 所在的 Mac](docs/Official-Clients.md) | [协议、流式回复与工具](docs/Custom-API.md) |
+| Windows / Linux | [登录与命令发现](Desktop/docs/Official.md) | [地址、目录与密钥](Desktop/docs/API.md) |
 
-## 各端能做什么
+![Ubuntu 上的自定义模型设置](docs/portable/desktop-api.png)
 
-- 三种电脑系统都可独立运行本机任务，支持多模型、切换模型续聊、并行对话、项目副本、文件差异、合并与撤回、手机配对。不同电脑的资料库各自独立。
-- Mac 原生版另有远程 Claude、MCP、Bot、协作编排、持续目标、定时任务和系统工具。这些功能的操作见 [Mac 指南](docs/Guide.md)。
-- 手机端使用电脑已配置的模型和项目。保持电脑唤醒并运行 Liny。手机可发消息、续聊、停止任务、看差异和处理合并。团队与审批等功能随电脑端能力显示。跨网络使用或浏览器访问时，可以部署[自己的 HTTPS 中继](Relay/README.md)。
-- 发给模型的内容可包括消息、可见会话历史、所选附件和工具结果。远程 Claude 会将项目副本同步到用户指定的 Mac。Mac 版 API 密钥存入钥匙串。Windows 与 Linux 版使用系统密钥库，系统密钥库不可用时界面会提示本地文件存储方式。详见[凭据与资料库](Desktop/README.md)。
+</details>
 
-## 从源码构建
+## 用手机接着写
 
-### macOS
+<p align="center">
+  <a href="docs/portable/agents.png"><img src="docs/portable/agents.png" width="69%" alt="Mac 版的官方客户端与 API 列表，使用示例账号"></a>
+  <a href="docs/portable/android.png"><img src="docs/portable/android.png" width="28%" alt="Android 模拟器连接桌面端后接续同一条对话"></a>
+</p>
 
-安装 Xcode 命令行工具、Python 3 和 [uv](https://docs.astral.sh/uv/)。首次打包需要 Python 3.14 和 [PyInstaller](tools/build-requirements.txt)。默认查找 Homebrew 的 Python 3.14，也可用 `LINY_PYTHON` 指定解释器，或由 uv 查找和安装。项目操作使用 Git，Claude 工作副本使用 Perl 和 rsync，远程执行需要 SSH。
+<p align="center"><sub>Mac 上管理模型，Android 上接着聊。图中为示例账号与回环消息。</sub></p>
+
+1. 电脑上按 **⇧⌘M** 或 **Ctrl + Shift + M**，选择「局域网直连」，点「开启连接 → 配对新手机」。
+2. 保持配对页打开。用 [Android](Android/README.md) 或 [iPhone](iOS/README.md) 的 Liny 扫码，也可以粘贴完整配对链接。
+3. 从最近对话进入项目，发追问、看进度、停止任务或处理变更。电脑需要保持唤醒并运行 Liny，手机无需再填模型密钥。
+
+两台设备能直接互访就能直连。要跨网络使用或从浏览器打开，下载[中继包][relay]，按[部署说明](Relay/README.md)用 Node.js 或 Docker 运行自己的 HTTPS 中继。
+
+## 让两个模型各改一份
+
+> 返回列表时保留搜索条件。请分别实现两个方案，并补上回归测试。
+
+**Windows 和 Linux** 在新对话里点双人图标「并行对话」，选择不同服务。每一份实现都可以继续追问。想先审后合，发送前取消「自动合并」。
+
+**Mac** 按 **⇧⌘T** 打开「多人协作」，选「方案竞赛」。让几个模型从同一份代码出发，填入验收命令，逐份看测试结果和差异，最后采纳其中一份。[团队流程](docs/TeamWorkflow.md)里还可以安排先做后评、顺序接力和汇总。远程 Mac 上的 Claude、MCP 配置、团队编排和定时任务目前由 Mac 原生版提供。
+
+<details>
+<summary><strong>哪些内容会发送给模型？合并和撤回会动到哪里？</strong></summary>
+
+- 新任务从已保存的项目文件建立副本。默认自动合并无冲突的修改。Mac 可切换到「查看差异后手动合并」。手动模式下，想让下一轮读到这些修改，请先合并。
+- 撤回针对 Liny 合入的文件。开发模式可用当前用户权限运行命令，项目副本不隔离命令对其他文件或网络的访问。合并不会自动提交 Git。详见[合并规则](docs/Merge.md)。
+- 所选服务可能收到消息、可见历史、附件和工具结果。远程 Claude 会收到发往指定 Mac 的工作副本。各台电脑的资料库相互独立。
+- Mac 的 API 密钥存在钥匙串。Windows 和 Linux 优先使用系统加密存储。Linux 缺少可用的系统密钥库时，界面会提示并将密钥明文保存在仅当前用户可读写的文件中。[凭据说明](Desktop/README.md#连接手机和保存资料)
+
+</details>
+
+## 从源码运行
+
+```sh
+git clone https://github.com/laolin5564/Liny.git
+cd Liny
+```
+
+<details>
+<summary><strong>macOS 原生版</strong> · SwiftUI / AppKit / Python</summary>
+
+安装 Xcode 命令行工具、Git、Python 3 和 [uv](https://docs.astral.sh/uv/)。构建脚本查找 Python 3.14 和 PyInstaller。Claude 项目副本还使用 Perl、rsync，远程执行使用 SSH。
 
 ```sh
 ./tools/build.sh "$PWD/.dist/community" community
 open "$PWD/.dist/community/Liny.app"
 ```
 
-社区构建使用临时签名，保留原应用标识，未经过 Apple 公证。旧版本升级、原 SSH 地址与固定签名身份见[迁移说明](docs/Portable-2.1.md)。资料库仍位于 `~/Library/Application Support/MiniCode`。检查 Mac 版可运行 `./tools/check.sh`，需要 Node.js 22+、Perl、Git 和已解锁的桌面会话。
+运行 `./tools/check.sh` 检查客户端和引擎。完整测试需要 Node.js 22+、Git、Perl 和解锁的桌面会话。[Mac 操作指南](docs/Guide.md) · [升级和构建说明](docs/Portable-2.1.md)
 
-### Windows 与 Linux
+</details>
 
-安装 Node.js 22.14+ 和 npm。下列命令在 `Desktop` 目录执行。
+<details>
+<summary><strong>Windows 和 Linux</strong> · Electron / Node.js</summary>
+
+使用 Node.js 22.14+ 和 npm，在仓库根目录运行以下命令。
 
 ```sh
+cd Desktop
 npm ci
 npx --no-install install-electron
 npm start
 ```
 
-运行 `npm test` 和 `npm run test:gui` 验证桌面端。运行 `npm run build` 制作安装包，工具链和分平台命令见[打包指南](Desktop/README.md)。
+使用 `npm test` 检查引擎，`npm run test:gui` 检查图形流程。构建安装包见[打包说明](Desktop/README.md)。
 
-### 手机与中继
+</details>
 
-- [Android](Android/README.md) 使用 JDK 17 和 Android SDK。`./Android/check.sh` 运行离线检查，`./Android/build.sh` 构建测试签名 APK。
-- [iPhone](iOS/README.md) 需要完整 Xcode。`./iOS/check.sh` 运行模拟器检查，`./iOS/package.sh` 生成待签名设备包，安装到真机需要 Apple 签名。
-- [中继与网页](Relay/README.md) 可独立部署，使用 Node.js 22+ 或 Docker。
+<details>
+<summary><strong>手机端和中继</strong> · Android / iOS / HTTPS</summary>
 
-## 开发与分发
+- [Android](Android/README.md) 需要 JDK 17 和 Android SDK。用 `./Android/check.sh` 测试，`./Android/build.sh` 构建。
+- [iPhone](iOS/README.md) 需要完整 Xcode。用 `./iOS/check.sh` 运行模拟器测试，`./iOS/package.sh` 导出待签名设备包。
+- [中继与网页](Relay/README.md) 使用 Node.js 22+ 或 Docker。[手机协议](docs/PhoneProtocol.md)介绍配对、消息和重试。
 
-[组件约定](docs/Contracts.md) · [模型扩展](docs/Provider-2.0.md) · [手机协议](docs/PhoneProtocol.md) · [平台差异与回归检查](docs/Portable-2.1.md)
+</details>
 
-运行 `python3 tools/export_source.py` 生成独立源码包。归档仅包含[清单](tools/source-files.txt)列出的源码、许可证、测试、文档与构建资源。Liny 源码使用 [MIT 许可证](LICENSE)。第三方客户端、模型服务、依赖及商标遵循各自的条款。
+## 参与开发
+
+从[组件约定](docs/Contracts.md)了解代码结构，给模型接入增加能力可先看[提供商接口](docs/Provider-2.0.md)。[报告问题](https://github.com/laolin5564/Liny/issues/new)时请附系统、架构、版本和最小复现步骤，隐去密钥、配对码和私人项目内容。
+
+Liny 使用 [MIT 许可证](LICENSE)。第三方运行时、客户端、模型服务与商标遵循各自的条款。
+
+[release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.0
+[mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-macOS-arm64.zip
+[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-setup.exe
+[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-arm64-setup.exe
+[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-portable.zip
+[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-arm64-portable.zip
+[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/liny_2.1.0_amd64.deb
+[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/liny_2.1.0_arm64.deb
+[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Linux-x64.tar.gz
+[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Linux-arm64.tar.gz
+[apk]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-Android-2.1.0-1-test.apk
+[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-iPhone-2.1.0-8-unsigned.ipa
+[relay]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Relay.zip
+[demo]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Demo.zip
+[sums]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/SHA256SUMS
+[src]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-source.zip

@@ -208,6 +208,7 @@ Mobile/bridge.js
 Mobile/index.html
 Mobile/touch.png
 PRODUCT.md
+README.en.md
 README.md
 Relay/.gitignore
 Relay/README.md
@@ -333,6 +334,7 @@ docs/PhoneProtocol.md
 docs/Portable-2.1.md
 docs/Provider-2.0.md
 docs/TeamWorkflow.md
+docs/Verification-2.1.md
 docs/portable/add.png
 docs/portable/agents.png
 docs/portable/android.png
@@ -341,6 +343,16 @@ docs/portable/desktop-changes.png
 docs/portable/desktop-clients.png
 docs/portable/edit.png
 docs/portable/host.png
+docs/showcase/catalog.png
+docs/showcase/diff.png
+docs/showcase/liny.svg
+docs/showcase/preview-dark.png
+docs/showcase/preview.png
+docs/showcase/walkthrough-dark.webp
+docs/showcase/walkthrough.webp
+examples/README.md
+examples/demo.mjs
+examples/hello/hello.txt
 iOS/Liny.xcodeproj/project.pbxproj
 iOS/Liny.xcodeproj/project.xcworkspace/contents.xcworkspacedata
 iOS/Liny.xcodeproj/xcshareddata/xcschemes/Liny.xcscheme

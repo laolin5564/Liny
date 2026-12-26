@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="#下载安装">下载 Liny 2.1.0</a></strong>　·　<a href="#不填密钥试一遍">本地演示</a>　·　<a href="#接入模型">接入模型</a>　·　<a href="#用手机接着写">手机配对</a>　·　<a href="README.en.md">English</a>
+  <strong><a href="#下载安装">下载 2.1.0</a></strong> · <a href="#不填密钥试一遍">本地演示</a> · <a href="#接入模型">模型</a> · <a href="#用手机接着写">手机</a> · <a href="README.en.md">English</a>
 </p>
 
 <picture>
@@ -20,7 +20,7 @@
   <img src="docs/showcase/walkthrough.webp" width="100%" alt="在 Ubuntu 的 Liny 中，先问项目里有什么，换模型编辑 hello.txt，查看差异，合并后撤回。">
 </picture>
 
-<p align="center"><sub>Ubuntu 桌面实录 · 本地模拟接口 · <a href="docs/showcase/preview.png">对话截图</a> · <a href="docs/showcase/diff.png">查看差异</a> · <a href="examples/README.md">自己跑一遍</a></sub></p>
+<p align="center"><sub>Ubuntu 实录 · 本地模拟接口 · <a href="docs/showcase/preview.png">对话</a> · <a href="docs/showcase/diff.png">差异</a> · <a href="examples/README.md">跟着做</a></sub></p>
 
 假设你正在查一个偶发的重复提交问题。Claude Code 找到了重试逻辑，你想听听 Codex 的意见。点输入框下方的模型名，换成 Codex，直接追问「如果第二次请求先返回呢？」
 
@@ -28,14 +28,14 @@ Liny 会把前面可见的问答带给新模型。想看两种改法，也可以
 
 ## 下载安装
 
-在一台电脑上安装桌面版就能开始。手机端连接运行中的电脑，局域网里不用配 NAS、域名或服务器。
+先装桌面版。常见的 Intel 和 AMD 电脑选 x64，ARM 电脑选 ARM64。手机连接运行中的电脑，局域网里无需 NAS 或域名。
 
 | 平台 | 下载 2.1.0 | 安装说明 |
 | --- | --- | --- |
-| **macOS** | [Apple Silicon][mac] | 14+，社区版临时签名，未公证。[旧版升级](docs/Portable-2.1.md#从旧版升级) |
-| **Windows** | [x64 安装版][win-x] · [ARM64 安装版][win-a] | 也可整包解压 [x64 免安装版][zip-x] 或 [ARM64 免安装版][zip-a] |
-| **Ubuntu / Debian** | [amd64.deb][deb-x] · [arm64.deb][deb-a] | 在下载目录用 `apt` 安装。[桌面指南](Desktop/README.md) |
-| **其他 Linux** | [x64.tar.gz][linux-x] · [ARM64.tar.gz][linux-a] | 需要 glibc 及图形运行库，解压后运行 `./Liny/liny` |
+| **macOS** | [Apple Silicon][mac] | macOS 14+，社区版临时签名，未公证。[旧版升级](docs/Portable-2.1.md#从旧版升级) |
+| **Windows** | [x64][win-x] · [ARM64][win-a] | 免安装版下载 [x64][zip-x] 或 [ARM64][zip-a]，整包解压 |
+| **Ubuntu / Debian** | [amd64][deb-x] · [arm64][deb-a] | deb 包。[用 apt 安装](Desktop/README.md#选择安装包) |
+| **其他 Linux** | [x64][linux-x] · [ARM64][linux-a] | tar.gz 包，需 glibc 和图形运行库。[启动说明](Desktop/README.md#选择安装包) |
 | **Android** | [APK][apk] | 8.0+，测试签名。[安装与配对](Android/README.md) |
 | **iPhone** | [未签名 IPA][ipa] | iOS 17+，需要自行签名。也可用 [Xcode 部署](iOS/README.md) |
 
@@ -54,7 +54,7 @@ node examples/demo.mjs
 1. 在「模型与智能体」里点「添加模型 API → 自定义模型 API」。提供商 ID 填 `demo`，名称填 `本地演示`。协议选 **OpenAI Chat Completions**，地址填 `http://127.0.0.1:19981/v1`，密钥留空。开启项目工具，获取并选中两个模型，点「创建并启用」。
 2. 打开 **`examples/hello` 文件夹**。选 `demo-chat` 和「问答」，发送 `这个项目里有什么文件？`
 3. 在原对话切到 `demo-code` 和「编辑」，关闭自动合并，发送 `把问候语改成中文。`
-4. 点开文件变更，检查下面这一行。点「合并」后打开 `hello.txt` 看看，再点「撤回」。
+4. 点开文件变更，检查这一行修改。点「合并」后打开 `hello.txt` 看看，再点「撤回」。
 
 ```diff
 -Hello
@@ -109,7 +109,7 @@ node examples/demo.mjs
 
 **Windows 和 Linux** 在新对话里点双人图标「并行对话」，选择不同服务。每一份实现都可以继续追问。想先审后合，发送前取消「自动合并」。
 
-**Mac** 按 **⇧⌘T** 打开「多人协作」，选「方案竞赛」。让几个模型从同一份代码出发，填入验收命令，逐份看测试结果和差异，最后采纳其中一份。[团队流程](docs/TeamWorkflow.md)里还可以安排先做后评、顺序接力和汇总。远程 Mac 上的 Claude、MCP 配置、团队编排和定时任务目前由 Mac 原生版提供。
+**Mac** 按 **⇧⌘T** 打开「多人协作」，选「方案竞赛」。填入验收命令，让几个模型从同一份代码出发。逐份看测试结果和差异，最后采纳其中一份。[团队流程](docs/TeamWorkflow.md)里还可以安排先做后评、顺序接力和汇总。远程 Mac 上的 Claude、MCP 配置、团队编排和定时任务目前由 Mac 原生版提供。
 
 <details>
 <summary><strong>哪些内容会发送给模型？合并和撤回会动到哪里？</strong></summary>

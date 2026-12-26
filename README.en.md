@@ -2,7 +2,7 @@
   <img src="docs/showcase/liny.svg" width="100%" alt="Liny · A desktop coding client for multiple models">
 </p>
 
-<h1 align="center">Switch models. Keep the thread.</h1>
+<h1 align="center">Switch models. Keep&nbsp;the&nbsp;thread.</h1>
 
 <p align="center">
   Use Claude Code, Codex, Antigravity, Grok and your own API in one conversation.<br>
@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="#downloads">Download Liny 2.1.0</a></strong> · <a href="#try-it-without-an-api-key">Local demo</a> · <a href="#connect-a-model">Models</a> · <a href="#pair-a-phone">Phone pairing</a> · <a href="README.md">简体中文</a>
+  <strong><a href="#downloads">Download</a></strong> · <a href="#try-it-without-an-api-key">Demo</a> · <a href="#connect-a-model">Models</a> · <a href="#pair-a-phone">Phone</a> · <a href="README.md">中文</a>
 </p>
 
 <picture>
@@ -20,7 +20,7 @@
   <img src="docs/showcase/walkthrough.webp" width="100%" alt="Liny on Ubuntu reads hello.txt, switches models, previews the diff, applies the edit and undoes it.">
 </picture>
 
-<p align="center"><sub>Recorded on Ubuntu with a local scripted API · <a href="docs/showcase/preview.png">Conversation</a> · <a href="docs/showcase/diff.png">Diff</a> · <a href="examples/README.md">Reproduce it</a></sub></p>
+<p align="center"><sub>Ubuntu · Scripted API · <a href="docs/showcase/preview.png">Chat</a> · <a href="docs/showcase/diff.png">Diff</a> · <a href="examples/README.md">Try it</a></sub></p>
 
 You're tracking down an intermittent double submission. Claude Code just found the retry logic. Pick Codex under the message box and ask, “What if the second request finishes first?” Liny carries the visible conversation over to the next model.
 
@@ -35,11 +35,13 @@ Start with one computer. The phone apps connect to that computer over your local
 | Platform | Download 2.1.0 | Notes |
 | --- | --- | --- |
 | **macOS** | [Apple Silicon][mac] | macOS 14+. Ad hoc signature, no notarization. [Upgrading](docs/Portable-2.1.md#从旧版升级) |
-| **Windows** | [x64 installer][win-x] · [ARM64 installer][win-a] | Unsigned. Also available as portable ZIPs for [x64][zip-x] and [ARM64][zip-a]. |
-| **Ubuntu / Debian** | [amd64.deb][deb-x] · [arm64.deb][deb-a] | Run `sudo apt install ./liny_2.1.0_amd64.deb` on x64. Substitute `arm64` on ARM. |
-| **Other Linux** | [x64.tar.gz][linux-x] · [ARM64.tar.gz][linux-a] | Extract and run `./Liny/liny`. Requires glibc, desktop libraries and Chromium sandbox support. |
+| **Windows** | [x64][win-x] · [ARM64][win-a] | Unsigned. Also available as portable ZIPs for [x64][zip-x] and [ARM64][zip-a]. |
+| **Ubuntu / Debian** | [amd64][deb-x] · [arm64][deb-a] | Debian packages. [Install with apt](Desktop/README.md#选择安装包). |
+| **Other Linux** | [x64][linux-x] · [ARM64][linux-a] | Extract the tar.gz archive. Requires glibc, desktop libraries and sandbox support. |
 | **Android** | [APK][apk] | Android 8.0+, test certificate. [Setup](Android/README.md) |
-| **iPhone** | [Unsigned IPA][ipa] | iOS 17+. Sign before installing or [build with Xcode](iOS/README.md). |
+| **iPhone** | [IPA][ipa] | iOS 17+. Unsigned. Sign before installing or [build with Xcode](iOS/README.md). |
+
+For Debian packages, run `sudo apt install "./liny_2.1.0_$(dpkg --print-architecture).deb"` from your download directory. With a Linux archive, extract it and run `./Liny/liny`.
 
 Both Ubuntu architectures were tested in containers with a graphical desktop. Both Windows installers were checked under Wine. Native Windows UI testing is still pending. Phone testing used simulators, emulators and the actual transport code. [Test scope](docs/Verification-2.1.md)
 

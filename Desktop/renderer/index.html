@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Liny</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="ui.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <header><div class="brand"><img src="liny.png" alt="">Liny</div><button data-icon="square-pen" id="new" title="新对话  Ctrl+N"></button></header>
+    <button id="folder" class="nav" data-icon="folder-plus">打开项目<span class="shortcut">Ctrl O</span></button>
+    <div class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索对话" aria-label="搜索对话"></div>
+    <nav id="sessions" aria-label="项目与对话"></nav>
+    <footer>
+      <button class="nav" id="phones" data-icon="smartphone">手机连接<span id="phone-status"></span></button>
+      <button class="nav" id="settings" data-icon="settings-2">模型与设置<span class="shortcut">Ctrl ,</span></button>
+    </footer>
+  </aside>
+  <main>
+    <header id="top">
+      <button id="collapse" title="切换侧栏  Ctrl+B" data-icon="panel-left"></button>
+      <div class="breadcrumb"><button id="location" title="在文件管理器中打开项目"></button><span id="title"></span></div>
+      <button id="changes" data-icon="files" hidden>文件变更</button>
+      <button id="model-settings" title="管理模型" data-icon="sliders-horizontal"></button>
+    </header>
+    <section id="feed">
+      <div id="blank" class="inner">
+        <div class="hero"><img src="liny.png" alt=""><h1>今天想做什么？</h1><p id="caption"></p></div>
+        <div id="shortcuts">
+          <button data-icon="folder-open" id="choose-folder"><strong>打开项目</strong><small>查看代码，编辑文件和运行测试</small></button>
+          <button data-icon="blocks" id="choose-model"><strong>连接模型</strong><small>使用官方客户端或自定义 API</small></button>
+        </div>
+      </div>
+      <div class="inner" id="messages"></div>
+    </section>
+    <div class="bottom inner">
+      <div id="composer">
+        <div id="participants" hidden></div>
+        <textarea id="prompt" rows="2" placeholder="输入消息…  Shift + Enter 换行" aria-label="输入消息"></textarea>
+        <div class="toolbar">
+          <button class="target" id="target" data-icon="box" title="选择智能体和模型"><span id="target-name"></span><i data-icon="chevron-down"></i></button>
+          <select id="mode" title="工作模式" aria-label="工作模式"></select>
+          <label class="check" id="auto-holder" title="有冲突时保留原项目"><input id="auto" type="checkbox">自动合并</label>
+          <div class="spacer"></div>
+          <button id="team" title="并行对话" data-icon="users-round"></button>
+          <button id="stop" title="停止当前任务" data-icon="square" hidden></button>
+          <button id="send" title="发送  Enter" class="primary" data-icon="arrow-up"></button>
+        </div>
+      </div>
+      <div class="subline"><span id="hint"></span><span id="indicator"></span></div>
+    </div>
+  </main>
+  <dialog id="dialog" aria-label="设置">
+    <div class="dialog-body" id="panel"></div>
+  </dialog>
+  <dialog id="subdialog" aria-label="编辑">
+    <div class="dialog-body" id="editor"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

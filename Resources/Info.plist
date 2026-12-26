@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Liny</string>
+<key>CFBundleDisplayName</key><string>Liny</string>
+<key>CFBundleIdentifier</key><string>cn.laolin.minicode</string>
+<key>CFBundleExecutable</key><string>Liny</string>
+<key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+<key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
+<key>CFBundleVersion</key><string>26</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHumanReadableCopyright</key><string>Liny · 多模型开发工作台</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSDocumentsFolderUsageDescription</key><string>读取选择的项目，合并或撤回智能体的改动。</string>
+<key>NSDesktopFolderUsageDescription</key><string>在选择的桌面项目中同步修改并支持撤回。</string>
+<key>NSDownloadsFolderUsageDescription</key><string>读取选择的项目或附件。</string>
+<key>NSLocalNetworkUsageDescription</key><string>通过本地网络与已配对的 iPhone 交换 Liny 任务和回复，或连接你设置的模型和 SSH 主机。</string>
+<key>CFBundleDocumentTypes</key>
+<array><dict>
+<key>CFBundleTypeName</key><string>项目文件夹</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.folder</string></array>
+</dict></array>
+</dict></plist>

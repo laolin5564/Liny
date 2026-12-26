@@ -1,0 +1,274 @@
+import SwiftUI
+
+struct ProjectSessionsView: View {
+    let projectID: String
+    let compose: () -> Void
+    @EnvironmentObject private var store: PhoneStore
+    @State private var scope = ConversationScope.all
+    @State private var query = ""
+
+    var body: some View {
+        Group {
+            if let catalog = store.catalog,
+                let project = store.projectIndex.groups.first(where: { $0.id == projectID })
+            {
+                let matches = project.matching(query: query)
+                let sessions = scope.select(matches)
+                List {
+                    SyncIssueRow()
+                    QuestionLink(projectID: projectID)
+                    if !project.canCompose {
+                        Label("电脑上已找不到这个项目，仍可查看保留的对话。", systemImage: "folder.badge.questionmark")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if project.sessions.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有对话", systemImage: "bubble.left.and.bubble.right")
+                        } description: {
+                            Text("在「\(project.name)」中发起第一个任务。")
+                        } actions: {
+                            Button("新建任务", action: compose).buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("project.firstTask")
+                        }
+                        .listRowSeparator(.hidden)
+                    } else {
+                        ListControls(
+                            query: $query, scope: $scope,
+                            counts: query.isEmpty ? project.counts : ConversationCounts(matches),
+                            prompt: "搜索项目内的对话或智能体")
+                        if sessions.isEmpty { NoMatches(scope: $scope, query: $query) }
+                        ForEach(sessions) { session in
+                            SessionLink(session: session, catalog: catalog)
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable { await store.refresh() }
+                .navigationTitle(project.name)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        PinButton(id: projectID).labelStyle(.iconOnly)
+                    }
+                    if project.canCompose {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("新任务", systemImage: "square.and.pencil", action: compose)
+                                .accessibilityIdentifier("project.compose")
+                        }
+                    }
+                }
+            } else if store.catalog == nil && store.issue.isEmpty {
+                ProgressView("正在同步项目…")
+            } else {
+                ContentUnavailableView {
+                    Label("暂时找不到项目", systemImage: "folder.badge.questionmark")
+                } description: {
+                    Text(store.issue.isEmpty ? "项目可能已在电脑上隐藏或移除。" : store.issue)
+                } actions: {
+                    Button("重新同步") { Task { await store.refresh() } }
+                }
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// Keep search in the list so it survives a round trip through a pushed
+// conversation, including iOS versions that move system search to the bottom.
+struct ListSearch: View {
+    @Binding var query: String
+    let prompt: String
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(prompt, text: $query, prompt: Text(prompt).foregroundColor(.secondary))
+                .focused($editing)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .onSubmit { editing = false }
+                .accessibilityIdentifier("list.search")
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("清除搜索")
+                .accessibilityIdentifier("list.clear")
+            }
+        }
+        .padding(.leading, 12).padding(.trailing, query.isEmpty ? 12 : 0)
+        .frame(minHeight: 44)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .buttonStyle(.plain)
+    }
+}
+
+struct ListControls: View {
+    @Binding var query: String
+    @Binding var scope: ConversationScope
+    let counts: ConversationCounts
+    let prompt: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ListSearch(query: $query, prompt: prompt)
+            if typeSize.isAccessibilitySize {
+                Menu {
+                    picker.pickerStyle(.inline)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "line.3.horizontal.decrease")
+                        Text(scope == .all ? "全部对话" : "\(scope.rawValue) \(counts[scope])")
+                        Spacer()
+                        Image(systemName: "chevron.down").font(.footnote)
+                    }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("filter.menu")
+            } else {
+                picker.pickerStyle(.segmented)
+            }
+        }
+        .listRowSeparator(.hidden)
+    }
+
+    private var picker: some View {
+        Picker("对话筛选", selection: $scope) {
+            ForEach(ConversationScope.allCases, id: \.self) { filter in
+                let count = counts[filter]
+                let showCount = filter != .all && count > 0
+                Text(filter.rawValue + (showCount ? " \(count)" : "")).tag(filter)
+            }
+        }
+    }
+}
+
+struct NoMatches: View {
+    @Binding var scope: ConversationScope
+    @Binding var query: String
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(message, systemImage: query.isEmpty ? "checkmark.circle" : "text.magnifyingglass")
+        } actions: {
+            Button("查看全部") {
+                query = ""
+                scope = .all
+            }
+            .accessibilityIdentifier("filter.reset")
+        }
+        .listRowSeparator(.hidden)
+    }
+
+    private var message: String {
+        if !query.isEmpty { return "没有匹配的结果" }
+        switch scope {
+        case .attention: return "暂无待处理的对话"
+        case .unread: return "没有未读对话"
+        case .active: return "没有进行中的对话"
+        case .all: return "暂无对话"
+        }
+    }
+}
+
+struct SyncIssueRow: View {
+    @EnvironmentObject private var store: PhoneStore
+
+    var body: some View {
+        if !store.issue.isEmpty {
+            Button {
+                Task { await store.refresh() }
+            } label: {
+                HStack {
+                    Label(store.issue, systemImage: "wifi.exclamationmark").foregroundStyle(.secondary)
+                    Spacer()
+                    Text("重试").fixedSize()
+                }
+                .font(.footnote)
+            }
+        }
+    }
+}
+
+struct SessionLink: View {
+    let session: Session
+    let catalog: Catalog
+    @EnvironmentObject private var store: PhoneStore
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        NavigationLink(value: PhoneRoute.session(session.id)) {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .firstTextBaseline) {
+                    if session.unread {
+                        Circle().fill(Color.accentColor).frame(width: 8, height: 8)
+                            .accessibilityLabel("未读")
+                    }
+                    Text(session.displayTitle).font(.headline).foregroundStyle(.primary)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    Spacer(minLength: 4)
+                    if !typeSize.isAccessibilitySize { UpdateTime(timestamp: session.updated) }
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { metadata }.fixedSize()
+                    VStack(alignment: .leading, spacing: 5) { metadata }
+                }
+                if let draft = store.replyDrafts[session.id] {
+                    HStack(spacing: 6) {
+                        Text("草稿").foregroundStyle(.tint)
+                        Text(draft).lineLimit(1)
+                    }
+                    .font(.footnote)
+                }
+                if typeSize.isAccessibilitySize { UpdateTime(timestamp: session.updated) }
+            }
+            .padding(.vertical, 6).padding(.trailing, 4)
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier("session.open." + session.id)
+    }
+
+    @ViewBuilder private var metadata: some View {
+        HStack(spacing: 6) {
+            if !(session.groupID ?? "").isEmpty {
+                Image(systemName: "person.2").accessibilityLabel("协作任务")
+            }
+            AgentIcon(provider: session.provider, model: session.model, size: 16)
+            Text(catalog.name(session.target))
+        }
+        .font(.subheadline).foregroundStyle(.secondary)
+        HStack(spacing: 4) {
+            if session.needsAttention {
+                Image(systemName: "exclamationmark.circle")
+            } else if session.running {
+                Image(systemName: "clock")
+            }
+            Text(session.statusLabel(in: catalog))
+        }
+        .font(.footnote)
+        .foregroundStyle(session.running || session.needsAttention ? Color.accentColor : Color.secondary)
+        if let goal = session.goal {
+            Label(goal.title, systemImage: goal.icon).font(.footnote).foregroundStyle(goal.tint)
+        }
+    }
+
+}
+
+struct UpdateTime: View {
+    let timestamp: Double
+
+    var body: some View {
+        if timestamp > 0 {
+            Text(Date(timeIntervalSince1970: timestamp), format: .relative(presentation: .numeric))
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+        }
+    }
+}

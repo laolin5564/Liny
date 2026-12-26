@@ -1,0 +1,486 @@
+"""One saved project per contest. Test materialized candidates, never a mutable checkout."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from pathlib import Path
+import shutil
+import socket
+import tempfile
+import threading
+import time
+import uuid
+
+import acceptance
+import changes
+import mergekit
+import transport
+
+
+def _member_results(turn, check):
+    """Link to the actual combined check without claiming any separate run."""
+    for card in turn.get("blocks", []):
+        if card.get("kind") != "subagent" or not card.get("memberID"):
+            continue
+        state, merged = check["state"], card.get("mergeState")
+        if merged in {"conflict", "blocked", "error"} or card["state"] != "ok":
+            state, note = "excluded", "未汇入本轮候选，未参与联合验收"
+        elif not card.get("changedPaths"):
+            state, note = "none", "无文件改动，无需单独验收"
+        else:
+            note = {
+                "running": "联合验收中", "interrupted": "联合验收中断",
+                "passed": "联合验收通过", "failed": "联合验收未通过，请查看本轮日志",
+                "cancelled": "联合验收已取消", "error": "未能执行联合验收",
+            }.get(state, "联合验收结果待确认")
+            if check.get("exitCode") is not None:
+                note += f"（退出码 {check['exitCode']}）"
+        card.update(checkID=check["id"], checkState=state, checkDetail=note)
+
+
+def command_for(value) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError("请填写要在每份候选副本中运行的验收命令。")
+    # Preserve quoting, heredocs and intentional line breaks verbatim.
+    return value
+
+
+def _copy_tree(src: Path, dest: Path):
+    def clone(source, output):
+        mergekit._copy(Path(source), Path(output), os.lstat(source).st_mode)
+        return output
+
+    shutil.copytree(src, dest, symlinks=True, copy_function=clone)
+
+
+def _check_baseline(folder, turn):
+    meta = mergekit._load(folder / "contest.json")
+    if not meta or not (folder / "base").is_dir():
+        raise ValueError("本组起始快照不完整，请另开一次竞赛。")
+    if (
+        meta["project"] != turn["project"]
+        or meta["command"] != turn["verificationCommand"]
+    ):
+        raise ValueError("同一组竞赛必须使用同一个项目和同一条验收命令。")
+    if turn.get("teamSnapshot") and meta["digest"] != turn["teamSnapshot"]:
+        raise ValueError("本组起始快照编号与候选记录不符。")
+    return meta
+
+
+def _restore_files(stage: Path, work: Path, *, original: Path | None = None):
+    """Overlay the exact Git blobs we will offer for merge, even after compact().
+
+    If continuing an unpublished change, reconstruct BOTH sides of its diff.
+    A concurrent edit in the user's project must not become the old side of
+    that diff, or a later three-way merge would overwrite it silently.
+    """
+    with mergekit._storage(stage / "integration") as (store, repo):
+        data = mergekit._load(store / "preview.json")
+        if not data or data.get("invalid"):
+            raise ValueError("候选改动尚未完整保存，暂时无法重建。")
+        before, after = (
+            mergekit._entries(store, repo, data[role]) for role in ("old", "new")
+        )
+        for role, ref in (("old", "base"), ("new", "result")):
+            tree = (
+                mergekit._git(
+                    store, "rev-parse", "--verify", f"refs/minicode/{ref}", repo=repo
+                )
+                .stdout.decode()
+                .strip()
+            )
+            if tree != data[role]:
+                raise ValueError("候选文件与已保存的修改记录不符。")
+        # Remove only touched files from the private copy, keeping unrelated
+        # additions. This also handles a file being replaced by a directory.
+        touched = before.keys() | after.keys()
+        for name in sorted(touched, key=lambda n: n.count("/")):
+            path = work / name
+            if not mergekit._safe_parent(work, name):
+                raise ValueError(f"无法重建候选中的路径：{name}")
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+        for name in sorted(touched, key=lambda n: n.count("/"), reverse=True):
+            path = work / name
+            parent = path.parent
+            while parent != work:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+
+        def checkout(target, which, entries):
+            for name in entries:
+                path = target / name
+                if not mergekit._safe_parent(target, name):
+                    raise ValueError(f"无法写入候选中的路径：{name}")
+                if path.exists():
+                    path.rmdir()  # Never erase unrelated new children.
+            mergekit._git(target, "read-tree", data[which], repo=repo)
+            mergekit._git(target, "checkout-index", "--all", repo=repo)
+            if any(not mergekit._safe_file(target, name) for name in entries):
+                raise ValueError("候选包含无法在独立副本中还原的文件。")
+
+        if original is not None:
+            _copy_tree(work, original)
+            checkout(original, "old", before)
+        checkout(work, "new", after)
+
+
+def _verify_merge(stage: Path, turn: dict, work: Path) -> str:
+    """Rehearse the normal Apply operation in a disposable tree and journal."""
+    from copy import deepcopy
+
+    import workflow
+
+    project = Path(turn["project"]).resolve(strict=True)
+    capture = mergekit._load(stage / "capture.json")
+    if capture and (
+        capture["root"] != str(project) or capture["branch"] != turn["branch"]
+    ):
+        raise ValueError("这份改动与原项目或分支不一致。")
+    batches = deepcopy(turn.get("_batches", {}))
+    retry = list(turn.get("_applying", []))
+    info = mergekit.capture(project, work)
+    if info["branch"] != turn["branch"]:
+        raise ValueError(workflow.explain("branch_changed"))
+    # A goal may only need to prove the current project already passes.
+    # There is no integration batch in that case. Verify the independent
+    # snapshot captured above without attempting an empty merge.
+    if turn.get("goal") and not turn["files"]:
+        return transport._tree_digest(work)
+    # Applied batches keep any later local edits. Reverted and unfinished
+    # batches are eligible to reapply, just as in the interactive workflow.
+    candidate = dict(
+        project=str(work),
+        branch=mergekit.branch(work),
+        files=turn["files"],
+        _batches=batches,
+        _applying=retry,
+    )
+    remaining = set(workflow._remaining(candidate))
+    # The regular snapshot omits ignored files, empty directories and unsafe
+    # links. Apply still sees them when deciding whether a path can be written.
+    with mergekit._project_lock(project):
+        blocked = mergekit._invalid_local(project, remaining)
+        if blocked:
+            raise ValueError(
+                "本地路径与本轮改动冲突，未运行验收命令。" + "、".join(sorted(blocked))
+            )
+        touched = {row["path"] for row in candidate["files"]}
+        parents = {str(p) for n in remaining for p in Path(n).parents if p.parts}
+        listing = {}
+        for name in touched | parents:
+            source, target = project / name, work / name
+            if (
+                os.path.lexists(target)
+                or not mergekit._safe_file(project, name)
+                or not mergekit._exact(project, name, listing)
+            ):
+                continue
+            if not mergekit._safe_parent(work, name):
+                raise ValueError(f"验收副本中的路径冲突。{name}")
+            before = mergekit._stamp(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            mergekit._copy(source, target, before.mode)
+            if not mergekit._still_current(source, target, before):
+                raise ValueError(f"准备验收时本地文件有变化。{name}")
+
+    # Never run even read-tree against the original private index. A real
+    # apply or undo may still need every journal entry, including pending ones.
+    original = stage / "integration"
+    if original.is_symlink() or not original.is_dir():
+        raise ValueError("无法读取本轮改动记录。")
+    with tempfile.TemporaryDirectory(prefix="Liny-Merge-") as directory:
+        trial = Path(directory)
+        store = trial / "integration"
+        with mergekit._lock(original, exclusive=False):
+            _copy_tree(original, store)
+        if (
+            turn.get("_localCommand")
+            or batches != turn.get("_batches", {})
+            or retry != turn.get("_applying", [])
+        ):
+            raise ValueError("准备验收时本轮合并状态有变化，请重新验收。")
+        preview = mergekit._load(store / "preview.json")
+        if not preview or preview.get("invalid"):
+            raise ValueError("本轮改动尚未完整保存，暂时无法验收。")
+        refs = (
+            mergekit._git(
+                store,
+                "rev-parse",
+                "refs/minicode/base",
+                "refs/minicode/result",
+                repo=store / "isolated.git",
+            )
+            .stdout.decode()
+            .splitlines()
+        )
+        if refs != [preview["old"], preview["new"]]:
+            raise ValueError("本轮改动与保存的版本不符。")
+        for path in (store / "batches").glob("*/*.json"):
+            if path.name in {"state.json", "pending.json"}:
+                record = mergekit._load(path)
+                if record["root"] != str(project):
+                    raise ValueError("合并记录属于其他项目。")
+                mergekit._save(
+                    path.parent, path.name, dict(record, root=str(work.resolve()))
+                )
+        workflow.apply_changes(trial, candidate, lambda: None)
+        if candidate["conflicts"] or candidate["mergeError"]:
+            paths = "、".join(candidate["conflicts"])
+            raise ValueError(
+                f"合并演练发生冲突，未运行验收命令。{candidate['mergeError']} {paths}".rstrip()
+            )
+    return transport._tree_digest(work)
+
+
+class Checks:
+    def __init__(self, engine):
+        self.engine = engine
+        self.condition = engine.team_changed
+        self.running: dict[str, tuple[str, threading.Event]] = {}
+
+    def _folder(self, turn):
+        return self.engine.root / "Contests" / turn["groupID"]
+
+    def retire_unused(self, deleted):
+        """Detach the shared copy only after the final session leaves the group.
+
+        The caller holds stateLock while deciding membership and renaming. The
+        slower recursive removal runs after releasing the lock.
+        """
+        groups = {t["groupID"] for t in deleted if t.get("teamFlow") == "competition"}
+        if not groups:
+            return []
+        groups.difference_update(t.get("groupID") for t in self.engine.turns.values())
+        root = self.engine.root / "Contests"
+        removed = []
+        for group in groups:
+            folder = root / group
+            if not folder.exists() or root.is_symlink() or folder.is_symlink():
+                continue
+            removed.append(folder.rename(root / (".deleting-" + uuid.uuid4().hex)))
+        return removed
+
+    def capture(self, turn, base):
+        """Publish one immutable baseline atomically, even with concurrent members."""
+        group = self._folder(turn)
+        group.mkdir(mode=0o700, parents=True, exist_ok=True)
+        saved = group / "snapshot"
+        with mergekit._lock(group):
+            if not saved.exists():
+                # Never silently substitute today's project for a missing old baseline.
+                with self.engine.stateLock:
+                    if any(
+                        t.get("groupID") == turn["groupID"] and t.get("teamSnapshot")
+                        for t in self.engine.turns.values()
+                    ):
+                        raise ValueError("本组的原始快照已经丢失，无法按原起点重跑。")
+                with tempfile.TemporaryDirectory(dir=group) as scratch:
+                    tmp = Path(scratch)
+                    info = changes.capture(Path(turn["project"]), tmp / "base")
+                    meta = dict(
+                        project=turn["project"],
+                        command=turn["verificationCommand"],
+                        digest=transport._tree_digest(tmp / "base"),
+                        info=info,
+                    )
+                    mergekit._save(tmp, "contest.json", meta)
+                    tmp.rename(saved)
+            meta = _check_baseline(saved, turn)
+        _copy_tree(saved / "base", base)
+        if transport._tree_digest(base) != meta["digest"]:
+            raise ValueError("竞赛的原始快照发生变化，未使用其他版本替换。")
+        info = meta["info"]
+        mergekit._save(base.parent, "capture.json", dict(info, root=turn["project"]))
+        return info
+
+    def materialize(self, turn, work):
+        stage = self.engine.stage(turn)
+        if turn.get("teamFlow") == "competition":
+            saved = self._folder(turn) / "snapshot"
+            meta = _check_baseline(saved, turn)
+            _copy_tree(saved / "base", work)
+            if transport._tree_digest(work) != meta["digest"]:
+                raise ValueError("已保存的竞赛起点发生变化，无法重建原候选。")
+        else:
+            return _verify_merge(stage, turn, work)
+        if turn["files"]:
+            _restore_files(stage, work)
+        return transport._tree_digest(work)
+
+    def restore(self, turn):
+        rows = turn.get("verifications", [])
+        valid = []
+        for check in rows if isinstance(rows, list) else []:
+            if (
+                isinstance(check, dict)
+                and all(
+                    isinstance(check.get(k), str)
+                    for k in ("id", "command", "state", "source", "host", "output")
+                )
+                and all(
+                    type(check.get(k)) in (int, float) for k in ("started", "ended")
+                )
+                and (
+                    check.get("exitCode") is None
+                    or (
+                        isinstance(check["exitCode"], int)
+                        and not isinstance(check["exitCode"], bool)
+                    )
+                )
+            ):
+                valid.append(check)
+        if valid != rows:
+            # Keep the conversation and the original on disk. Do not accidentally
+            # treat an older green result as the last check after a corrupt write.
+            valid.append(
+                dict(
+                    id=uuid.uuid4().hex,
+                    command="",
+                    state="error",
+                    source="",
+                    host="",
+                    started=0,
+                    ended=0,
+                    exitCode=None,
+                    output="有验收记录损坏，请重新验收。",
+                )
+            )
+            turn["verifications"] = valid
+        changed = False
+        for check in valid:
+            if check["state"] == "running":
+                check.update(
+                    state="interrupted",
+                    ended=time.time(),
+                    output=check.get("output", "")
+                    + "\n验收中断，可重新验收，模型无需重跑。",
+                )
+                changed = True
+        if changed:
+            _member_results(turn, valid[-1])
+            self.engine.save(turn, False)
+
+    def start(self, turn, command, *, automatic=False):
+        command = command_for(command)
+        jid = turn["jid"]
+        with self.condition:
+            if jid in self.running:
+                raise ValueError("这份候选正在验收，结果会在这里更新。")
+            if not automatic and (
+                turn["phase"] != "done"
+                or (not turn["files"] and not turn.get("goal") and turn.get("teamFlow") != "competition")
+            ):
+                raise ValueError("请先取得这份候选的完整改动。")
+            if (
+                self.engine.close.is_set()
+                or turn["sid"] in self.engine.deleted_sessions
+            ):
+                return
+            check = dict(
+                id=uuid.uuid4().hex,
+                command=command,
+                state="running",
+                source="",
+                host=socket.gethostname(),
+                output="",
+                exitCode=None,
+                started=time.time(),
+                ended=0,
+            )
+            stop = threading.Event()
+            self.running[jid] = (check["id"], stop)
+            prior = dict(turn)
+            try:
+                fields = {"verifications": [*turn.get("verifications", []), check]}
+                if any(b.get("memberID") for b in turn.get("blocks", [])):
+                    turn["blocks"] = [dict(b) for b in turn["blocks"]]
+                    _member_results(turn, check)
+                if automatic:
+                    fields["_step"] = "verify"
+                self.engine.update(turn, "verify" if automatic else None, **fields)
+            except Exception:
+                turn.clear()
+                turn.update(prior)
+                self.running.pop(jid, None)
+                self.condition.notify_all()
+                raise
+        if automatic:
+            self._run(turn, check, stop)
+        else:
+            try:
+                self.engine.background(self._run, turn, check, stop)
+            except Exception as exc:
+                with self.condition:
+                    self.running.pop(jid, None)
+                    self.condition.notify_all()
+                    check.update(
+                        state="error", ended=time.time(), output=f"未能启动验收：{exc}"
+                    )
+                    _member_results(turn, check)
+                    self.engine.save(turn)
+
+    def _run(self, turn, check, stop):
+        log = self.engine.stage(turn) / "checks" / check["id"] / "output.log"
+
+        def cancelled():
+            return stop.is_set() or self.engine.close.is_set()
+
+        def progress(output):
+            with self.condition:
+                check["output"] = output
+                self.engine.push(turn)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="Liny-Candidate-") as folder:
+                work = Path(folder) / (Path(turn["project"]).name or "Project")
+                source = self.materialize(turn, work)
+                with self.condition:
+                    check["source"] = source
+                    self.engine.save(turn)
+                result = acceptance.run(
+                    work, check["command"], log, cancelled, progress
+                )
+        except (
+            Exception
+        ) as exc:  # A setup failure is evidence, not a failed implementation turn.
+            result = dict(state="error", exitCode=None, output=f"未能完成验收：{exc}")
+        finally:
+            with self.condition:
+                self.running.pop(turn["jid"], None)
+                self.condition.notify_all()
+                if self.engine.close.is_set():
+                    result = dict(
+                        state="interrupted",
+                        exitCode=None,
+                        output=check["output"] + "\n验收中断，可重新验收。",
+                    )
+                elif stop.is_set() and result["state"] != "cancelled":
+                    result = dict(
+                        state="cancelled",
+                        exitCode=None,
+                        output=result["output"] + "\n命令已取消。",
+                    )
+                check.update(result, ended=time.time())
+                _member_results(turn, check)
+                if not log.exists():
+                    with contextlib.suppress(OSError):
+                        log.parent.mkdir(parents=True, exist_ok=True)
+                        log.write_text(check["output"], encoding="utf-8")
+                self.engine.save(turn)
+
+    def cancel(self, turn, check_id):
+        with self.condition:
+            entry = self.running.get(turn["jid"])
+            if entry and entry[0] == check_id:
+                entry[1].set()
+
+    def shutdown(self):
+        with self.condition:
+            for _, stop in self.running.values():
+                stop.set()
+            self.condition.wait_for(lambda: not self.running)

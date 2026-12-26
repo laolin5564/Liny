@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fefefd" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1d1e20" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Liny">
+  <meta name="referrer" content="no-referrer">
+  <title>Liny</title>
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/bridge.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<div id="shell">
+  <header class="top">
+    <h1 id="brand"><img src="/apple-touch-icon.png" alt="" width="36" height="36">Liny</h1>
+    <button type="button" id="connection" hidden><span class="dot"></span><span id="linkState">连接中</span><span data-icon="down"></span></button>
+    <nav id="navigation" aria-label="对话" hidden>
+      <button type="button" class="icon" id="back" aria-label="返回对话列表" data-icon="left"></button>
+      <div class="heading"><h1 id="subject" class="cut"></h1><div class="meta cut" id="subtitle"></div></div>
+      <button type="button" class="icon accent" id="compose" aria-label="新对话" data-icon="compose"></button>
+    </nav>
+  </header>
+  <div class="notice" id="notice" role="status" hidden>
+    <span id="noticeText"></span><button type="button" id="retry">重试</button>
+  </div>
+  <section id="goalAlerts" role="status" aria-label="目标提醒" hidden></section>
+  <nav id="team" aria-label="团队对话" hidden></nav>
+  <main id="main" tabindex="-1">
+    <section id="welcome" aria-live="polite">
+      <img src="/apple-touch-icon.png" alt="" width="76" height="76">
+      <h2 id="welcomeTitle">正在连接 Liny</h2>
+      <p id="welcomeBody">正在读取电脑上的对话…</p>
+      <button type="button" id="pairRetry" class="primary" hidden>重新连接</button>
+      <noscript>请在浏览器中启用 JavaScript，再打开配对链接。</noscript>
+    </section>
+    <section id="home" hidden>
+      <section id="inbox" aria-label="待处理" hidden>
+        <h2><button type="button" id="toggleQuestions" aria-expanded="true" aria-controls="questions">待处理 <span id="questionCount"></span><span data-icon="down"></span></button></h2>
+        <div id="questions"></div>
+      </section>
+      <div class="section-head">
+        <h2>智能体</h2>
+        <button type="button" id="presets" class="text-action" hidden>团队模板</button>
+        <button type="button" id="parallel" class="text-action"><span data-icon="team"></span>Bot 与并行<span data-icon="right"></span></button>
+      </div>
+      <div id="providers" role="group" aria-label="快速选择智能体"></div>
+      <div id="sessionTools">
+        <div class="section-head">
+          <h2><button type="button" id="recent" aria-pressed="true">最近对话</button></h2>
+          <button type="button" id="running" aria-pressed="false">进行中 <span id="count"></span></button>
+          <button type="button" id="find" class="icon" aria-label="搜索对话" aria-expanded="false" data-icon="search"></button>
+        </div>
+        <div class="search" id="queryField" hidden>
+          <span data-icon="search"></span>
+          <input type="search" id="query" placeholder="搜索对话、智能体或项目" aria-label="搜索对话、智能体或项目" autocomplete="off">
+          <button type="button" id="clear">取消</button>
+        </div>
+      </div>
+      <div id="sessions"></div>
+      <p class="empty" id="noResults" hidden></p>
+    </section>
+    <section id="thread" aria-label="对话内容" hidden>
+      <button type="button" id="journal" class="text-action" hidden>查看会话进展</button>
+      <p class="empty" id="loading"></p>
+      <div id="turns"></div>
+    </section>
+  </main>
+  <footer id="dock" hidden>
+    <button type="button" class="icon" id="latest" aria-label="跳到最新消息" data-icon="bottom" hidden></button>
+    <div id="progress" hidden></div>
+    <div id="dispatch" hidden></div>
+    <div id="targetNotice" role="status" hidden></div>
+    <form id="composer">
+      <div class="context">
+        <button type="button" id="project"><span data-icon="folder"></span><span class="cut" id="folder"></span><span data-icon="down" id="folderArrow"></span></button>
+        <button type="button" id="settings"><span class="cut" id="mode"></span><span data-icon="sliders"></span></button>
+      </div>
+      <div id="extras" role="group" aria-label="目标、引用与协作" hidden>
+        <button type="button" id="goalOption" aria-pressed="false">目标</button>
+        <button type="button" id="refsOption" aria-pressed="false">引用会话</button>
+        <button type="button" id="crewOption" aria-pressed="false">邀请协作</button>
+      </div>
+      <div class="entry">
+        <textarea rows="1" id="prompt" aria-label="任务或消息" autocapitalize="sentences" enterkeyhint="enter" placeholder="布置新任务…"></textarea>
+        <div class="controls">
+          <button type="button" id="target"><span id="agentIcon"></span><span class="cut" id="targetText"></span><span data-icon="down"></span></button>
+          <button type="submit" id="send" aria-label="发送任务" disabled><span data-icon="send"></span></button>
+        </div>
+      </div>
+    </form>
+  </footer>
+  <div id="toast" role="status" hidden></div>
+</div>
+<div id="shade" aria-hidden="true" hidden></div>
+<dialog id="sheet" role="dialog" aria-modal="true" aria-labelledby="panelTitle">
+  <header>
+    <button type="button" id="panelBack" class="icon" data-icon="left" aria-label="返回" hidden></button>
+    <h2 class="cut" id="panelTitle"></h2>
+    <button type="button" id="close" class="text-action">完成</button>
+  </header>
+  <div id="panel"></div>
+  <div id="panelMessage" role="status" hidden></div>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,25 @@
+services:
+  link:
+    image: node:22-alpine
+    user: node
+    command: ["node", "/site/Relay/server.mjs"]
+    init: true
+    read_only: true
+    restart: unless-stopped
+    volumes:
+      - ./server.mjs:/site/Relay/server.mjs:ro
+      - ../Mobile:/site/Mobile:ro
+      - ./private:/config:ro
+    ports:
+      - "127.0.0.1:${LINY_RELAY_PORT:-19027}:8080"
+    environment:
+      BIND: 0.0.0.0
+      MINICODE_DIGEST: /config/host.sha256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

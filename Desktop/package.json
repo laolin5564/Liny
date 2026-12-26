@@ -1,0 +1,32 @@
+{
+  "name": "liny",
+  "productName": "Liny",
+  "version": "2.1.0",
+  "description": "在本机项目中与多种官方客户端和自定义模型协作",
+  "author": "Liny contributors",
+  "license": "MIT",
+  "private": true,
+  "main": "main.cjs",
+  "engines": {
+    "node": ">=22.14"
+  },
+  "scripts": {
+    "start": "npm run ui && electron .",
+    "ui": "node pack/bundle.cjs --ui",
+    "test": "node --test test/*.test.cjs",
+    "test:gui": "npm run ui && electron test/gui.cjs",
+    "build": "node pack/bundle.cjs && python3 pack/package.py"
+  },
+  "dependencies": {
+    "diff": "10.0.1",
+    "qrcode": "1.5.4"
+  },
+  "devDependencies": {
+    "dompurify": "3.5.2",
+    "electron": "45.8.2",
+    "esbuild": "0.28.2",
+    "lucide": "1.96.0",
+    "marked": "18.4.4",
+    "resedit": "3.1.1"
+  }
+}

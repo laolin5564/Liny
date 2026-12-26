@@ -1,0 +1,585 @@
+"""Run real controller and worker scripts locally against an isolated fake CLI.
+
+No SSH or real launchd bootstrap. Job labels and all filesystem paths refer
+only to this run's fixtures. Only the read-only service lookup could run.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Backend"))
+import transport as t
+
+FAKE_CLI = r"""#!/usr/bin/perl
+use strict;
+use warnings;
+use JSON::PP;
+use Cwd qw(getcwd);
+if ($ARGV[0] eq '--version') { print "2.1.123 test fixture\n"; exit 0; }
+if ($ARGV[0] eq 'auth') {
+    die if grep { exists $ENV{$_} } qw(ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN);
+    if ($ENV{MOCK_LOGOUT}) { print '{"loggedIn":false}'; exit 1; }
+    if ($ENV{MOCK_BROKEN}) { print 'FAKE_AUTH_MARKER'; exit 1; }
+    print encode_json({loggedIn=>JSON::PP::true,authMethod=>($ENV{MOCK_METHOD}//'claude.ai'),
+    apiProvider=>$ENV{MOCK_PROVIDER},subscriptionType=>($ENV{MOCK_PLAN}//'max'),
+    secret=>'FAKE_AUTH_MARKER'});
+    exit 0;
+}
+if (grep { $_ eq '--no-session-persistence' } @ARGV) {
+    my $request=decode_json(scalar <STDIN>);
+    open my $probe,'>',"$ENV{HOME}/initialize" or die;
+    print {$probe} encode_json({argv=>\@ARGV,control=>$request});
+    close $probe;
+    my $mode=$ENV{MOCK_MENU}//'ok';
+    print STDERR "FAKE_AUTH_MARKER\n";
+    if ($mode eq 'timeout') {sleep(20); exit 1;}
+    if ($mode eq 'unsupported') {exit 1;}
+    if ($mode eq 'broken') {print "{\n";exit 1;}
+    my @rows=(
+        {value=>'default',displayName=>'Default',resolvedModel=>'claude-opus-5-6',
+         supportedEffortLevels=>[qw(low high max low SECRET)]},
+        {value=>'fable',resolvedModel=>'claude-fable-5-2',description=>'FAKE_AUTH_MARKER',
+         supportedEffortLevels=>[qw(low medium high xhigh max)]},
+        {value=>'claude-haiku-4-5-20251001',supportsEffort=>JSON::PP::false},
+        {value=>'unresolved',displayName=>'Fable 5.2'},
+        {value=>'bad input',resolvedModel=>'claude-sonnet-5-6'},
+    );
+    my $body={account=>'FAKE_AUTH_MARKER'};
+    $body->{models}=\@rows if $mode ne 'legacy';
+    print encode_json({type=>'control_response',response=>{
+        request_id=>'other',subtype=>'success',response=>{models=>[]}}}),"\n";
+    print encode_json({type=>'control_response',response=>{
+        request_id=>$request->{request_id},subtype=>'success',response=>$body}}),"\n";
+    if ($mode eq 'quota') {
+        STDOUT->flush();
+        my $q=decode_json(scalar <STDIN>);
+        die unless $q->{type} eq 'control_request' && $q->{request}{subtype} eq 'get_usage'
+            && $q->{request}{skip_behaviors} && !exists($q->{message});
+        print encode_json({type=>'control_response', response=>{
+            request_id=>$q->{request_id}, subtype=>'success', response=>{
+                session=>{value=>'FAKE_AUTH_MARKER'},
+                rate_limits=>{
+                    five_hour=>{utilization=>5,utilization_precise=>4.7,resets_at=>'2026-12-26T08:00:00Z'},
+                    seven_day=>{utilization=>0,resets_at=>undef},
+                    seven_day_sonnet=>undef,
+                    model_scoped=>[{display_name=>'Fable',utilization=>11}],
+                    extra_usage=>{used_credits=>33}
+                }}}}),"\n";
+    }
+    exit 0;
+}
+my $session='';
+for(my $i=0;$i<@ARGV;$i++) {
+    $session=$ARGV[$i+1] if $ARGV[$i] eq '--session-id' || $ARGV[$i] eq '--resume';
+}
+if ($ENV{MOCK_RESERVED} && grep { $_ eq '--session-id' } @ARGV) {
+    my $claimed=$ENV{MOCK_RESERVED} eq 'other' ? 'a-different-session' : $session;
+    if ($ENV{MOCK_RESERVED} eq 'started') {
+        print encode_json({type=>'system',subtype=>'init',session_id=>$session}),"\n";
+    }
+    print STDERR "Session ID $claimed is already in use.\n";
+    exit 1;
+}
+open my $fh,'>>',"$ENV{HOME}/calls" or die;
+my $msg=<STDIN>;
+print {$fh} encode_json({cwd=>getcwd(),argv=>\@ARGV,message=>decode_json($msg)}),"\n";
+close $fh;
+if ($ENV{MOCK_ERROR}) {
+    print STDERR "FAKE_AUTH_MARKER $ENV{MOCK_ERROR}\n";
+    exit 1;
+}
+print encode_json({type=>'system',subtype=>'init',session_id=>$session}),"\n";
+open my $out,'>',"added.txt" or die;
+print {$out} "made by test\n";
+close $out;
+$session='wrong' if $ENV{MOCK_MISMATCH};
+print encode_json({type=>'result',subtype=>'success',session_id=>$session,
+                   result=>'OK',is_error=>JSON::PP::false}),"\n";
+"""
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin" and os.path.exists("/usr/bin/perl"),
+    "macOS desktop toolchain",
+)
+class WorkerTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="minicode-worker ")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.root = self.home / t._REMOTE
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": "/usr/bin:/bin",
+            "MOCK_PROVIDER": "firstParty",
+        }
+        cli = self.home / ".local/bin/claude"
+        cli.parent.mkdir(parents=True)
+        cli.write_text(FAKE_CLI)
+        cli.chmod(0o700)
+        self.sid = uuid.uuid4().hex
+        self.session = self.root / "sessions" / self.sid
+        self.session.mkdir(parents=True)
+        self.key = uuid.uuid4().hex
+        self.cache = self.root / "bases" / self.key
+        self.cache.mkdir(parents=True)
+        self.jid = uuid.uuid4().hex
+        self.job = self.root / "jobs" / self.jid
+        self.options = {
+            "mode": "edit",
+            "model": "sonnet",
+            "effort": "low",
+            "resume": False,
+        }
+        self.message = {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "私密测试指令一\n第二行"}],
+            },
+        }
+        self.no_ssh = patch.object(
+            t, "_ssh", side_effect=AssertionError("offline test")
+        )
+        self.no_ssh.start()
+        self.addCleanup(self.no_ssh.stop)
+
+    def make_job(self, **opts):
+        (self.job / "base").mkdir(parents=True)
+        (self.job / "base" / "input.txt").write_text("data\n")
+        (self.job / "options").write_text(
+            json.dumps(dict(self.options, sid=self.sid) | opts)
+        )
+        (self.job / "message").write_text(
+            json.dumps(self.message, ensure_ascii=False) + "\n"
+        )
+        (self.job / "key").write_text(self.key + "\n")
+
+    def work(self):
+        return subprocess.run(
+            ["/usr/bin/perl", str(t._LIB / "worker.pl"), str(self.job)],
+            cwd=self.job,
+            env=self.env,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+
+    def control(self, action, jid, *args, payload=b""):
+        return subprocess.run(
+            ["/usr/bin/perl", str(t._LIB / "control.pl"), action, jid, *args],
+            cwd=self.home,
+            env=self.env,
+            capture_output=True,
+            timeout=10,
+            input=payload,
+            check=True,
+        ).stdout
+
+    def state(self):
+        return (self.job / "status").read_text().strip()
+
+    def calls(self):
+        return [
+            json.loads(line) for line in (self.home / "calls").read_text().splitlines()
+        ]
+
+    def test_quota_control_reads_only_windows_and_never_sends_a_message(self):
+        self.env["MOCK_MENU"] = "quota"
+        self.make_job(mode="quota")
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.state(), "ok")
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.job / "stream").exists())
+        self.assertNotIn(b"FAKE_AUTH_MARKER", p.stdout + p.stderr)
+        self.assertEqual(
+            json.loads((self.job / "metadata").read_text()),
+            {
+                "windows": [
+                    {
+                        "window": "five_hour",
+                        "used": 4.7,
+                        "reset": "2026-12-26T08:00:00Z",
+                    },
+                    {"window": "seven_day", "used": 0},
+                    {"window": "model:Fable", "used": 11},
+                ]
+            },
+        )
+
+    def test_account_probe_is_non_model_and_discards_auth(self):
+        self.env.update(
+            ANTHROPIC_API_KEY="fixture",
+            ANTHROPIC_BASE_URL="fixture",
+            CLAUDE_CODE_OAUTH_TOKEN="fixture",
+        )
+        self.make_job(mode="health")
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.state(), "ok")
+        self.assertEqual((self.job / "version").read_text().strip(), "2.1.123")
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((self.job / "stream").exists())
+        self.assertNotIn(b"FAKE_AUTH_MARKER", p.stdout + p.stderr)
+        probe = json.loads((self.home / "initialize").read_bytes())
+        control = probe["control"]
+        self.assertEqual(control["type"], "control_request")
+        self.assertEqual(control["request"], {"subtype": "initialize", "hooks": {}})
+        self.assertNotIn("message", control)
+        self.assertIn("--no-session-persistence", probe["argv"])
+        self.assertNotIn("--session-id", probe["argv"])
+        self.assertEqual(probe["argv"][probe["argv"].index("--tools") + 1], "")
+        info = json.loads((self.job / "metadata").read_bytes())
+        self.assertEqual(
+            info,
+            {
+                "plan": "Max",
+                "models": [
+                    {
+                        "id": "claude-opus-5-6",
+                        "alias": "default",
+                        "title": "Opus 5.6",
+                        "efforts": ["low", "high", "max"],
+                    },
+                    {
+                        "id": "claude-fable-5-2",
+                        "alias": "fable",
+                        "title": "Fable 5.2",
+                        "efforts": ["low", "medium", "high", "xhigh", "max"],
+                    },
+                    {
+                        "id": "claude-haiku-4-5-20251001",
+                        "alias": "claude-haiku-4-5-20251001",
+                        "title": "Haiku 4.5",
+                        "efforts": [],
+                    },
+                ],
+            },
+        )
+
+    def test_desktop_cli_discovers_both_layouts_and_compares_versions_numerically(self):
+        # Exercise just the lookup in the worker, stopping before any command
+        # can execute even if there is a real system-wide CLI on the test Mac.
+        script = (t._LIB / "worker.pl").read_text().split("my $cli=find_cli();")[0]
+        self.assertIn("sub desktop_cli", script)
+        script += '\nprint find_cli() // "";\n'
+
+        def find_cli():
+            return subprocess.run(
+                ["/usr/bin/perl", "-"],
+                input=script,
+                text=True,
+                cwd=self.home,
+                env=self.env,
+                capture_output=True,
+                check=True,
+                timeout=3,
+            ).stdout
+
+        desktop = self.home / "Library/Application Support/Claude/claude-code"
+        older = desktop / "2.1.9/claude.app/Contents/MacOS/claude"
+        newer = desktop / "2.1.100/fedcba987654/claude.app/Contents/MacOS/claude"
+        for exe in (older, newer):
+            exe.parent.mkdir(parents=True)
+            exe.write_text("fixture")
+            exe.chmod(0o700)
+        standalone = self.home / ".local/bin/claude"
+        self.assertEqual(find_cli(), str(standalone))
+        standalone.unlink()
+        self.assertEqual(find_cli(), str(newer))
+        newer.chmod(0o600)
+        self.assertEqual(find_cli(), str(older))
+
+    def test_signed_out_and_malformed_auth_are_not_confused(self):
+        for option, reason in (
+            ("MOCK_LOGOUT", "no_login"),
+            ("MOCK_BROKEN", "auth_unavailable"),
+        ):
+            with self.subTest(option=option), patch.dict(self.env, {option: "1"}):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job(mode="health")
+                p = self.work()
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.state(), reason)
+                self.assertFalse((self.home / "initialize").exists())
+                self.assertNotIn(b"FAKE_AUTH_MARKER", p.stdout + p.stderr)
+
+    def test_menu_failure_does_not_block_authenticated_desktop(self):
+        for mode in ("unsupported", "broken", "legacy", "timeout"):
+            with self.subTest(mode=mode):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job(mode="health")
+                self.env.update(MOCK_MENU=mode, MOCK_PLAN="pro")
+                p = self.work()
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(self.state(), "ok")
+                self.assertNotIn(b"FAKE_AUTH_MARKER", p.stdout + p.stderr)
+                self.assertEqual(
+                    json.loads((self.job / "metadata").read_bytes()),
+                    {"plan": "Pro", "models": []},
+                )
+                self.assertFalse((self.home / "calls").exists())
+
+    def test_official_subscription_tiers_apply_to_health_and_execution(self):
+        for plan in ("Pro", "Team", "Enterprise"):
+            with self.subTest(plan=plan):
+                self.env["MOCK_PLAN"] = plan.lower()
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job(mode="health")
+                self.assertEqual(self.work().returncode, 0)
+                metadata = json.loads((self.job / "metadata").read_bytes())
+                self.assertEqual(metadata["plan"], plan)
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job()
+                self.assertEqual(self.work().returncode, 0)
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_refuses_free_missing_and_api_before_menu_or_execution(self):
+        for method, plan, reason in (
+            ("claude.ai", "", "wrong_plan"),
+            ("claude.ai", "free", "wrong_plan"),
+            ("claude.ai", "unknown", "wrong_plan"),
+            ("api_key", "max", "key_auth"),
+            ("api_key_helper", "max", "key_auth"),
+            ("oauth_token", "max", "wrong_auth"),
+        ):
+            self.env.update(MOCK_METHOD=method, MOCK_PLAN=plan)
+            for mode in ("health", "edit"):
+                with self.subTest(method=method, plan=plan, mode=mode):
+                    self.job = self.root / "jobs" / uuid.uuid4().hex
+                    self.make_job(mode=mode)
+                    self.assertNotEqual(self.work().returncode, 0)
+                    self.assertEqual(self.state(), reason)
+                    self.assertFalse((self.job / "metadata").exists())
+                    self.assertFalse((self.home / "initialize").exists())
+                    self.assertFalse((self.home / "calls").exists())
+
+    def test_refuse_wrong_provider_before_model(self):
+        self.make_job()
+        self.env["MOCK_PROVIDER"] = "notFirstParty"
+        self.assertNotEqual(self.work().returncode, 0)
+        self.assertEqual(self.state(), "wrong_provider")
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_session_same_directory_reentry_and_idempotent_worker(self):
+        self.make_job()
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.state(), "ok")
+        self.assertNotEqual(self.work().returncode, 0)
+        self.assertEqual(len(self.calls()), 1)
+        call = self.calls()[0]
+        argv = call["argv"]
+        self.assertNotIn("私密测试指令一", " ".join(argv))
+        self.assertEqual(call["message"], self.message)
+        self.assertEqual(
+            argv[argv.index("--session-id") + 1], str(uuid.UUID(hex=self.sid))
+        )
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep,Edit,Write")
+        self.assertEqual(argv[argv.index("--effort") + 1], "low")
+        self.assertIn("--include-partial-messages", argv)
+        self.assertNotIn("--no-session-persistence", argv)
+        self.assertTrue((self.job / "result" / "added.txt").exists())
+        self.assertFalse((self.cache / "tree" / "added.txt").exists())
+        self.assertTrue((self.cache / "tree" / "input.txt").exists())
+        self.assertFalse((self.session / "current").exists())
+        first = self.job
+        jid = uuid.uuid4().hex
+        self.job = self.root / "jobs" / jid
+        self.make_job(mode="ask", resume=True)
+        (self.job / "base" / "input.txt").write_text("second turn\n")
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        current = self.calls()[-1]
+        self.assertEqual(current["cwd"], call["cwd"])
+        argv = current["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], str(uuid.UUID(hex=self.sid)))
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertEqual((first / "result" / "input.txt").read_text(), "data\n")
+        self.assertEqual(
+            (self.job / "result" / "input.txt").read_text(), "second turn\n"
+        )
+
+    def test_session_lock_blocks_collision(self):
+        self.make_job(mode="agent")
+        with (self.session / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotEqual(self.work().returncode, 0)
+        self.assertEqual(self.state(), "session_busy")
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_agent_bash_and_errors(self):
+        self.make_job(mode="agent")
+        self.env["MOCK_ERROR"] = "No conversation found"
+        p = self.work()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.state(), "session_missing")
+        argv = self.calls()[0]["argv"]
+        self.assertIn("Bash", argv[argv.index("--tools") + 1])
+        self.assertNotIn(
+            b"FAKE_AUTH_MARKER",
+            p.stdout + p.stderr + (self.job / "stream").read_bytes(),
+        )
+
+    def test_session_mismatch_rejected(self):
+        self.make_job()
+        self.env["MOCK_MISMATCH"] = "1"
+        self.assertNotEqual(self.work().returncode, 0)
+        self.assertEqual(self.state(), "session_mismatch")
+        self.assertFalse((self.job / "result").exists())
+
+    def test_cancelled_after_init_before_a_poll_remembers_session(self):
+        self.make_job()
+        init = {
+            "type": "system",
+            "subtype": "init",
+            "session_id": str(uuid.UUID(hex=self.sid)),
+        }
+        (self.job / "stream").write_text(json.dumps(init) + "\n")
+        self.assertEqual(self.control("cancel", self.jid), b"cancelled\n")
+        self.assertEqual((self.session / "native").read_text().strip(), self.sid)
+        self.assertEqual(self.control("cleanup", self.jid), b"removed\n")
+        self.job = self.root / "jobs" / uuid.uuid4().hex
+        self.make_job()
+        self.assertEqual(self.work().returncode, 0)
+        self.assertIn("--resume", self.calls()[0]["argv"])
+
+    def test_pre_init_reserved_session_resumes_once(self):
+        self.make_job()
+        (self.session / "attempted").write_text(uuid.uuid4().hex)
+        self.env["MOCK_RESERVED"] = "own"
+        self.assertEqual(self.work().returncode, 0)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertIn("--resume", self.calls()[0]["argv"])
+
+    def test_no_resume_after_frame_or_for_other_uuid(self):
+        for case in ("started", "other"):
+            with self.subTest(case=case):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job()
+                (self.session / "attempted").write_text(uuid.uuid4().hex)
+                self.env["MOCK_RESERVED"] = case
+                self.assertNotEqual(self.work().returncode, 0)
+                self.assertEqual(self.state(), "session_exists")
+                self.assertFalse((self.home / "calls").exists())
+
+    def test_network_failure_does_not_reissue(self):
+        self.make_job()
+        (self.session / "attempted").write_text(uuid.uuid4().hex)
+        self.env["MOCK_ERROR"] = "connection error"
+        self.assertNotEqual(self.work().returncode, 0)
+        self.assertEqual(self.state(), "network_error")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_pre_cancel_and_duplicate_cleanup_do_not_launch_anything(self):
+        self.assertEqual(self.control("poll", self.jid, "0"), b"missing 0\n")
+        self.assertEqual(self.control("cancel", self.jid), b"cancelled\n")
+        self.assertEqual(self.control("cancel", self.jid), b"cancelled\n")
+        self.assertEqual(
+            self.control("prepare", self.jid, self.sid, uuid.uuid4().hex, self.key),
+            b"cancelled\n",
+        )
+        self.assertEqual(self.control("cleanup", self.jid), b"removed\n")
+        self.assertEqual(self.control("cleanup", self.jid), b"removed\n")
+        self.assertFalse(self.job.exists())
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_identity_matches_on_unicode_modes_binary_and_links(self):
+        self.make_job()
+        tree = self.job / "result"
+        tree.mkdir()
+        (tree / "empty").mkdir()
+        (tree / "dir").mkdir()
+        binary = tree / "dir" / "fá 目录 🍊"
+        binary.write_bytes(bytes(range(256)))
+        binary.chmod(0o755)
+        (tree / "alias").symlink_to(binary.relative_to(tree))
+        (tree / "line\nbreak").write_text("中文\n")
+        (self.job / "status").write_text("ok\n")
+        expected = t._tree_digest(tree)
+        self.assertEqual(self.control("check", self.jid), f"ok {expected}\n".encode())
+
+    def test_double_check_before_publication_and_no_stale_guest_files(self):
+        (self.cache / "tree").mkdir()
+        (self.cache / "tree" / "old").write_text("old")
+        attempt = uuid.uuid4().hex
+        args = (self.jid, self.sid, attempt, self.key)
+        self.assertEqual(self.control("prepare", *args), b"upload\n")
+        staging = self.root / "uploads" / f"{self.jid}-{attempt}" / "base"
+        self.assertTrue((staging / "old").is_file())
+        wrong_digest = "a" * 64
+        payload = t._payload(self.sid, self.message, self.options)
+        self.assertEqual(
+            self.control("start", *args, wrong_digest, payload=payload), b"fresh_copy\n"
+        )
+        self.assertEqual(list(staging.iterdir()), [])
+        self.assertFalse(self.job.exists())
+        self.assertEqual(self.control("abort_upload", self.jid, attempt), b"removed\n")
+        self.assertFalse(staging.exists())
+
+    def test_no_split_jsonl_and_drain_before_terminal(self):
+        self.make_job()
+        (self.job / "status").write_text("ok\n")
+        stream = self.job / "stream"
+        body = (
+            json.dumps(
+                {"type": "assistant", "content": "中文"}, ensure_ascii=False
+            ).encode()
+            + b"\n"
+        )
+        later = b'{"type":"result"}\n'
+        stream.write_bytes(body + later[:3])
+        raw = self.control("poll", self.jid, "0")
+        self.assertEqual(raw, f"ok {len(body)}\n".encode() + body)
+        stream.write_bytes(body + later)
+        self.assertEqual(
+            self.control("poll", self.jid, str(len(body))),
+            f"ok {len(body) + len(later)}\n".encode() + later,
+        )
+        chunk = json.dumps({"text": "x" * (2 * 1024 * 1024)}).encode() + b"\n"
+        stream.write_bytes(chunk + later)
+        start = self.control("poll", self.jid, "0")
+        self.assertTrue(start.startswith(f"running {len(chunk)}\n".encode()))
+        self.assertEqual(
+            self.control("poll", self.jid, str(len(chunk))),
+            f"ok {len(chunk) + len(later)}\n".encode() + later,
+        )
+
+    def test_interrupted_claim_vs_acknowledged_bootstrap(self):
+        self.make_job()
+        (self.job / "dispatched").touch()
+        self.assertEqual(self.control("status", self.jid), b"prepared\n")
+        (self.job / "bootstrapped").touch()
+        self.assertEqual(self.control("status", self.jid), b"interrupted\n")
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_started_worker_is_never_relaunched_after_lost_ack(self):
+        self.make_job()
+        (self.job / "dispatched").touch()
+        (self.job / "started").mkdir()
+        self.assertEqual(self.control("status", self.jid), b"interrupted\n")
+        self.assertEqual(
+            self.control("prepare", self.jid, self.sid, uuid.uuid4().hex, self.key),
+            b"interrupted\n",
+        )
+        self.assertFalse((self.home / "calls").exists())
+
+    def test_scoped_cleanup_preserves_newer_session(self):
+        self.make_job()
+        (self.job / "status").write_text("cancelled\n")
+        (self.session / "workspace").mkdir()
+        (self.session / "current").write_text(uuid.uuid4().hex + "\n")
+        self.assertEqual(self.control("cleanup", self.jid), b"removed\n")
+        self.assertTrue((self.session / "workspace").exists())
+        self.assertFalse(self.job.exists())

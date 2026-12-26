@@ -1,0 +1,11 @@
+<resources>
+    <color name="paper">#1D1E20</color>
+    <color name="ink">#F2F1EF</color>
+    <color name="muted">#C1C1BD</color>
+    <color name="line">#3E3F42</color>
+    <color name="flat">#2B2C2F</color>
+    <color name="accent">#FF996F</color>
+    <color name="badge">#462D24</color>
+    <color name="contrast">#321E15</color>
+    <bool name="light">false</bool>
+</resources>

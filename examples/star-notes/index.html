@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>星图笔记 · 观测手记</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --paper: #101820;
+      --ink: #f5f2ea;
+      --soft: #a1b1be;
+      --line: #b1d0eb22;
+      --copper: #f5bf88;
+      --serif: "Songti SC", STSong, "Noto Serif CJK SC", SimSun, serif;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      height: 100vh;
+      height: 100dvh;
+      display: grid;
+      grid-template-columns: min(42%, 680px) 1fr;
+      color: var(--ink);
+      background: var(--paper);
+      font: 15px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    h1, h2, p { margin: 0; }
+    button, input { font: inherit; color: inherit; background: none; border: 0; padding: 0; }
+    button { cursor: pointer; touch-action: manipulation; }
+    button:focus-visible { outline: 2px solid var(--copper); outline-offset: -2px; }
+    svg { display: block; }
+    .cover {
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+      background: radial-gradient(ellipse at 36% 118%, #d19462 0, #39536a 31%, #142c42 55%, #091421 88%);
+      border-right: 1px solid var(--line);
+    }
+    .brand, .plate {
+      position: absolute;
+      left: 9%;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand { top: max(5%, env(safe-area-inset-top)); }
+    .brand svg { width: 44px; color: var(--copper); }
+    h1 { font: 600 24px/1.4 var(--serif); letter-spacing: .14em; }
+    .eyebrow { color: var(--copper); font: 11px/1.5 Georgia, serif; letter-spacing: .27em; }
+    .sky, .ridge, .chart { z-index: -1; position: absolute; width: 100%; }
+    .sky { height: 100%; }
+    .chart { top: 44%; left: 50%; transform: translate(-50%,-50%); height: 74%; }
+    .ridge { bottom: 0; height: 27%; }
+    .plate { bottom: 6%; font: 600 21px/1.55 var(--serif); letter-spacing: .1em; }
+    .plate::before { content: ""; width: 30px; height: 1px; background: var(--copper); }
+    main {
+      width: min(100%, 820px);
+      justify-self: center;
+      padding: clamp(28px, 6vh, 72px) clamp(28px, 5vw, 72px) 0;
+      min-height: 0;
+      min-width: 0;
+    }
+    #index, #detail { height: 100%; display: flex; flex-direction: column; }
+    .heading, .search, .note, #back, .meta { display: flex; align-items: center; }
+    .heading { justify-content: space-between; margin-bottom: 20px; }
+    h2 { font-size: clamp(22px, 2.2vw, 30px); font-weight: 600; letter-spacing: .04em; }
+    #count { color: var(--soft); font-variant-numeric: tabular-nums; font-size: 14px; }
+    .search {
+      flex: none;
+      border: 1px solid #aac8e23b;
+      border-radius: 12px;
+      background: #b2d1ff09;
+      margin-bottom: 15px;
+      padding: 0 4px 0 16px;
+      gap: 11px;
+    }
+    .search:focus-within { border-color: var(--copper); }
+    .search svg { width: 20px; flex: none; color: var(--soft); }
+    #search { width: 100%; min-width: 0; height: 48px; font-size: 16px; outline: none; }
+    #search::-webkit-search-cancel-button { display: none; }
+    #search::placeholder { color: #92a3b1; }
+    #clear { width: 44px; height: 44px; display: grid; place-items: center; }
+    #list, article { overflow-y: auto; scrollbar-width: thin; scrollbar-color: #acc5d930 transparent; }
+    #list { position: relative; height: 100%; overflow-anchor: none; }
+    #list::after { content: ""; display: block; height: var(--tail, 0); }
+    .note {
+      width: 100%;
+      gap: clamp(14px, 1.6vw, 22px);
+      text-align: left;
+      border-bottom: 1px solid var(--line);
+      padding: 22px 4px;
+    }
+    .note:hover, .note:focus-visible { background: #c3dbf507; }
+    .note:hover strong, #back:hover, .note:hover .arrow { color: var(--copper); }
+    .illustration { width: 46px; flex: none; color: var(--copper); }
+    .copy { flex: 1; min-width: 0; }
+    .copy strong { font-size: 18px; font-weight: 550; letter-spacing: .02em; }
+    .meta { gap: 10px; color: var(--soft); font-size: 13px; margin-top: 7px; }
+    .meta b { font-weight: 500; color: #d2ad84; }
+    .meta span::before { content: "·"; margin-right: 10px; }
+    .arrow { width: 18px; flex: none; color: #7c8e9e; }
+    mark { padding: 1px 3px; margin: 0 -3px; color: #ffcd95; border-radius: 4px; background: #fcba6024; }
+    .empty { color: var(--soft); text-align: center; padding: 66px 0; }
+    #back { gap: 6px; color: var(--soft); min-height: 44px; align-self: flex-start; }
+    #back svg { width: 20px; }
+    article { padding: 38px 0 max(36px, env(safe-area-inset-bottom)); }
+    article .illustration { width: 62px; margin-bottom: 18px; }
+    article .meta { margin: 14px 0 30px; padding-bottom: 26px; border-bottom: 1px solid var(--line); }
+    article p { font: 18px/2 var(--serif); margin: 0 0 1em; color: #d5dfe7; }
+    @media (max-width: 760px), (max-height: 490px) {
+      body { grid-template-columns: 1fr; grid-template-rows: clamp(94px, 15vh, 142px) 1fr; }
+      .cover { border: 0; border-bottom: 1px solid var(--line); }
+      .brand { top: 50%; left: 5vw; transform: translateY(-50%); gap: 9px; }
+      .brand svg { width: 35px; }
+      h1 { font-size: 21px; }
+      .eyebrow { font-size: 10px; }
+      .plate { display: none; }
+      .chart { left: 76%; top: 50%; width: 54%; height: 160%; }
+      .ridge { height: 21%; }
+      main { padding: 19px 5vw 0; }
+      h2 { font-size: 21px; }
+      .heading { margin-bottom: 12px; }
+      .search { margin-bottom: 7px; }
+      #search { height: 44px; }
+      .note { padding: 18px 0; gap: 13px; }
+      .illustration { width: 36px; }
+      .copy strong { font-size: 16px; }
+      .meta { font-size: 12px; margin-top: 5px; gap: 8px; }
+      .meta span::before { margin-right: 8px; }
+      article { padding-top: 18px; }
+    }
+    @media (max-height: 490px) {
+      body { grid-template-rows: 1fr; }
+      .cover, .heading { display: none; }
+      main { padding-top: 8px; }
+      .note { padding: 10px 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="cover">
+    <div class="brand">
+      <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" aria-hidden="true">
+        <circle cx="24" cy="24" r="15"/>
+        <ellipse cx="24" cy="24" rx="23" ry="8" transform="rotate(-36 24 24)"/>
+        <path fill="currentColor" d="M24 4Q25 23 37 24Q25 25 24 44Q23 25 11 24Q23 23 24 4Z"/>
+        <circle cx="38" cy="9" r="2" fill="currentColor"/>
+      </svg>
+      <div><h1>星图笔记</h1><div class="eyebrow">STAR NOTES</div></div>
+    </div>
+    <svg class="sky" id="sky" aria-hidden="true"></svg>
+    <svg class="chart" viewBox="0 0 500 500" aria-hidden="true">
+      <g fill="none" stroke="#bad7f1" stroke-width=".75" opacity=".32">
+        <circle cx="250" cy="250" r="211"/>
+        <circle cx="250" cy="250" r="200"/>
+        <circle cx="250" cy="250" r="145" stroke-dasharray="2 5"/>
+        <circle cx="250" cy="250" r="80" stroke-dasharray="2 5"/>
+        <path d="M39 250H461M250 39V461M109 109L391 391M109 391L391 109" opacity=".5"/>
+        <path d="M43 285Q230 345 450 180M77 130Q211 211 380 85M135 426Q272 446 437 347"/>
+        <g id="ticks"></g>
+      </g>
+      <g fill="#e7c7a1" font-size="12" text-anchor="middle" font-family="Georgia,serif">
+        <text x="250" y="26">N</text><text x="250" y="483">S</text>
+        <text x="22" y="254">E</text><text x="478" y="254">W</text>
+      </g>
+      <path d="M160 166L236 126L316 182L280 226L251 242L220 257ZM220 257L192 355L338 339L280 226M251 242L257 284L265 300M160 166L130 115L146 85M316 182L382 194L396 158L390 137M382 194L396 224L388 250"
+            stroke="#e7bd86" stroke-width="1.25" fill="none"/>
+      <g id="stars"></g>
+    </svg>
+    <svg class="ridge" viewBox="0 0 600 230" preserveAspectRatio="none" aria-hidden="true">
+      <path fill="#203649" d="M0 60L49 80L80 70L151 104L187 91L223 104L301 70L345 86L409 60L466 78L534 41L600 53V230H0Z"/>
+      <path fill="#142433" d="M0 37L60 64L107 70L167 110L220 119L249 138L311 114L340 116L420 87L461 89L556 40L600 5V230H0Z"/>
+      <path fill="#091421" d="M0 84Q164 98 285 176Q390 110 600 64V230H0Z"/>
+      <g id="forest" fill="#091421"></g>
+    </svg>
+    <div class="plate"><div><div class="eyebrow">ORION</div>冬季星图 · 猎户座</div></div>
+  </header>
+  <main>
+    <section id="index" aria-labelledby="heading">
+      <div class="heading"><h2 id="heading">观测手记</h2><span id="count" role="status"></span></div>
+      <div class="search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <circle cx="10.5" cy="10.5" r="7"/><path d="M16 16L21 21"/>
+        </svg>
+        <input id="search" type="search" placeholder="搜索笔记，试试「观星」" aria-label="搜索笔记" autocomplete="off">
+        <button id="clear" aria-label="清空搜索" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M6 6L18 18M6 18L18 6"/></svg>
+        </button>
+      </div>
+      <div id="list" aria-label="笔记列表"></div>
+    </section>
+    <section id="detail" aria-labelledby="detail-title" hidden>
+      <button id="back">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 5L3 12L10 19M3 12H21"/></svg>
+        返回列表
+      </button>
+      <article></article>
+    </section>
+  </main>
+  <script src="./navigation.js"></script>
+  <script>
+    // 所有笔记都在本地。练习只需要修改 navigation.js 里的 restoreList。
+    const notes = [
+      ['moon', '月亮落进水库时', '月相', '12 月 21 日', '松林水库', '天快亮了，月亮贴在西边的松梢上。风停了一小会儿，水里的那个月亮也圆了。', '取景框里原本只有岸上的树。把相机放低，水面就多出一整片天空。'],
+      ['lens', '夜里起雾的镜片', '器材', '12 月 18 日', '南山小屋', '从屋外回来，眼镜和镜头一起起了雾。今晚只好换成纸笔，画下窗外的山脊。', '在背包侧袋放了一块干净的镜布。下次出门前记得带上镜头盖。'],
+      ['geminids', '双子座流星雨，二十一颗', '观星', '12 月 14 日', '北岭山口', '裹着睡袋躺在防潮垫上。每看到一道亮线，就在本子上添一笔。最亮的那颗穿过半个山谷。', '最后数了三遍，二十一颗。旁边的人说他只看见十九颗，有两颗正好落在他倒热茶的时候。'],
+      ['lyra', '暮色里的织女星', '观星', '12 月 10 日', '西溪石桥', '河岸的路灯还没亮，西边先露出一颗白星。拿桥边的柳枝作记号，等到旁边几颗小星也现了身。', '翻回八月的那一页，织女星还在头顶。原来一整个秋天过去了。'],
+      ['orion', '猎户座腰带下的微光', '观星', '12 月 08 日', '星野坡', '沿着猎户座腰带的三颗亮星往下找。有一小团雾，擦过镜片以后还在原处。', '换上双筒镜，雾里浮出几粒白光。我把它们画在纸上，又用指尖把铅笔线轻轻抹开。那团微光终于有点像我看到的样子了。'],
+      ['trail', '沿着木栈道上山', '路线', '11 月 23 日', '北岭山口', '岔路口多了一块木牌。顺着左边的栈道走，越过第二道弯，能看见一整片南边的天空。', '下山时在木桥边听见了溪水。把这段路记在地图背面，留给下次同行的朋友。'],
+      ['cygnus', '天鹅座飞过山脊', '观星', '11 月 09 日', '松风岭', '天鹅座斜在两棵松树中间。车灯扫过来，整片山坡亮了几秒，星星都藏了起来。', '等眼睛重新适应黑暗，最先回来的是尾巴上那颗星。'],
+      ['pleiades', '一小撮蓝白色的星', '观星', '10 月 26 日', '石屋天台', '抬头找到了昴星团。起初只能分清四颗，稍稍把视线挪开，旁边又冒出两颗。', '没带三脚架，把手肘架在栏杆上。双筒镜里一下子铺满了很细很亮的光点。'],
+      ['eclipse', '夜航船上的半轮月', '月相', '09 月 29 日', '湖心码头', '夜航船离岸时，月亮正好挂在桅杆旁。船头每转一次，月光就在甲板上换个方向。', '靠岸以后才发现，拍下来的几张照片里，最清楚的是水面上的碎银。'],
+      ['perseus', '英仙座流星落在窗边', '观星', '08 月 13 日', '南山小屋', '凌晨醒来，把窗帘拉开一道缝。一颗流星正从屋檐边落下，尾迹在眼前停了好一会儿。', '没有来得及拍照。用一条斜线在手绘星图上记下它经过的地方。'],
+      ['milky-way', '银河从芦苇深处升起', '观星', '07 月 19 日', '白鹭滩', '过了午夜，远处村子的灯一盏盏熄了。芦苇荡上方慢慢浮起一道淡白色的光带。', '坐到堤岸上，背后是温热的石头。听着水声，一直等到天边开始发蓝。'],
+      ['dipper', '用北斗给帐篷定向', '观星', '05 月 06 日', '杉林营地', '帐篷的拉链正对北边。躺下时看见北斗七星，半夜再醒来，斗柄已经转了方向。', '新的一页上画了两把勺子。用虚线相连，就能看出这一夜过去了多少。']
+    ].map(([id, title, tag, date, place, ...paragraphs]) => ({ id, title, tag, date, place, paragraphs }));
+
+    const find = selector => document.querySelector(selector);
+    const search = find('#search'), list = find('#list'), clear = find('#clear');
+    const index = find('#index'), detail = find('#detail'), back = find('#back');
+    let saved;
+
+    function matches(query) {
+      const term = query.trim().toLowerCase();
+      return notes.filter(note => [note.title, note.tag, note.date, note.place, ...note.paragraphs]
+        .some(field => field.toLowerCase().includes(term)));
+    }
+
+    function showList(query, anchor = null) {
+      detail.hidden = true;
+      index.hidden = false;
+      search.value = query;
+      clear.hidden = !query;
+      const results = matches(query);
+      find('#count').textContent = results.length + ' 篇';
+      list.replaceChildren();
+      list.style.removeProperty('--tail');
+      for (const note of results) {
+        const row = document.createElement('button');
+        row.className = 'note';
+        row.dataset.id = note.id;
+        row.innerHTML = icon(note) + '<span class="copy"><strong>' + note.title + '</strong>' + metadata(note)
+          + '</span><svg class="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M9 5L16 12L9 19"/></svg>';
+        row.onclick = () => openNote(note);
+        list.append(row);
+      }
+      if (!results.length) list.innerHTML = '<p class="empty">没有找到笔记，换个词试试。</p>';
+
+      // 即便是最后一条，也给它留出滚到列表顶部的空间。
+      const row = list.children[results.findIndex(note => note.id === anchor)];
+      if (row) {
+        const remaining = list.lastElementChild.getBoundingClientRect().bottom - row.getBoundingClientRect().top;
+        list.style.setProperty('--tail', 'max(0px, 100% - ' + remaining + 'px)');
+        row.focus({ preventScroll: true });
+      }
+      list.scrollTop = row ? row.offsetTop : 0;
+    }
+
+    function openNote(note) {
+      saved = { query: search.value, anchor: note.id };
+      index.hidden = true;
+      detail.hidden = false;
+      const article = find('article');
+      article.innerHTML = icon(note) + '<h2 id="detail-title">' + note.title + '</h2>' + metadata(note)
+        + note.paragraphs.map(text => '<p>' + text + '</p>').join('');
+      article.scrollTop = 0;
+      back.focus({ preventScroll: true });
+    }
+
+    back.onclick = () => {
+      const visibleIDs = matches(saved.query).map(note => note.id);
+      const { query, anchor } = window.restoreList(saved, visibleIDs);
+      showList(query, anchor);
+    };
+    search.oninput = () => showList(search.value);
+    clear.onclick = () => { showList(''); search.focus(); };
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && !event.isComposing && !detail.hidden) back.click();
+    });
+
+    function metadata(note) {
+      const tag = search.value.trim() === note.tag ? '<mark>' + note.tag + '</mark>' : note.tag;
+      return '<span class="meta"><b>' + tag + '</b><span>' + note.date + '</span><span>' + note.place + '</span></span>';
+    }
+
+    function icon(note) {
+      const shapes = {
+        月相: 'M31 32A15 15 0 0 1 17 5A18 18 0 1 0 31 32ZM31 7V17M26 12H36M37 19V23M35 21H39',
+        器材: 'M7 21L31 7L37 18L13 32ZM11 19L17 30M27 10L33 20M7 24L3 26L6 31L10 29M22 27V40M14 40L22 27L30 40',
+        路线: 'M2 35L15 14L28 35ZM22 25L30 11L42 35H28M11 21L16 24L19 21M11 6V12M8 9H14',
+        观星: 'M23 4Q24 20 38 21Q24 22 23 38Q22 22 8 21Q22 20 23 4ZM8 5V13M4 9H12M36 30V38M32 34H40',
+        geminids: 'M7 31L26 12M10 37L24 23M4 26L13 17M32 3Q33 12 41 13Q33 14 32 23Q31 14 23 13Q31 12 32 3ZM34 29V37M30 33H38',
+        orion: 'M9 9L19 4L34 12L25 19L20 22L15 25ZM15 25L12 38L36 35L25 19M6 9H12M9 6V12M33 35H39M36 32V38M18 22H22M20 20V24',
+        cygnus: 'M4 24L12 16L22 19L34 22L40 31M26 5L22 19L15 38M18 19H26M22 15V23M23 5H29M26 2V8M12 38H18M15 35V41',
+        pleiades: 'M11 13V21M7 17H15M24 5V11M21 8H27M32 14V22M28 18H36M20 17V29M14 23H26M27 29V37M23 33H31M6 30V34M4 32H8M38 26V30M36 28H40',
+        perseus: 'M4 31L23 12M15 38L32 21M31 7a4 4 0 1 0 1 0ZM11 6V14M7 10H15M35 30V38M31 34H39',
+        'milky-way': 'M4 36Q7 18 22 18T40 6M4 38Q8 26 22 26T40 8M10 5V13M6 9H14M33 30V40M28 35H38M19 34V38M17 36H21',
+        dipper: 'M4 7L12 12L17 19L25 21L37 23L34 34L22 32L25 21M2 7H6M4 5V9M22 21H28M25 18V24M31 34H37M34 31V37'
+      };
+      return '<svg class="illustration" aria-hidden="true" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"><path d="' + (shapes[note.id] || shapes[note.tag]) + '"/></svg>';
+    }
+
+    // 封面插画。固定种子的星空和松林，在每次打开时保持一致。
+    function drawSky() {
+      let seed = 42;
+      const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+      const repeat = (n, draw) => Array.from({ length: n }, (_, i) => draw(i)).join('');
+      find('#sky').innerHTML = repeat(340, () =>
+        `<circle cx="${random()*100}%" cy="${random()*100}%" r="${random()+.35}" fill="#e1eafa" opacity="${random()*.7+.1}"/>`);
+      find('#ticks').innerHTML = repeat(120, i =>
+        `<path d="M250 39v${i%5 ? 4 : 11}" transform="rotate(${i*3} 250 250)"/>`);
+      const stars = [[160,166,5],[236,126,2],[316,182,4],[280,226,3],[251,242,3],[220,257,3],
+        [192,355,3],[338,339,5],[257,284,2],[265,300,1],[130,115,2],[146,85,2],
+        [382,194,2],[396,158,2],[390,137,1],[396,224,2],[388,250,2]];
+      find('#stars').innerHTML = stars.map(([x,y,r]) =>
+        `<g transform="translate(${x} ${y}) scale(${r})" fill="${x === 160 ? '#ffc387' : '#ffefdc'}">
+          <circle r="3.4" opacity=".08"/><circle r="1.7" opacity=".18"/><circle r="1"/>
+          <path d="M0 -5Q.1 0 4 0Q.1 0 0 5Q-.1 0 -4 0Q-.1 0 0 -5"/>
+        </g>`).join('');
+      find('#forest').innerHTML = repeat(140, i => {
+        const x = i*4.4, y = x < 285 ? 85+x*.13+x*x*.0007 : 175-(x-285)*.35;
+        return `<path transform="translate(${x} ${y}) scale(${.2+random()*.8})" d="M0 -49L-6 -28H-3L-10 -12H-6L-13 8H13L6 -12H10L3 -28H6Z"/>`;
+      });
+    }
+    drawSky();
+    showList('');
+  </script>
+</body>
+</html>

@@ -68,6 +68,24 @@ class AgentMergeTest(unittest.TestCase):
     def ok(self, *changed):
         return {"changed": sorted(changed), "conflicts": [], "error": ""}
 
+    def test_private_original_copies_keep_links_modes_and_survive_partial_clone(self):
+        self.write("bin/run").chmod(0o755)
+        (self.original / "alias").symlink_to("bin/run")
+        (self.original / "empty").mkdir()
+        before = tree(self.original)
+
+        def partial(source, dest, flags):
+            self.write("partial", root=Path(os.fsdecode(dest)))
+            return -1
+
+        for clone in (m._clone, None, partial):
+            with self.subTest(clone=clone), patch.object(m, "_clone", clone):
+                a.copy_original(self.original, self.base)
+                self.assertEqual(tree(self.base), before)
+                self.assertFalse((self.base / "bin/run").samefile(self.original / "bin/run"))
+                (self.base / "alias").write_text("modified\n")
+                self.assertEqual(tree(self.original), before)
+
     def test_add_edit_delete_binary_mode_and_same_file(self):
         text = "".join(f"line {n}\n" for n in range(40))
         self.write("common", text)
@@ -140,6 +158,30 @@ class AgentMergeTest(unittest.TestCase):
             },
         )
         self.assertEqual((two / "only-two").read_text(), "two\n")
+
+    def test_only_the_last_good_tree_and_current_candidate_stay_on_disk(self):
+        self.write("common")
+        for i in range(5):
+            result = self.child()
+            self.write(f"own-{i}", "ok", result)
+            if i in (0, 2):
+                self.write("common", f"version {i}\n", result)
+        apply = a._apply
+        counts = []
+
+        def inspect(original, child, candidate, scratch, index, expected):
+            counts.append(len(list(candidate.parent.glob("tree-*"))))
+            self.assertFalse(list(candidate.parent.rglob("merge-*")))
+            self.assertFalse(list(candidate.parent.rglob("check-*")))
+            return apply(original, child, candidate, scratch, index, expected)
+
+        with patch.object(a, "_apply", side_effect=inspect):
+            reports = self.combine()
+        self.assertEqual(counts, [1, 2, 2, 2, 2])
+        self.assertEqual(reports[2]["conflicts"], ["common"])
+        self.assertEqual((self.base / "common").read_text(), "version 0\n")
+        self.assertEqual(sorted(p.name for p in self.base.glob("own-*")),
+                         ["own-0", "own-1", "own-3", "own-4"])
 
     def test_rebuild_ignores_previous_output_and_stale_scratch(self):
         self.write("file")
@@ -251,6 +293,73 @@ class AgentMergeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.combine(self.stage, [])
         self.assertTrue((self.base / "file").exists())
+
+    def test_identical_moves_binary_and_mode_changes_count_only_once(self):
+        self.write("标题.TXT", "case\n")
+        self.write("旧.bin", b"\0move\xff")
+        self.write("执行", "run\n").chmod(0o644)
+        self.write("删除", "gone\n")
+        self.write("图像", b"\0old\xff")
+        for result in (self.child(), self.child()):
+            (result / "标题.TXT").rename(result / "标题.txt")
+            (result / "旧.bin").rename(result / "新.bin")
+            (result / "执行").chmod(0o755)
+            (result / "删除").unlink()
+            stamp = (result.parent / "base" / "图像").stat()
+            image = self.write("图像", b"\0new\xff", result)
+            os.utime(image, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.write("新文件", "new\n", result)
+
+        self.assertEqual(
+            self.combine(),
+            [
+                self.ok(
+                    "标题.TXT", "标题.txt", "旧.bin", "新.bin",
+                    "执行", "删除", "图像", "新文件",
+                ),
+                self.ok(),
+            ],
+        )
+        # Check directory entries, since both spellings can resolve on APFS.
+        self.assertEqual(
+            tree(self.base),
+            {
+                "标题.txt": (False, b"case\n"),
+                "新.bin": (False, b"\0move\xff"),
+                "执行": (True, b"run\n"),
+                "图像": (False, b"\0new\xff"),
+                "新文件": (False, b"new\n"),
+            },
+        )
+
+    def test_containment_in_both_directions_in_one_file_and_order_conflict(self):
+        def body(left, right):
+            return b"start\n" + left + b"one\ntwo\nthree\nfour\nfive\n" + right + b"end\n"
+
+        self.write("mixed", body(b"", b""))
+        self.write("prior", b"start\nend\n")
+        first, second, reversed_order = self.child(), self.child(), self.child()
+        # First contains second at the top, second contains first at the bottom.
+        self.write("mixed", body(b"alpha\nbeta\n", b"gamma\n"), first)
+        self.write("mixed", body(b"beta\n", b"gamma\ndelta\n"), second)
+        self.write("prior", b"start\nalpha\nbeta\nend\n", first)
+        self.write("prior", b"start\nbeta\nend\n", second)
+        self.write("mixed", body(b"beta\nalpha\n", b"gamma\ndelta\n"), reversed_order)
+        self.write("extra", b"extra\n", reversed_order)
+
+        one, two, conflict = self.combine()
+        self.assertEqual(one, self.ok("mixed", "prior"))
+        self.assertEqual(two, self.ok("mixed"))
+        self.assertEqual(conflict["changed"], [])
+        self.assertEqual(conflict["conflicts"], ["mixed"])
+        self.assertTrue(conflict["error"])
+        self.assertEqual(
+            tree(self.base),
+            {
+                "mixed": (False, body(b"alpha\nbeta\n", b"gamma\ndelta\n")),
+                "prior": (False, b"start\nalpha\nbeta\nend\n"),
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -130,6 +130,7 @@ class CompactTests(unittest.TestCase):
             user(f"更正：密钥是 {KEY}，password=abc12345，端口必须是 7。"),
             reply(f"<think>{PRIVATE}</think>\n公开答复"),
             reply(f"<thinking>尚未结束 {PRIVATE}"),
+            reply(f"公开前言\n  <reasoning>中断的推理 {PRIVATE}"),
         ]
         for text in (
             journal.compact(rows, 10000),
@@ -139,11 +140,42 @@ class CompactTests(unittest.TestCase):
                 self.assertNotIn(value, text)
             self.assertIn("端口必须是 7", text)
         self.assertIn("公开答复", journal.compact(rows, 10000))
+        self.assertIn("公开前言", journal.compact(rows, 10000))
         plain = "标签 <think> 只在句中说明，password = get_value() 也保留。"
         self.assertIn(plain, journal.compact([reply(plain)], 1000))
 
 
 class BriefTests(unittest.TestCase):
+    def test_latest_corrections_keep_their_order_and_source(self):
+        same = "更正：请使用最新批准的项目目录作为本次工作的唯一来源。"
+        other = "更正：输出目录跟随项目目录，沿用原有的文件名和格式。"
+        decisions = "必须保留完整输入文件，导出时继续复用现有设置。"
+        corrections = [f"更正：滚动窗口的初始宽度请统一设置为第{n}档。" for n in range(10)]
+        rows = [
+            turn(1, "最初目标"),
+            turn(2, same),
+            turn(3, decisions + same + other),
+            turn(4, "".join(corrections)),
+            turn(5, "最后要求"),
+        ]
+        text = journal.brief(rows)["summary"]
+        self.assertEqual(text.count(same), 1)
+        self.assertIn("第 3 轮 · 用户：" + same, text)
+        self.assertLess(text.index(decisions), text.index(same))
+        self.assertLess(text.index(same), text.index(other))
+        self.assertLess(text.index(corrections[-2]), text.index(corrections[-1]))
+        self.assertNotIn(corrections[0], text)
+
+    def test_same_claim_by_different_providers_keeps_both_sources(self):
+        claim = "尚未运行新增的测试用例，需要检查实际执行结果。"
+        rows = [
+            turn(1, "分别检查", block("text", claim)),
+            turn(2, "再检查", block("text", claim), provider="claude"),
+            turn(3, "汇总", block("text", "已汇总。")),
+        ]
+        text = journal.brief(rows)["summary"]
+        self.assertEqual(text.count(claim), 2)
+
     def test_sources_and_origins_are_distinct(self):
         rows = [
             turn(1, "目标是整理协议。", block("text", "已修改说明文件。")),

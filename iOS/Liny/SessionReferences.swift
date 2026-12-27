@@ -12,7 +12,7 @@ struct ReferenceRows: View {
                 Image(systemName: reference.icon).foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: reference.title).font(.subheadline).lineLimit(2)
-                    Text(reference.kindLabel).font(.caption).foregroundStyle(.secondary)
+                    Text(reference.selectionLabel).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
                 Button {
@@ -34,6 +34,13 @@ struct ReferenceRows: View {
     }
 }
 
+extension SessionReference {
+    fileprivate var selectionLabel: String {
+        guard kind == "session" else { return kindLabel }
+        return jid == nil ? "对话 · 以发送时为准" : "对话 · 已固定截止轮次"
+    }
+}
+
 struct ReferenceChips: View {
     let references: [SessionReference]
     let remove: (SessionReference) -> Void
@@ -45,6 +52,7 @@ struct ReferenceChips: View {
                     HStack(spacing: 6) {
                         Image(systemName: reference.icon).foregroundStyle(.tint)
                         Text(verbatim: reference.title).lineLimit(1).truncationMode(.middle).frame(maxWidth: 190)
+                            .accessibilityValue(reference.selectionLabel)
                         Button {
                             remove(reference)
                         } label: {
@@ -80,13 +88,16 @@ struct SessionReferencePicker: View {
         self.catalog = catalog
         excluded = sid
         self.done = done
-        _chosen = State(initialValue: selection)
+        _chosen = State(initialValue: selection.filter { $0.sid != sid }.map(\.selection))
     }
 
     var body: some View {
         let groups = store.projectIndex.results(
             scope: .all, query: query, pinned: store.pinnedProjects, order: .recent
-        ).rows
+        ).rows.compactMap { group -> ProjectResult? in
+            let sessions = (group.matches ?? group.project.sessions).filter { $0.id != excluded }
+            return sessions.isEmpty ? nil : ProjectResult(project: group.project, matches: sessions)
+        }
         NavigationStack {
             List {
                 ListSearch(query: $query, prompt: "搜索项目、对话或智能体").listRowSeparator(.hidden)
@@ -96,37 +107,49 @@ struct SessionReferencePicker: View {
                     }
                 }
                 ForEach(groups) { group in
-                    let sessions = (group.matches ?? group.project.sessions).filter { $0.id != excluded }
-                    if !sessions.isEmpty {
-                        Section(group.project.name) {
-                            ForEach(sessions) { row($0) }
-                        }
+                    Section(group.project.name) {
+                        ForEach(group.matches ?? []) { row($0) }
                     }
                 }
-                if groups.isEmpty { ContentUnavailableView.search(text: query).listRowSeparator(.hidden) }
+                if groups.isEmpty {
+                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        ContentUnavailableView(
+                            "暂无其他对话", systemImage: "bubble.left.and.bubble.right",
+                            description: Text("有其他对话后，就能在这里引用回答、文件改动或验收记录。")
+                        ).listRowSeparator(.hidden)
+                    } else {
+                        ContentUnavailableView {
+                            Label("没有匹配的其他对话", systemImage: "magnifyingglass")
+                        } actions: {
+                            Button("清除搜索") { query = "" }
+                        }.listRowSeparator(.hidden)
+                    }
+                }
             }
             .listStyle(.plain)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("引用其他对话")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: String.self) { sid in
-                ReferenceSourceView(sid: sid, catalog: catalog, chosen: $chosen)
+                ReferenceSourceView(sid: sid, catalog: catalog, chosen: $chosen).id(sid)
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
-                        done(chosen)
+                        done(chosen.filter { $0.sid != excluded })
                         dismiss()
                     }
                     .accessibilityIdentifier("reference.done")
                 }
             }
         }
+        .onChange(of: excluded) { _, _ in dismiss() }
     }
 
     private func row(_ session: Session) -> some View {
         let reference = session.reference
+        let action = reference.kind == "import" ? "引用导入原文 " : "引用整段对话 "
         // The whole conversation has a fixed cutoff once it is selected from its contents.
         let selected = chosen.contains { $0.sid == session.id && $0.kind == reference.kind }
         let parts = chosen.filter { $0.sid == session.id && $0.kind != reference.kind }.count
@@ -143,7 +166,8 @@ struct SessionReferencePicker: View {
                     .frame(width: 40, height: 44).contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel((selected ? "取消引用 " : "引用整段对话 ") + session.displayTitle)
+            .accessibilityLabel((selected ? "取消引用 " : action) + session.displayTitle)
+            .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("reference.session." + session.id)
             NavigationLink(value: session.id) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -151,6 +175,7 @@ struct SessionReferencePicker: View {
                     HStack(spacing: 6) {
                         AgentIcon(provider: session.provider, model: session.model, size: 14)
                         Text(catalog.name(session.target)).lineLimit(1)
+                        if reference.kind == "import" { Text("导入原文") }
                         if parts > 0 { Text("已选 \(parts) 处内容").foregroundStyle(.tint) }
                         Spacer(minLength: 4)
                         UpdateTime(timestamp: session.updated)
@@ -206,7 +231,11 @@ private struct ReferenceSourceView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: reload) {
             failure = ""
-            do { source = try await store.sources(sid) } catch {
+            do {
+                let result = try await store.sources(sid)
+                guard !Task.isCancelled else { return }
+                source = result
+            } catch {
                 if !Task.isCancelled { failure = error.localizedDescription }
             }
         }
@@ -215,21 +244,45 @@ private struct ReferenceSourceView: View {
         }
     }
 
-    private func whole(_ source: Conversation) -> some View {
-        var reference = source.session.reference
-        if reference.kind == "session" { reference.jid = source.turns.last { !$0.running }?.id }
-        let kind = reference.kind
-        let selected = chosen.contains { $0.sid == sid && $0.kind == kind }
-        let value = reference
+    @ViewBuilder private func whole(_ source: Conversation) -> some View {
+        // Imported text and later rounds in Liny are separate snapshot sources.
+        if source.session.imported == true {
+            wholeButton(source.session.reference, detail: "仅引用导入的历史对话")
+        }
+        if let last = source.turns.last(where: {
+            !$0.running && $0.phase != "rejected" && $0.phase != "pending"
+                && ($0.phase == "done" || !$0.replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }) {
+            let reference = SessionReference(
+                sid: sid, kind: "session", title: source.session.displayTitle, jid: last.id)
+            let prompt = last.prompt.isEmpty ? "图片或附件" : String(last.prompt.prefix(120))
+            let scope = source.session.imported == true ? "引用导入后的问答" : "引用近期问答"
+            wholeButton(reference, detail: "\(scope)，截至「\(prompt)」这一轮")
+        } else if source.session.imported != true {
+            Text("暂无可引用的完整问答").foregroundStyle(.secondary)
+            Button("重新读取") {
+                self.source = nil
+                reload += 1
+            }
+        }
+    }
+
+    private func wholeButton(_ reference: SessionReference, detail: String) -> some View {
+        let existing = chosen.first { $0.sid == sid && $0.kind == reference.kind }
+        let selected = existing?.id == reference.id
+        let replacing = existing != nil && !selected
         return Button {
-            chosen.removeAll { $0.sid == sid && $0.kind == kind }
-            if !selected { chosen.append(value) }
+            if let index = chosen.firstIndex(where: { $0.sid == sid && $0.kind == reference.kind }) {
+                if chosen[index].id == reference.id { chosen.remove(at: index) } else { chosen[index] = reference }
+            } else {
+                chosen.append(reference)
+            }
         } label: {
-            mark(selected, title: source.session.displayTitle, detail: "引用整段对话的近期问答和关键进展")
+            mark(selected, title: replacing ? "更新截止轮次 · " + reference.title : reference.title, detail: detail)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("reference.whole")
+        .accessibilityIdentifier(reference.kind == "import" ? "reference.import" : "reference.whole")
     }
 
     private func row(_ choice: ReferenceChoice) -> some View {
@@ -279,26 +332,42 @@ private struct ReferencePreview: View {
     @Environment(\.dismiss) private var dismiss
     @State private var patch: String?
     @State private var failure = ""
+    @State private var reload = 0
 
     private var isPatch: Bool { choice.reference.kind == "change" }
 
     var body: some View {
-        PlainDocument(text: isPatch ? patch : choice.preview, failure: failure, monospaced: isPatch)
-            .navigationTitle(choice.reference.kindLabel)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-            .task {
-                guard isPatch, let job = choice.reference.jid, let path = choice.reference.path else { return }
-                do { patch = try await store.diff(id: job, path: path) } catch {
-                    if !Task.isCancelled { failure = error.localizedDescription }
+        Group {
+            if !failure.isEmpty {
+                ContentUnavailableView {
+                    Label("无法预览改动", systemImage: "doc.text")
+                } description: {
+                    Text(failure)
+                } actions: {
+                    Button("重试") { reload += 1 }
                 }
+            } else {
+                PlainDocument(text: isPatch ? patch : choice.preview, monospaced: isPatch)
             }
+        }
+        .navigationTitle(choice.reference.kindLabel)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        .task(id: reload) {
+            guard isPatch, let job = choice.reference.jid, let path = choice.reference.path else { return }
+            failure = ""
+            do {
+                let text = try await store.diff(id: job, path: path, sourceID: choice.reference.sid)
+                if !Task.isCancelled { patch = text }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
     }
 }
 
 private struct PlainDocument: View {
     let text: String?
-    let failure: String
     let monospaced: Bool
 
     var body: some View {
@@ -307,10 +376,8 @@ private struct PlainDocument: View {
                 Text(verbatim: text.isEmpty ? "没有可显示的文字" : text)
                     .font(monospaced ? .footnote.monospaced() : .body).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding()
-            } else if failure.isEmpty {
-                ProgressView("正在读取…").padding(.top, 60)
             } else {
-                Text(failure).foregroundStyle(.secondary).padding(.top, 60)
+                ProgressView("正在读取…").padding(.top, 60)
             }
         }
     }
@@ -368,7 +435,7 @@ private struct SentReference: View {
             Text("发送时保存的内容，不会随原对话变化。").font(.footnote).foregroundStyle(.secondary)
                 .padding(.horizontal).padding(.top, 4)
             PlainDocument(
-                text: reference.excerpt ?? "电脑尚未返回这份引用的正文。", failure: "", monospaced: reference.kind == "change")
+                text: reference.excerpt ?? "电脑尚未返回这份引用的正文。", monospaced: reference.kind == "change")
         }
         .navigationTitle(reference.kindLabel)
         .navigationBarTitleDisplayMode(.inline)

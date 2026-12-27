@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import tempfile
@@ -271,14 +272,16 @@ class Checks:
         group.mkdir(mode=0o700, parents=True, exist_ok=True)
         saved = group / "snapshot"
         with mergekit._lock(group):
+            # A late candidate has no teamSnapshot yet. Compare the saved copy
+            # to its siblings, even if both the manifest and tree were replaced.
+            with self.engine.stateLock:
+                known = {
+                    t["teamSnapshot"] for t in self.engine.turns.values()
+                    if t.get("groupID") == turn["groupID"] and t.get("teamSnapshot")
+                }
             if not saved.exists():
-                # Never silently substitute today's project for a missing old baseline.
-                with self.engine.stateLock:
-                    if any(
-                        t.get("groupID") == turn["groupID"] and t.get("teamSnapshot")
-                        for t in self.engine.turns.values()
-                    ):
-                        raise ValueError("本组的原始快照已经丢失，无法按原起点重跑。")
+                if known:
+                    raise ValueError("本组的原始快照已经丢失，无法按原起点重跑。")
                 with tempfile.TemporaryDirectory(dir=group) as scratch:
                     tmp = Path(scratch)
                     info = changes.capture(Path(turn["project"]), tmp / "base")
@@ -291,6 +294,8 @@ class Checks:
                     mergekit._save(tmp, "contest.json", meta)
                     tmp.rename(saved)
             meta = _check_baseline(saved, turn)
+            if known and known != {meta["digest"]}:
+                raise ValueError("竞赛的起始快照与已提交的候选不一致。")
         _copy_tree(saved / "base", base)
         if transport._tree_digest(base) != meta["digest"]:
             raise ValueError("竞赛的原始快照发生变化，未使用其他版本替换。")
@@ -308,8 +313,9 @@ class Checks:
                 raise ValueError("已保存的竞赛起点发生变化，无法重建原候选。")
         else:
             return _verify_merge(stage, turn, work)
-        if turn["files"]:
-            _restore_files(stage, work)
+        if not turn["files"]:
+            return meta["digest"]  # Already verified above, no overlay to hash again.
+        _restore_files(stage, work)
         return transport._tree_digest(work)
 
     def restore(self, turn):
@@ -353,12 +359,27 @@ class Checks:
             turn["verifications"] = valid
         changed = False
         for check in valid:
+            if check["state"] == "passed" and (
+                type(check.get("exitCode")) is not int or check["exitCode"] != 0
+            ):
+                check["state"] = "error"
+                changed = True
             if check["state"] == "running":
+                # Restart time includes app downtime. The log is a lower
+                # bound on progress, not evidence of a successful process exit.
+                ended, output = check["started"], check["output"]
+                if re.fullmatch("[0-9a-f]{32}", check["id"]):
+                    log = self.engine.stage(turn) / "checks" / check["id"] / "output.log"
+                    with contextlib.suppress(OSError), log.open("rb") as stream:
+                        last = os.fstat(stream.fileno()).st_mtime
+                        ended = max(ended, min(last, time.time()))
+                        output = acceptance._tail(stream.fileno()) or output
+                check.pop("commandSeconds", None)
                 check.update(
                     state="interrupted",
-                    ended=time.time(),
-                    output=check.get("output", "")
-                    + "\n验收中断，可重新验收，模型无需重跑。",
+                    ended=ended,
+                    exitCode=None,
+                    output=output + "\n验收中断，完整耗时未知。可重新验收，模型无需重跑。",
                 )
                 changed = True
         if changed:
@@ -366,6 +387,10 @@ class Checks:
             self.engine.save(turn, False)
 
     def start(self, turn, command, *, automatic=False):
+        # The initial run uses the group's exact script. Explicit rechecks
+        # may use a different script, which remains visible in their history.
+        if automatic and turn.get("teamFlow") == "competition":
+            command = turn["verificationCommand"]
         command = command_for(command)
         jid = turn["jid"]
         with self.condition:
@@ -402,6 +427,8 @@ class Checks:
                     _member_results(turn, check)
                 if automatic:
                     fields["_step"] = "verify"
+                    if turn.get("goal"):
+                        fields["_goalCheckID"] = check["id"]
                 self.engine.update(turn, "verify" if automatic else None, **fields)
             except Exception:
                 turn.clear()
@@ -435,43 +462,54 @@ class Checks:
                 check["output"] = output
                 self.engine.push(turn)
 
-        try:
-            with tempfile.TemporaryDirectory(prefix="Liny-Candidate-") as folder:
+        # Save the terminal result before cleaning the disposable tree. A
+        # late stop or cleanup failure must not erase an observed exit code.
+        with contextlib.ExitStack() as cleanup:
+            began = None
+            try:
+                folder = cleanup.enter_context(
+                    tempfile.TemporaryDirectory(prefix="Liny-Candidate-", ignore_cleanup_errors=True)
+                )
                 work = Path(folder) / (Path(turn["project"]).name or "Project")
                 source = self.materialize(turn, work)
                 with self.condition:
                     check["source"] = source
+                    if turn.get("teamFlow") == "competition" and turn.get("teamSnapshot"):
+                        check["teamSnapshot"] = turn["teamSnapshot"]
                     self.engine.save(turn)
+                began = time.monotonic()
                 result = acceptance.run(
                     work, check["command"], log, cancelled, progress
                 )
-        except (
-            Exception
-        ) as exc:  # A setup failure is evidence, not a failed implementation turn.
-            result = dict(state="error", exitCode=None, output=f"未能完成验收：{exc}")
-        finally:
-            with self.condition:
-                self.running.pop(turn["jid"], None)
-                self.condition.notify_all()
-                if self.engine.close.is_set():
-                    result = dict(
-                        state="interrupted",
-                        exitCode=None,
-                        output=check["output"] + "\n验收中断，可重新验收。",
-                    )
-                elif stop.is_set() and result["state"] != "cancelled":
-                    result = dict(
-                        state="cancelled",
-                        exitCode=None,
-                        output=result["output"] + "\n命令已取消。",
-                    )
-                check.update(result, ended=time.time())
-                _member_results(turn, check)
-                if not log.exists():
-                    with contextlib.suppress(OSError):
-                        log.parent.mkdir(parents=True, exist_ok=True)
-                        log.write_text(check["output"], encoding="utf-8")
-                self.engine.save(turn)
+            except Exception as exc:
+                result = dict(state="error", exitCode=None, output=f"未能完成验收：{exc}")
+            finally:
+                ended = time.time()
+                elapsed = time.monotonic() - began if began is not None else None
+                with self.condition:
+                    self.running.pop(turn["jid"], None)
+                    self.condition.notify_all()
+                    if elapsed is not None:
+                        check["commandSeconds"] = elapsed
+                    if result["exitCode"] is None:
+                        output = result["output"] or check["output"]
+                        if self.engine.close.is_set():
+                            result.update(
+                                state="interrupted", output=output + "\n验收中断，可重新验收。"
+                            )
+                        elif stop.is_set() and result["state"] != "cancelled":
+                            result.update(state="cancelled", output=output + "\n命令已取消。")
+                    check.update(result, ended=ended)
+                    _member_results(turn, check)
+                    if turn.get("goal") and turn["phase"] == "done":
+                        import goals
+
+                        goals.refresh_completed(turn)
+                    if not log.exists():
+                        with contextlib.suppress(OSError):
+                            log.parent.mkdir(parents=True, exist_ok=True)
+                            log.write_text(check["output"], encoding="utf-8")
+                    self.engine.save(turn)
 
     def cancel(self, turn, check_id):
         with self.condition:

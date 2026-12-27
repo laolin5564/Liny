@@ -6,10 +6,12 @@ import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_engine import FakeMini, Probe, engine, init, result, uid
+import crew
 
 ALL = ["claude", "codex", "agy", "grok", "deepseek"]
 
@@ -66,6 +68,162 @@ class Runner(FakeMini):
         )
 
 
+class RosterTests(unittest.TestCase):
+    def test_delegated_answer_advances_only_the_original_card(self):
+        one, two = uid(), uid()
+        parent = dict(jid=uid(), sid=uid(), phase="run", provider="codex")
+        sent = []
+        fake = SimpleNamespace(
+            turns={parent["jid"]: parent}, deleted_sessions=set(),
+            interrupt={one: threading.Event(), two: threading.Event()},
+            can_stop=lambda _: True, save=lambda _: None,
+            runners=SimpleNamespace(answer=lambda *args: sent.append(args) or True),
+        )
+        fake.command = lambda request: engine.Engine.command(fake, request)
+
+        def show(member, card):
+            engine.answer_queue.update_child_approval(parent, dict(jid=member, phase="run", codexApproval=card))
+
+        choices = [{"id": "once/0"}, {"id": "deny/1"}]
+        a, b, c = [dict(id=uid(), title="允许修改文件吗？", choices=choices) for _ in range(3)]
+        show(one, a)
+        show(two, b)
+        reply = dict(jid=parent["jid"], id=a["id"], requestID="phone/" + uid(), choice="deny/1")
+        with self.assertRaises(ValueError):
+            engine.answer_queue._answer(fake, parent, dict(reply, id=b["id"]))
+        engine.answer_queue._answer(fake, parent, reply)
+        self.assertEqual(parent.get("codexApproval"), b)
+        parent = json.loads(json.dumps(parent))
+        fake.turns[parent["jid"]] = parent
+        # The first worker hasn't consumed its decision when a sibling reports progress.
+        show(two, b)
+        show(one, a)
+        self.assertEqual(engine.answer_queue.approval_member(parent), two)
+        engine.answer_queue._answer(fake, parent, reply)
+        with self.assertRaises(ValueError):
+            engine.answer_queue._answer(fake, parent, dict(reply, choice="once/0"))
+        self.assertEqual(sent, [(one, a["id"], "deny/1")])
+        second = dict(reply, id=b["id"], requestID="phone/" + uid(), choice="once/0")
+        engine.answer_queue._answer(fake, parent, second)
+        show(one, a)
+        show(two, b)
+        self.assertNotIn("codexApproval", parent)
+        show(one, c)
+        show(one, a)
+        engine.answer_queue._answer(fake, parent, reply)
+        self.assertEqual(parent.get("codexApproval"), c)
+        self.assertEqual(sent, [(one, a["id"], "deny/1"), (two, b["id"], "once/0")])
+
+    def test_shutdown_return_does_not_finish_a_resumable_worker(self):
+        from types import SimpleNamespace
+
+        with TemporaryDirectory() as folder:
+            worker = SimpleNamespace(
+                close=threading.Event(), stateLock=threading.RLock(), child_jobs={},
+                interrupt={"host": threading.Event(), "member": threading.Event()},
+                stage=lambda _: Path(folder),
+            )
+            child = dict(jid="member", phase="run", _step="poll")
+            outcomes = {}
+            worker.run = lambda _: worker.close.set()
+            with patch.object(engine.subagents, "_open_child", return_value=child), patch.object(
+                engine.subagents, "progress"
+            ):
+                engine.subagents._work(worker, {"jid": "host"}, child, False, None, outcomes, [])
+            self.assertEqual(outcomes, {})
+            self.assertEqual(worker.child_jobs, {})
+            self.assertTrue(worker.interrupt["host"].is_set())
+            self.assertNotIn("member", worker.interrupt)
+            self.assertEqual(child["phase"], "run")
+
+    def test_delivery_distinguishes_protocol_messages_from_actual_work(self):
+        member = uid()
+        outgoing = "LINY_MESSAGE " + json.dumps(dict(to=member, text="检查中"))
+        row = dict(jid=uid(), phase="done", files=[])
+        for answer, expected in (
+            (outgoing, ""), (outgoing + "\n" + outgoing, ""),
+            (outgoing + "\n完成检查", outgoing + "\n完成检查"),
+            ("```\n" + outgoing + "\n```", "```\n" + outgoing + "\n```"),
+        ):
+            row["blocks"] = [dict(id=uid(), kind="text", body=answer)]
+            self.assertEqual(engine.subagents._delivery(row), (expected, []))
+
+    def test_member_receipt_survives_failure_to_save_delivery_status(self):
+        job, child, member, request = uid(), uid(), uid(), uid()
+        parent = dict(
+            jid=job, sid=uid(), _step="delegate", teamwork="members",
+            _children=[dict(jid=child, member=dict(memberID=member))],
+            blocks=[dict(kind="subagent", memberID=member, state="busy")],
+        )
+        target = dict(jid=child, phase="run", _interactive=True, blocks=[])
+        events, checkpoints = [], []
+
+        def save(turn, announce=True):
+            if turn is parent and announce:
+                raise OSError("模拟仅更新送达状态时失败")
+            checkpoints.append(json.loads(json.dumps(turn)))
+
+        with TemporaryDirectory() as root:
+            worker = object.__new__(engine.Engine)
+            worker.runs = Path(root)
+            worker.stateLock = threading.RLock()
+            worker.turns = {job: parent}
+            worker.deleted_sessions = set()
+            worker.child_jobs = {child: target}
+            worker.can_stop = lambda _: True
+            worker.push = lambda _: None
+            worker.save = save
+            worker.publish = events.append
+            worker.interrupt = {job: threading.Event(), child: threading.Event()}
+            command = dict(
+                op="crew", action="message", jid=job, memberID=member, requestID=request, text="核对中文路径",
+            )
+            for _ in range(2):
+                ticket = uid()
+                worker.command(dict(command, ticket=ticket))
+                self.assertEqual(events[-1], dict(kind="controlReceipt", message="", ticket=ticket))
+            self.assertTrue(worker.interrupt[job].is_set())
+            self.assertTrue(worker.interrupt[child].is_set())
+        self.assertEqual(len(checkpoints), 2)
+        self.assertIn(request, checkpoints[0]["_crewRequests"])
+        self.assertEqual([b["id"] for b in checkpoints[1]["blocks"]], [request])
+        self.assertTrue(any(e["kind"] == "problem" for e in events))
+
+    def test_scope_index_matches_path_relationships_in_peer_then_scope_order(self):
+        paths = [
+            ["src", "src/sub/one", "CAFÉ/view", "src2"],
+            ["SRC/sub", "src/sub/two", "cafe\u0301"],
+            ["Src", "src2/file", "src3", "cafeteria"],
+            [], ["."], ["src2"], ["src-other"],
+        ]
+        cards = [dict(id=uid(), kind="subagent", memberID=uid(), writeScopes=row) for row in paths]
+        parent = dict(blocks=[dict(kind="text"), *cards])
+        for _ in range(2):
+            crew.refresh_scopes(parent)
+            for card in cards:
+                expected = []
+                for peer in cards:
+                    if peer is card:
+                        continue
+                    for name in card["writeScopes"]:
+                        path = crew._path_key(name)
+                        if any(path.is_relative_to(other) or other.is_relative_to(path)
+                               for other in map(crew._path_key, peer["writeScopes"])):
+                            expected.append(f"{name}（{peer['memberID'][:8]}）")
+                self.assertEqual(card["scopeWarning"],
+                                 "工作范围重叠，合并时将检查冲突：" + "、".join(expected) if expected else "")
+            # A refreshed roster must not retain warnings from an old scope.
+            cards[4]["writeScopes"] = []
+            cards[1]["writeScopes"] = ["独立"]
+
+    def test_newly_ready_members_keep_roster_priority_and_diamond_order(self):
+        members = [dict(memberID=k, dependencies=list(deps)) for k, deps in
+                   [("a", "bd"), ("b", "c"), ("c", ""), ("d", "c"), ("e", "")]]
+        graph = crew.ancestors(members)
+        self.assertEqual(list(graph), list("cbdae"))
+        self.assertEqual(graph["a"], list("cbd"))
+
+
 class DelegationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -108,6 +266,50 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(t["phase"], phase, t.get("error"))
         return [b for b in t["blocks"] if b["kind"] == "subagent"]
 
+    def test_parent_progress_failure_does_not_overwrite_completed_child(self):
+        real_save = self.engine.save
+        failed = []
+
+        def save(turn, announce=True):
+            if announce and turn.get("_step") == "delegate" and not failed:
+                finished = next((b for b in turn["blocks"] if b["kind"] == "subagent" and b["state"] == "ok"), None)
+                if finished:
+                    failed.append(finished["id"])
+                    raise OSError("synthetic parent refresh failure")
+            return real_save(turn, announce)
+
+        with patch.object(self.engine, "save", side_effect=save):
+            turn = self.send(members=["agy", "grok"])
+            self.engine.idle(allow_problem=True)
+            self.assertEqual(turn["phase"], "done", turn.get("error"))
+            cards = [b for b in turn["blocks"] if b["kind"] == "subagent"]
+        self.assertEqual(len(failed), 1)
+        check = self.engine.runs / failed[0] / "agent.json"
+        self.assertEqual(json.loads(check.read_bytes())["phase"], "done")
+        self.assertEqual([c["state"] for c in cards], ["ok", "ok"])
+        self.assertCountEqual(self.runner.completed, ["agy", "grok", "host"])
+        problems = [e["message"] for e in self.engine.history if e["kind"] == "problem"]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("协作进度暂未保存", problems[0])
+
+    def test_unsaved_member_message_cannot_escape_or_duplicate(self):
+        mail = engine.subagents.crew_mail
+        sender, target, request = uid(), uid(), uid()
+        old = dict(state="sent", requestID=uid())
+        parent = dict(crewMessages=[old], blocks=[dict(kind="subagent", memberID=target, state="busy")],
+                      _children=[dict(jid=uid(), member=dict(memberID=target))])
+        member, child = dict(memberID=sender), dict(jid=uid())
+        with patch.object(mail, "directives", return_value=[(request, target, "检查编译日志")]), patch.object(
+            self.engine, "save", side_effect=[OSError("temporary"), None]
+        ) as save:
+            mail.exchange(self.engine, parent, child, member)
+            self.assertEqual(parent["crewMessages"], [old])
+            mail.exchange(self.engine, parent, child, member)
+            mail.exchange(self.engine, parent, child, member)
+            self.assertEqual(save.call_count, 2)
+        self.assertEqual([r["requestID"] for r in parent["crewMessages"]], [old["requestID"], request])
+        self.assertEqual(parent["crewMessages"][-1]["state"], "queued")
+
     def test_each_host_runs_all_other_providers_in_parallel_before_its_own_summary(
         self,
     ):
@@ -149,13 +351,34 @@ class DelegationTests(unittest.TestCase):
                     )
                 )
 
+    def test_codex_speed_survives_queued_restart_per_turn_and_per_member(self):
+        with patch.object(self.engine, "kick"):
+            first = self.send("检查一", "codex", codexFast=True)
+            second = self.send("检查二", "codex", codexFast=False)
+            legacy = self.send("检查三", "codex")
+            team = self.send(
+                "GPT 和 Gemini 一起看看", "deepseek", codexFast=True,
+                agentPresets=[dict(provider="codex", codexFast=True), dict(provider="agy", codexFast=True)],
+            )
+        self.engine.stop()
+        self.start()
+        self.engine.restore()
+        cards = self.finish(self.engine.turns[team["jid"]])
+        self.assertIs(self.runner.jobs[first["jid"]]["options"]["codexFast"], True)
+        self.assertIs(self.runner.jobs[second["jid"]]["options"]["codexFast"], False)
+        self.assertNotIn("codexFast", self.runner.jobs[legacy["jid"]]["options"])
+        self.assertNotIn("codexFast", self.runner.jobs[team["jid"]]["options"])
+        members = {b["provider"]: self.runner.jobs[b["id"]]["options"] for b in cards}
+        self.assertIs(members["codex"]["codexFast"], True)
+        self.assertNotIn("codexFast", members["agy"])
+
     def test_two_models_of_same_provider_preserve_separate_roles_and_threads(self):
         row = self.send(
             "测试",
             "codex",
             [
-                dict(provider="codex", model="gpt-one", assignment="查一种情况"),
-                dict(provider="codex", model="gpt-two", assignment="查另一种情况"),
+                dict(provider="codex", model="gpt-one", assignment="查一种情况", codexFast=True),
+                dict(provider="codex", model="gpt-two", assignment="查另一种情况", codexFast=False),
             ],
             model="host-main",
         )
@@ -166,12 +389,17 @@ class DelegationTests(unittest.TestCase):
             ["gpt-one", "gpt-two"],
         )
         self.assertEqual(self.runner.jobs[row["jid"]]["options"]["model"], "host-main")
+        self.assertNotIn("codexFast", self.runner.jobs[row["jid"]]["options"])
+        self.assertEqual([self.runner.jobs[b["id"]]["options"]["codexFast"] for b in cards], [True, False])
 
     def test_failed_member_does_not_block_summary_and_followup_targets_only_success(
         self,
     ):
         self.engine.configure_agents(dict(enabled=["agy", "codex"]))
-        row = self.send("让 Claude 和 GPT 分别审查，你来总结", "agy")
+        row = self.send(
+            "让 Claude 和 GPT 分别审查，你来总结", "agy",
+            agentPresets=[dict(provider="codex", codexFast=True)],
+        )
         cards = self.finish(row)
         self.assertEqual([b["state"] for b in cards], ["error", "ok"])
         self.assertIn("Claude 已停用", cards[0]["detail"])
@@ -186,6 +414,7 @@ class DelegationTests(unittest.TestCase):
         follow = self.send("再问问它，证据呢？", "agy")
         [card] = self.finish(follow)
         self.assertEqual(card["provider"], "codex")
+        self.assertIs(self.runner.jobs[card["id"]]["options"]["codexFast"], True)
         self.assertIn("codex 的独立结论", text(self.runner.jobs[card["id"]]["message"]))
 
     def test_failed_and_empty_replies_give_a_next_step_without_retrying(self):
@@ -338,6 +567,11 @@ class DelegationTests(unittest.TestCase):
             ("running", 1, [dict(type="codexApproval", card=card)])
         )
         self.engine.event(row["jid"], "run", lambda t: t.get("codexApproval") == card)
+        visible = next(e["turn"] for e in self.engine.history
+                       if e["kind"] == "turn" and e["turn"].get("codexApproval") == card)
+        self.assertEqual(visible["approvalMemberJID"], child["jid"])
+        self.assertNotIn("_childApprovals", visible)
+        self.assertNotIn("approvalMemberJID", row)
         with patch.object(self.runner, "answer", create=True) as answer:
             self.engine.command(
                 dict(
@@ -451,6 +685,22 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(len(self.runner.attempts), 4)
         self.assertEqual(self.runner.completed[0], "planner")
         self.assertEqual(self.runner.completed[-1], "host")
+
+    def test_counted_launch_review_gets_every_result_after_the_planner(self):
+        self.runner.plan = json.dumps([
+            dict(index=i, assignment=f"只读：核对样例 {i}", writeScopes=[f"src/{i}"])
+            for i in range(7)
+        ])
+        row = self.send("开8个子agent并行，最后让Claude复盘", host="codex", mode="edit")
+        cards = self.finish(row)
+        self.assertEqual(len(cards), 8)
+        self.assertEqual(cards[-1]["dependencies"], [c["memberID"] for c in cards[:-1]])
+        self.assertEqual(cards[-1]["body"], "只读：复盘")
+        self.assertEqual(self.runner.completed[-2:], ["claude", "host"])
+        review = self.runner.jobs[cards[-1]["id"]]
+        self.assertEqual(review["options"]["mode"], "ask")
+        self.assertEqual(text(review["message"]).count(" 的独立结论"), 7)
+        self.assertEqual(len({self.runner.jobs[c["id"]]["sid"] for c in cards}), 8)
 
     def test_shared_write_request_is_divided_by_host_before_members_edit(self):
         self.runner.plan = (
@@ -938,3 +1188,123 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(context.call_args.kwargs, {"include_own": True})
         self.assertEqual(parent["model"], "lead")
         self.engine.turns.clear()
+
+    def test_late_join_and_one_stop_preserve_parallel_replies_after_restart(self):
+        # Same provider and model. Neither display name nor arrival order identifies a reply.
+        a, b, stopped, reviewer = uid(), uid(), uid(), uid()
+        members = [
+            dict(provider="codex", model="same", memberID=key, assignment="检查" + label)
+            for key, label in zip((a, b, stopped), "甲乙丙")
+        ]
+        self.runner.blocked = {"codex"}
+        self.runner.barrier = threading.Barrier(3)
+        row = self.send(members=members)
+        self.assertTrue(self.runner.waiting.wait(6))
+        self.runner.barrier = None
+        jid = row["jid"]
+        add = dict(
+            op="crew", jid=jid, action="add", requestID=uid(),
+            member=dict(provider="agy", memberID=reviewer, assignment="复核甲乙", dependencies=[a, b]),
+        )
+        self.engine.command(add)
+        first, second, third, review = row["_children"]
+        jids = [r["jid"] for r in row["_children"]]
+        sids = [r["sid"] for r in row["_children"]]
+        self.assertEqual(len(set(sids)), 4)
+
+        def release(rec, reply):
+            sid = rec["sid"]
+            self.runner.frames[rec["jid"]].append(
+                ("ok", 100, [dict(init(sid), model="same"), result(sid, reply)])
+            )
+
+        replies = {a: "甲原答\n保留换行", b: '乙原答「"引用"」'}
+        release(second, replies[b])
+        self.engine.command(dict(op="cancelMember", jid=jid, member=third["jid"]))
+        self.engine.event(jid, "run", lambda t: [
+            c["state"] for c in t["blocks"] if c["kind"] == "subagent"
+        ] == ["busy", "ok", "stopped", "busy"])
+        self.assertNotIn(review["jid"], self.runner.jobs)
+        self.engine.stop()
+        self.start()
+        self.engine.restore()
+        self.engine.command(add)  # Acknowledgement lost before restart.
+        release(first, replies[a])
+        cards = self.finish(self.engine.turns[jid])
+        self.assertEqual([c["memberID"] for c in cards], [a, b, stopped, reviewer])
+        self.assertEqual([c["id"] for c in cards], jids)
+        self.assertEqual([c["body"] for c in cards], ["检查甲", "检查乙", "检查丙", "复核甲乙"])
+        self.assertEqual([c["state"] for c in cards], ["ok", "ok", "stopped", "ok"])
+        self.assertEqual([c["detail"] for c in cards[:2]], [replies[a], replies[b]])
+        self.assertEqual(cards[-1]["detail"], "agy 的独立结论")
+        self.assertEqual([self.runner.jobs[j]["sid"] for j in jids], sids)
+        self.assertEqual(self.runner.cancelled, {third["jid"]})
+        self.assertCountEqual(self.runner.attempts, [*jids, jid])
+
+        def reports(job):
+            prompt = text(self.runner.jobs[job]["message"])
+            return [
+                (entry["memberID"], entry["assignment"], entry["reply"])
+                for line in prompt.splitlines() if line.startswith("[{") and '"reply"' in line
+                for entry in json.loads(line)
+            ]
+
+        expected = [(c["memberID"], c["body"], c["detail"]) for c in cards]
+        self.assertEqual(reports(review["jid"]), expected[:2])
+        self.assertEqual(reports(jid), expected)
+
+class MemberCheckpointRecoveryTests(unittest.TestCase):
+    setUp = DelegationTests.setUp
+    start = DelegationTests.start
+    send = DelegationTests.send
+    finish = DelegationTests.finish
+
+    def test_unavailable_completed_writer_is_not_repeated_or_merged_on_restart(self):
+        import shutil
+
+        for damage in ("missing", "truncated", "foreign", "provider", "planner"):
+            with self.subTest(damage=damage):
+                self.sid = uid()
+                self.runner.waiting.clear()
+                self.runner.blocked = {"agy"}
+                self.runner.answers = {"codex": {"one.txt": b"candidate\n"}}
+                writer, slow = uid(), uid()
+                row = self.send("修改文件", mode="edit", auto=False, members=[
+                    dict(provider="codex", memberID=writer, assignment="修改样例"),
+                    dict(provider="agy", memberID=slow, assignment="只读：独立检查"),
+                    dict(provider="grok", dependencies=[writer, slow], assignment="只读：复核"),
+                ])
+                self.assertTrue(self.runner.waiting.wait(4))
+                self.engine.event(row["jid"], "run", lambda t: t["blocks"][0]["state"] == "ok")
+                self.engine.stop()
+                original = row["blocks"][0]
+                checkpoint = self.engine.runs / original["id"] / "agent.json"
+                if damage == "missing":
+                    shutil.rmtree(checkpoint.parent)
+                    saved = None
+                else:
+                    changes = {
+                        "foreign": {"_parent": uid()}, "provider": {"provider": "agy"}, "planner": {"_planning": True}
+                    }
+                    saved = b'{"jid":' if damage == "truncated" else json.dumps(
+                        dict(json.loads(checkpoint.read_bytes()), **changes[damage])
+                    ).encode()
+                    checkpoint.write_bytes(saved)
+                self.runner.blocked.clear()
+                self.start()
+                self.engine.restore()
+                restored = self.engine.turns[row["jid"]]
+                first, peer, review = self.finish(restored)
+                for key in ("id", "memberID", "detail", "changedPaths", "state"):
+                    self.assertEqual(first[key], original[key])
+                self.assertEqual(first["mergeState"], "blocked")
+                self.assertIn("未自动重发", first["mergeDetail"])
+                self.assertEqual(peer["state"], "ok")
+                self.assertEqual(review["mergeState"], "blocked")
+                self.assertNotIn(review["id"], self.runner.attempts)
+                self.assertEqual(self.runner.attempts.count(first["id"]), 1)
+                self.assertNotIn(first["id"], self.runner.cleanups)
+                self.assertEqual(checkpoint.read_bytes() if checkpoint.exists() else None, saved)
+                host = self.runner.jobs[row["jid"]]
+                self.assertIn(original["detail"], text(host["message"]))
+                self.assertEqual(host["files"]["one.txt"], b"original\n")

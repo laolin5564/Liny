@@ -1,4 +1,4 @@
-"""Clarifications belong to a concrete turn, never to whichever chat is active."""
+"""Answers belong to the original turn, card and worker, independent of the active chat."""
 
 from __future__ import annotations
 
@@ -17,17 +17,13 @@ def capture(turn):
     if not items:
         return
     turn["questions"] = items
-    for block in turn["blocks"]:
-        if block["kind"] == "text":
-            before = block["body"]
-            block["body"] = questions.display_text(before)
-            if block["body"] != before:
-                turn["_explicitQuestion"] = True
+    if questions.display_blocks(turn["blocks"]):
+        turn["_explicitQuestion"] = True
     # A pure question cannot be used as a completed review or implementation.
     text = "\n".join(
         block["body"].strip()
-        for block in turn["blocks"]
-        if block.get("kind") == "text" and block.get("body", "").strip()
+        for block in questions.public_blocks(turn["blocks"])
+        if block["body"].strip()
     )
     rendered = "\n".join(
         line
@@ -51,6 +47,12 @@ def pending(turn):
     ]
 
 
+def continuation_attachments(source):
+    # A clarification or goal round has no image picker. Keep file references,
+    # but never turn the previous screenshot into a fresh upload.
+    return [item for item in source["attachments"] if item["kind"] != "image"]
+
+
 def continuation(source):
     answers = [q for q in source["questions"] if q.get("answer")]
     prompt = "\n\n".join(item["question"] + "\n" + item["answer"] for item in answers)
@@ -69,6 +71,7 @@ def continuation(source):
         "teamFlow",
         "teamInputs",
         "codexAccess",
+        "codexFast",
         "verificationCommand",
     )
     message = {key: source[key] for key in fields if key in source}
@@ -77,7 +80,7 @@ def continuation(source):
         jid=source["responseJID"],
         instruction=source.get("_instruction", ""),
         prompt=prompt,
-        attachments=source["attachments"],
+        attachments=continuation_attachments(source),
         memoryRefs=source.get("_responseRefs", []),
     )
     if source.get("provider") == "deepseek":
@@ -117,17 +120,43 @@ def model_prompt(turn, turns):
     return questions.reply_prompt(current, *replies[0], others=replies[1:])
 
 
+def _waiting(turn):
+    goal = turn.get("goal")
+    return turn.get("phase") == "done" and (
+        not goal or (goal.get("state") == "waiting" and not goal.get("nextJID"))
+    )
+
+
 def resume(engine, source):
     jid = source.get("responseJID")
     if jid and jid not in engine.turns:
-        engine.enqueue(continuation(source), replying_to=source)
+        # Promotion removes the queued child. Its steering block is the receipt.
+        if not _waiting(source) or jid in getattr(engine, "steer_parents", ()):
+            return
+        # Recheck the original binding on replay, before enqueue binds current settings.
+        engine.require_enabled(source)
+        try:
+            engine.enqueue(continuation(source), replying_to=source)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if jid not in engine.turns:
+                raise
+            # The continuation is durable. A failure in a subsequent checkpoint
+            # must not solicit a second reply, on either live delivery or replay.
+            engine.publish(
+                {"kind": "problem", "message": "答复已保存，更新状态失败。" + str(exc)}
+            )
 
 
 def restore(engine):
     """A crash between saving a reply and queuing it reuses the SAME new jid."""
+    owners = engine._reply_owners = {}
     for source in list(engine.turns.values()):
         if source["sid"] in engine.deleted_sessions:
             continue
+        receipts = source.get("_replyReceipts")
+        if isinstance(receipts, dict):
+            for request in receipts:
+                owners[request] = source["jid"]
         if not source.get("responseJID") or source["responseJID"] in engine.turns:
             continue
         try:
@@ -150,6 +179,54 @@ def reopen(engine, source):
     prior = source.pop("_lastReceipt", None)
     source.get("_replyReceipts", {}).pop(prior, None)
     engine.save(source)
+
+
+def approval_member(turn):
+    """Display and deliver a delegated approval using the same private binding."""
+    card = turn.get("codexApproval")
+    if card:
+        return next(
+            (key for key, value in turn.get("_childApprovals", {}).items() if value == card),
+            None,
+        )
+    return None
+
+
+def _show_next_approval(parent):
+    card = next(iter(parent["_childApprovals"].values()), None)
+    if card:
+        parent["codexApproval"] = card
+    else:
+        parent.pop("codexApproval", None)
+
+
+def update_child_approval(parent, child):
+    """Keep the first pending worker's card visible until that exact card is answered."""
+    pending = parent.setdefault("_childApprovals", {})
+    jid = child["jid"]
+    previous = pending.get(jid)
+    card = child.get("codexApproval") if child["phase"] == "run" else None
+    if card and card.get("id") == parent.get("_decidedChildCards", {}).get(jid):
+        return False  # A late report must not replace a newer card from this worker.
+    if card:
+        pending[jid] = card
+    else:
+        pending.pop(jid, None)
+    old = parent.get("codexApproval")
+    _show_next_approval(parent)
+    return previous != pending.get(jid) or old != parent.get("codexApproval")
+
+
+def _finish_approval(turn):
+    member = approval_member(turn)
+    if not member:
+        turn.pop("codexApproval", None)
+        return
+    # The worker may report its old card again before consuming the durable decision.
+    # Remember only its most recent decision so a new card can be shown immediately.
+    card = turn["_childApprovals"].pop(member)
+    turn.setdefault("_decidedChildCards", {})[member] = card["id"]
+    _show_next_approval(turn)
 
 
 def handle(engine, message):
@@ -188,8 +265,17 @@ def _answer(engine, turn, message):
     if request in receipts:
         if receipts[request] != signature:
             raise ValueError("同一次请求不能更改答复。")
-        resume(engine, turn)
+        # Earlier questions and approval cards cannot retry a later delivery.
+        if request == turn.get("_lastReceipt"):
+            resume(engine, turn)
         return
+    # Phone request IDs already include the device. Index the durable receipts
+    # across jobs so a retry with a different (jid, id) cannot answer a new card.
+    if not hasattr(engine, "_reply_owners"):
+        engine._reply_owners = {}
+    owners = engine._reply_owners
+    if request in owners and owners[request] != turn["jid"]:
+        raise ValueError("这次答复属于另一项任务，请刷新问题。")
     card = turn.get("codexApproval")
     if card and card["id"] == qid and turn["phase"] == "run" and engine.can_stop(turn):
         if not choice or not any(option["id"] == choice for option in card["choices"]):
@@ -199,11 +285,17 @@ def _answer(engine, turn, message):
         ):
             raise ValueError("此请求已被其他设备处理或任务已结束，请刷新。")
         turn["_replyReceipts"] = {**receipts, request: signature}
-        turn.pop("codexApproval", None)
-        engine.save(turn)
+        owners[request] = turn["jid"]
+        _finish_approval(turn)
+        try:
+            engine.save(turn)
+        except OSError as exc:
+            # LocalRunner.answer already saved this exact decision.
+            engine.push(turn)
+            engine.publish({"kind": "problem", "message": "选择已提交，更新状态失败。" + str(exc)})
         return
     item = next((q for q in pending(turn) if q["id"] == qid), None)
-    if turn["phase"] != "done" or not item:
+    if not item or turn.get("responseJID") or not _waiting(turn):
         raise ValueError("问题已处理或状态已更新，请刷新。")
     if choice is not None:
         options = {str(index): value for index, value in enumerate(item["options"])}
@@ -222,12 +314,13 @@ def _answer(engine, turn, message):
     ]
     turn["_replyReceipts"] = {**receipts, request: signature}
     turn.update(_lastQuestion=qid, _lastReceipt=request)
-    ready = not pending(turn) and any(q.get("answer") for q in turn["questions"])
+    complete = not pending(turn)
+    ready = complete and any(q.get("answer") for q in turn["questions"])
     try:
         if ready:
             engine.require_enabled(turn)
             turn.update(responseJID=uuid.uuid4().hex, _responseRefs=refs)
-        if turn.get("goal") and not pending(turn) and not ready:
+        if turn.get("goal") and complete and not ready:
             turn["goal"] = dict(turn["goal"], state="paused", canResume=True,
                                 detail="问题已略过，可补充说明后继续。")
         engine.save(turn, False)
@@ -239,4 +332,9 @@ def _answer(engine, turn, message):
             turn.update(previous)
             engine.save(turn)
         raise
+    owners[request] = turn["jid"]
     engine.push(turn)
+    # The unannounced save above bypasses Engine.save's journal refresh.
+    # Partial answers and dismissals may never produce another turn.
+    if engine.restored:
+        engine.journal(turn["sid"])

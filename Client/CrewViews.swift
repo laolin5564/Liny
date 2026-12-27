@@ -5,6 +5,13 @@ private func scopes(_ text: String) -> [String] {
         .map(\.trimmed).filter { !$0.isEmpty }
 }
 
+// Match crew.refresh_scopes for relative paths, without rewriting the draft.
+private func scopeKey(_ path: String) -> String {
+    let parts = path.trimmed.split(separator: "/").filter { $0 != "." }
+    let key = parts.joined(separator: "/").folding(options: .caseInsensitive, locale: nil)
+    return key.isEmpty ? "/" : "/" + key + "/"
+}
+
 private struct Predecessor: Identifiable {
     let id, title: String
 }
@@ -17,43 +24,51 @@ private struct Dependencies: View {
             Button("无需等待") { selected = [] }
             Divider()
             ForEach(peers) { peer in
-                Toggle(peer.title, isOn: Binding(
-                    get: { selected.contains(peer.id) },
-                    set: { enabled in
-                        selected.removeAll { $0 == peer.id }
-                        if enabled { selected.append(peer.id) }
-                    }))
+                Toggle(
+                    peer.title,
+                    isOn: Binding(
+                        get: { selected.contains(peer.id) },
+                        set: { enabled in
+                            guard enabled != selected.contains(peer.id) else { return }
+                            if enabled { selected.append(peer.id) } else { selected.removeAll { $0 == peer.id } }
+                        }))
             }
         } label: {
             Text(selected.isEmpty ? "并行开始" : "等待 \(selected.count) 人")
         }.frame(width: 108).controlSize(.small).disabled(peers.isEmpty)
-            .help(peers.filter { selected.contains($0.id) }.map(\.title).joined(separator: "\n"))
+            .accessibilityLabel("前置任务")
+            .help(
+                selected.isEmpty
+                    ? "默认并行，选择需要先完成的成员"
+                    : peers.filter { selected.contains($0.id) }.map(\.title).joined(separator: "\n"))
     }
 }
 
 struct DraftMemberPlan: View {
     @EnvironmentObject private var ws: Workspace
     @Binding var member: DraftMember
-    @State private var input = ""
+    @State private var input: String?
 
     private var peers: [Predecessor] {
-        ws.draftMembers.enumerated().compactMap { number, other in
-            guard other.id != member.id else { return nil }
+        let id = member.id
+        return ws.draftMembers.enumerated().compactMap { number, other in
+            guard other.id != id else { return nil }
             let name = "\(number + 1) · \(AgentInfo.short(other.options.agent))"
             let suffix = other.assignment.trimmed.isEmpty ? ws.modelName(other.options) : other.assignment
             return Predecessor(id: other.id, title: name + " · " + String(suffix.prefix(28)))
         }
     }
-    private var conflicts: String {
+    private func conflicts(with paths: [String]) -> String {
+        guard !paths.isEmpty else { return "" }
+        let keys = paths.map(scopeKey)
+        let current = member
         let names = ws.draftMembers.enumerated().compactMap { number, other -> String? in
-            guard other.id != member.id, member.dependencies?.contains(other.id) != true,
-                other.dependencies?.contains(member.id) != true else { return nil }
-            for path in member.writeScopes ?? [] {
-                let a = path.hasSuffix("/") ? path : path + "/"
-                for scope in other.writeScopes ?? [] {
-                    let b = scope.hasSuffix("/") ? scope : scope + "/"
-                    if a.hasPrefix(b) || b.hasPrefix(a) { return "成员 \(number + 1)" }
-                }
+            guard other.id != current.id, current.dependencies?.contains(other.id) != true,
+                other.dependencies?.contains(current.id) != true
+            else { return nil }
+            for scope in other.writeScopes ?? [] {
+                let key = scopeKey(scope)
+                if keys.contains(where: { $0.hasPrefix(key) || key.hasPrefix($0) }) { return "成员 \(number + 1)" }
             }
             return nil
         }
@@ -61,18 +76,33 @@ struct DraftMemberPlan: View {
     }
 
     var body: some View {
+        let paths = member.writeScopes ?? []
+        let overlap = conflicts(with: paths)
+        // Keep the exact separators while typing. Only commit changed paths, never write on appearance.
+        let scopeText = Binding<String>(
+            get: { input ?? paths.joined(separator: "，") },
+            set: { value in
+                input = value
+                let edited = scopes(value)
+                if edited != (member.writeScopes ?? []) { member.writeScopes = edited.isEmpty ? nil : edited }
+            })
         HStack(spacing: 6) {
-            TextField("改动范围（可选，用逗号分隔路径）", text: $input)
+            TextField("改动范围（可选，逗号分隔）", text: scopeText)
                 .textFieldStyle(.roundedBorder).controlSize(.small)
-                .onAppear { input = (member.writeScopes ?? []).joined(separator: "，") }
-                .onChange(of: input) { _, value in member.writeScopes = scopes(value) }
-            if !conflicts.isEmpty {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.amber)
-                    .help("与" + conflicts + "的范围重叠。可调整分工、设置前置任务或保持并行。")
-                    .accessibilityLabel("与" + conflicts + "的范围重叠")
+                .accessibilityLabel("改动范围")
+                .help(paths.isEmpty ? "可用中英文逗号、顿号或换行分隔路径" : paths.joined(separator: "\n"))
+                .onChange(of: paths) { _, value in
+                    if let input, scopes(input) != value { self.input = nil }
+                }
+            if !overlap.isEmpty {
+                Label("重叠", systemImage: "exclamationmark.triangle").foregroundStyle(Ink.amber)
+                    .font(.system(size: 11)).fixedSize()
+                    .help("与" + overlap + "的范围重叠。可调整分工、设置前置任务或保持并行。")
+                    .accessibilityLabel("与" + overlap + "的范围重叠")
             }
-            Dependencies(peers: peers, selected: Binding(
-                get: { member.dependencies ?? [] }, set: { member.dependencies = $0 }))
+            Dependencies(
+                peers: peers,
+                selected: Binding(get: { member.dependencies ?? [] }, set: { member.dependencies = $0 }))
         }
     }
 }
@@ -82,7 +112,21 @@ private extension Turn {
         blocks.filter { $0.kind == "subagent" }.enumerated().compactMap { number, step in
             guard let id = step.memberID else { return nil }
             let name = AgentInfo.short(step.provider ?? agent)
-            return Predecessor(id: id, title: "\(number + 1) · \(name) · \(step.body.prefix(24))")
+            let task = step.body.prefix(24).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let title = "\(number + 1) · \(name)" + (task.isEmpty ? "" : " · " + task)
+            return Predecessor(id: id, title: title)
+        }
+    }
+}
+
+extension CrewMessage {
+    fileprivate var receipt: (symbol: String, label: String) {
+        switch state {
+        case "queued": return ("clock", "等待派发")
+        case "pending": return ("clock", "等待回执")
+        case "sent": return ("checkmark.circle", "已送达")
+        case "error": return ("exclamationmark.triangle", "发送失败")
+        default: return ("envelope", "协作消息")
         }
     }
 }
@@ -118,28 +162,31 @@ struct CrewCardActions: View {
         default: return ""
         }
     }
-    private var messages: [CrewMessage] {
-        (turn.crewMessages ?? []).filter { $0.memberID == step.memberID }
-    }
     private var warning: Bool { ["conflict", "error", "blocked"].contains(step.mergeState ?? "") }
-    private func sender(_ message: CrewMessage) -> String {
-        if message.senderID == "host" { return "主持人" }
-        return turn.participants.first { $0.id == message.senderID }?.title ?? "原成员"
+    private var canFollowUp: Bool {
+        guard turn.done else { return false }
+        if step.state == "ok" { return step.detail.contains { !$0.isWhitespace } }
+        return step.referenceAnswer != nil
     }
     var body: some View {
+        let messages = (turn.crewMessages ?? []).filter { $0.memberID == step.memberID }
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
-                if let status = step.crewStatus, !status.isEmpty { Text(status) }
+                if let status = step.crewStatus, !status.isEmpty {
+                    Text(step.isWaitingForMember ? "等待前置任务" : status)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !merging.isEmpty {
                     Label(merging, systemImage: warning ? "exclamationmark.triangle" : "arrow.triangle.merge")
                         .foregroundStyle(warning ? Ink.amber : Ink.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 if step.memberID != nil && step.state == "busy" && turn.teamwork == "members" && !turn.done {
-                    Button("发消息") { visible = true }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    Button("发消息") { visible = true }.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                         .accessibilityIdentifier("crewMessage-" + step.id)
-                } else if turn.done && step.referenceAnswer != nil {
-                    Button("追问这位成员") { visible = true }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                } else if canFollowUp {
+                    Button("追问这位成员") { visible = true }.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                         .accessibilityIdentifier("crewFollowUp-" + step.id)
                 }
             }.popover(isPresented: $visible) {
@@ -150,36 +197,60 @@ struct CrewCardActions: View {
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             if let detail = step.checkDetail, !detail.isEmpty, expanded || step.checkState != "none" {
-                Label(detail, systemImage: step.checkState == "passed" ? "checkmark.circle" : "list.clipboard")
-                    .foregroundStyle(["error", "failed", "interrupted"].contains(step.checkState ?? "") ? Ink.amber : Ink.muted)
+                let failed = ["error", "failed", "interrupted"].contains(step.checkState ?? "")
+                let symbol = step.checkState == "passed" ? "checkmark.circle" : "list.clipboard"
+                Label(detail, systemImage: failed ? "exclamationmark.triangle" : symbol)
+                    .foregroundStyle(failed ? Ink.amber : Ink.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let note = step.scopeWarning, !note.isEmpty {
                 Text(verbatim: note).foregroundStyle(Ink.amber).textSelection(.enabled)
             }
             if expanded {
-                if let paths = step.writeScopes, !paths.isEmpty { Text("负责范围 · " + paths.joined(separator: "、")) }
+                if let paths = step.writeScopes, !paths.isEmpty {
+                    Text("负责范围 · " + paths.joined(separator: "、")).textSelection(.enabled)
+                }
                 if let ids = step.dependencies, !ids.isEmpty {
-                    let names = turn.participants.filter { ids.contains($0.id) }.map(\.title)
-                    Text("前置任务 · " + names.joined(separator: "、"))
+                    let peers = turn.participants
+                    let names = ids.map { id in peers.first { $0.id == id }?.title ?? "成员 \(id.prefix(8))" }
+                    Text("前置任务 · " + names.joined(separator: "、")).textSelection(.enabled)
                 }
                 if let paths = step.changedPaths, !paths.isEmpty {
-                    Text("提交文件 · " + paths.joined(separator: "、")).textSelection(.enabled)
+                    Text("改动文件（\(paths.count)）").fontWeight(.medium)
+                    Text(verbatim: paths.joined(separator: "\n"))
+                        .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if !messages.isEmpty {
-                if !expanded && messages.count > 1 { Text("共 \(messages.count) 条协作消息，展开查看全部") }
-                ForEach(expanded ? messages : Array(messages.suffix(1))) { message in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(sender(message) + " → " + message.detail)
-                            .foregroundStyle(message.state == "error" ? Ink.amber : Ink.muted)
-                        Text(verbatim: message.text).lineLimit(expanded ? nil : 2).textSelection(.enabled)
-                            .foregroundStyle(Ink.text)
-                    }.padding(7).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Ink.flat, in: RoundedRectangle(cornerRadius: 7))
-                }
-            }
+            if !messages.isEmpty { receipts(messages) }
         }.font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.horizontal, 4)
+    }
+
+    @ViewBuilder private func receipts(_ messages: [CrewMessage]) -> some View {
+        if !expanded && messages.count > 1 {
+            let failed = messages.dropLast().filter { $0.state == "error" }.count
+            if failed > 0 {
+                Label("此前有 \(failed) 条消息发送失败，展开查看", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Ink.amber)
+            } else {
+                Text("共 \(messages.count) 条协作消息，展开查看全部")
+            }
+        }
+        let visibleMessages = expanded ? messages : Array(messages.suffix(1))
+        let peers = visibleMessages.contains { $0.senderID != "host" } ? turn.participants : []
+        ForEach(visibleMessages) { message in
+            let sender = message.senderID == "host" ? "主持人" : peers.first { $0.id == message.senderID }?.title ?? "原成员"
+            let receipt = message.receipt
+            VStack(alignment: .leading, spacing: 3) {
+                let detail = message.detail.isEmpty ? receipt.label : message.detail
+                Label(sender + " · " + detail, systemImage: receipt.symbol)
+                    .foregroundStyle(message.state == "error" ? Ink.amber : Ink.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: message.text).lineLimit(expanded ? nil : 2).textSelection(.enabled)
+                    .foregroundStyle(Ink.text)
+            }.padding(7).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Ink.flat, in: RoundedRectangle(cornerRadius: 7))
+        }
     }
 }
 
@@ -195,13 +266,17 @@ private struct CrewCompose: View {
     @State private var dependencies: [String] = []
     @State private var issue = ""
     @State private var busy = false
-    @State private var requestID = Identity.new()
-    @State private var memberID = Identity.new()
+    @State private var acknowledged = false
+    @State private var previous: WorkControl?
     @FocusState private var focused: Bool
 
     private var followUp: Bool { target != nil && turn.done }
     private var title: String { target == nil ? "追加成员" : followUp ? "追问这位成员" : "追加分工或消息" }
-    private var provider: String { target?.provider ?? (selected.isEmpty ? ws.enabledIDs.first ?? "" : selected) }
+    private var provider: String {
+        if let target { return target.provider.flatMap { $0.isEmpty ? nil : $0 } ?? turn.agent }
+        return selected.isEmpty ? ws.enabledIDs.first ?? "" : selected
+    }
+    private var fields: [String] { [text, selected, model, path] + dependencies }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -228,19 +303,29 @@ private struct CrewCompose: View {
             TextField(target == nil ? "给新成员的分工" : "输入给这位成员的消息", text: $text, axis: .vertical)
                 .lineLimit(3...8).focused($focused).textFieldStyle(.roundedBorder)
                 .accessibilityIdentifier("crewText")
-            if !issue.isEmpty { Text(verbatim: issue).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true) }
+            if !issue.isEmpty {
+                Text(verbatim: issue).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
+            } else if acknowledged {
+                Label("上一条请求已接收，当前修改还未发送", systemImage: "checkmark.circle")
+                    .foregroundStyle(Ink.muted)
+            }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(followUp ? "发起追问" : "发送") { send() }.keyboardShortcut(.defaultAction)
+                if busy { Waiting(size: 12) }
+                Button(busy ? "关闭" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(busy ? "等待回执" : followUp ? "发起追问" : "发送") { send() }.keyboardShortcut(.defaultAction)
                     .disabled(busy || text.trimmed.isEmpty || provider.isEmpty)
             }
         }.frame(width: 378).padding(17).font(.system(size: 13)).onAppear { focused = true }
     }
 
     private func send() {
+        guard !busy else { return }
+        issue = ""
+        acknowledged = false
         let host = Options(mode: turn.mode, model: turn.model, effort: turn.effort, auto: turn.auto,
-                           provider: turn.agent, botID: turn.botID, codexAccess: turn.codexAccess)
+            provider: turn.agent, botID: turn.botID, codexAccess: turn.codexAccess,
+            codexFast: turn.codexFast)
         var choice = ws.preset(provider, previous: host)
         choice.model = target?.name ?? model
         let message = text.trimmed
@@ -249,7 +334,8 @@ private struct CrewCompose: View {
                 guard let session = ws.library.sessions.first(where: { $0.id == turn.sid }) else {
                     throw DispatchFailure("找不到原对话。")
                 }
-                let guest = Recipient(options: choice, assignment: message, slotID: target.memberID, followUpJID: target.id)
+                let guest = Recipient(
+                    options: choice, assignment: message, slotID: target.memberID, followUpJID: target.id)
                 try ws.dispatch(content: Draft(text: message), pid: session.pid, sid: turn.sid,
                                 recipients: [Recipient(options: host)], collaborators: [guest])
                 ws.scrollID += 1
@@ -257,21 +343,40 @@ private struct CrewCompose: View {
             } catch { issue = error.localizedDescription }
             return
         }
-        var request = WorkControl(op: "crew", jid: turn.id, action: target == nil ? "add" : "message",
-                                  requestID: requestID)
+        var request = WorkControl(op: "crew", jid: turn.id, action: target == nil ? "add" : "message")
         if let target {
             request.memberID = target.memberID
             request.text = message
         } else {
-            request.member = AgentMember(provider: provider, model: ws.requestModel(choice), effort: ws.effort(for: choice),
-                                         assignment: message, codexAccess: provider == "codex" ? host.codexAccess : nil,
-                                         memberID: memberID, dependencies: dependencies, writeScopes: scopes(path))
+            request.member = AgentMember(
+                provider: provider, model: ws.requestModel(choice), effort: ws.effort(for: choice),
+                assignment: message, codexAccess: provider == "codex" ? host.codexAccess : nil,
+                codexFast: ws.codexSpeed(for: choice), memberID: previous?.member?.memberID ?? Identity.new(),
+                dependencies: dependencies, writeScopes: scopes(path))
         }
+        // A lost receipt can be retried with the same payload and a fresh local ticket.
+        // An edited request must not collide with the first request or its new member.
+        if let prior = previous, prior.jid == request.jid, prior.action == request.action,
+            prior.memberID == request.memberID, prior.text == request.text, prior.member == request.member
+        {
+            request.requestID = prior.requestID
+        } else if previous != nil && request.member != nil {
+            request.member?.memberID = Identity.new()
+        }
+        previous = request
         busy = true
+        let submitted = fields
         Task { @MainActor in
             defer { busy = false }
-            do { try await ws.control(request); dismiss() }
-            catch { issue = error.localizedDescription }
+            do {
+                try await ws.control(request)
+                if fields == submitted {
+                    dismiss()
+                } else {
+                    previous = nil
+                    acknowledged = true
+                }
+            } catch { issue = error.localizedDescription }
         }
     }
 }

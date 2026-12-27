@@ -65,6 +65,7 @@ struct Options: Codable, Equatable {
     var provider: String?
     var botID: String?
     var codexAccess: CodexAccess?
+    var codexFast: Bool?
     var agent: String { provider.flatMap { $0.isEmpty ? nil : $0 } ?? "claude" }
     /// Exact IDs match the choices in the composer, preferences and main menu.
     /// The separate empty choice follows the CLI's own default.
@@ -110,6 +111,8 @@ struct ModelChoice: Codable, Identifiable, Equatable {
     var alias: String
     var title: String
     var efforts: [String]
+    /// Absent in older directories that did not publish speed tiers.
+    var supportsFast: Bool?
 }
 
 struct ModelCatalog {
@@ -182,7 +185,11 @@ struct Draft: Codable, Equatable {
     var goalCommand: String?
     var sessionRefs: [SessionReference]?
     var needsSeparateTurn: Bool { goalCommand != nil || sessionRefs?.isEmpty == false }
-    var hasContent: Bool { !text.trimmed.isEmpty || !attachments.isEmpty }
+    var hasContent: Bool {
+        if !attachments.isEmpty { return true }
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        return text.unicodeScalars.contains { !whitespace.contains($0) }
+    }
     var isBlank: Bool { !hasContent && members?.isEmpty != false && !needsSeparateTurn }
 
     /// This is a cue for the Return key only. The engine decides whom to invite.
@@ -204,6 +211,7 @@ struct Draft: Codable, Equatable {
         let invite = #"(?:让|请|找|叫|交给|派给|邀请|调用|安排|用|协作|协同|联合|联手|配合|带上|带着|加上|拉上|叫上)\s*@?"#
         let group = #"(?:全部|所有|其[他它]|其余|各个|多位|多个|每个)[^，。！？；,\n]{0,8}(?:模型|智能体|助手|agent|平台)"#
         let plan = #"(?:你来|自行|自己|安排|自动|自由)分工|分头[做工干]|分工协作|自动分配任务"#
+            + #"|(?:要求你?)?(?:直接|同时|并行)?(?:开启|开|启动|派出|召集)\s*[1-9][0-9]{0,2}\s*[个位名]?\s*(?:子\s*agents?|sub[- ]?agents?|子智能体)(?=\s*(?:$|[，。！；,!\n]|来|去|一起|全面|同时|并行|分头|协同|共同|执行|开工|工作|分工|协作|审查|审核|检查|复核|开发|优化|修复|测试|排查|处理|完成|干活))"#
             + #"|自动(?:协作|组队|协同)|(?:全员|大家|你们|所有人)(?:一起|都)?(?:上|出动|开工|分工|协作)"#
             + #"|(?:多模型|多智能体|团队)(?:协作|合作|分工)(?:完成|处理|解决|搞定|实现|开发|优化|做)|组队(?:完成|处理|解决|搞定|做|干)"#
         let action = #"(?:负责|分工|并行|协作|一起|分别|帮忙|审查|评审|复核|看看|分析|处理|干活|配合|打下手|协助|主导|牵头|主力)"#
@@ -291,6 +299,7 @@ struct Library: Codable, Equatable {
 struct AgentMember: Codable, Equatable {
     var provider, model, effort, assignment: String
     var codexAccess: CodexAccess?
+    var codexFast: Bool?
     /// Only in a routing preview. A named but switched-off agent is still listed.
     var enabled: Bool?
     var memberID, followUpJID: String?
@@ -360,6 +369,7 @@ struct Submission: Codable, Identifiable, Equatable {
     var assignment: String?
     var importSource: String?
     var codexAccess: CodexAccess?
+    var codexFast: Bool?
     var steerTo: String?
     var consultModel, consultEffort: String?
     var members, agentPresets: [AgentMember]?
@@ -386,6 +396,7 @@ struct Step: Codable, Identifiable, Equatable {
     var checkID, checkState, checkDetail: String?
     var changedPaths, dependencies, writeScopes: [String]?
     var attachments: [Attachment]?
+    var memoryRefs: [MemoryReference]?
     var provider: String?
     // A working member's latest messages and tool steps, oldest first.
     var updates: [Step]?
@@ -397,11 +408,27 @@ struct Step: Codable, Identifiable, Equatable {
     /// One line for a collapsed member card, taken from its newest step.
     var latestUpdate: String? {
         guard let last = updates?.last else { return nil }
-        let lines = last.body.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
+        // Walk from the relevant edge instead of splitting a multi-page update.
+        var remaining = last.body[...]
         if last.kind == "tool" {
-            return ([last.label(for: provider ?? "")] + lines.prefix(1)).joined(separator: " ")
+            let label = last.label(for: provider ?? "")
+            while !remaining.isEmpty {
+                let end = remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+                let first = String(remaining[..<end]).trimmed
+                if !first.isEmpty { return label + " " + first }
+                remaining = remaining[end...].dropFirst()
+            }
+            return label
         }
-        let line = lines.last { !$0.hasPrefix("```") } ?? ""
+        var line = ""
+        while !remaining.isEmpty {
+            let split = remaining.lastIndex(where: \.isNewline)
+            let start = split.map { remaining.index(after: $0) } ?? remaining.startIndex
+            line = String(remaining[start...]).trimmed
+            if !line.isEmpty, !line.hasPrefix("```") { break }
+            guard let split, split != remaining.startIndex else { return nil }
+            remaining = remaining[..<split]
+        }
         let plain = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
         let text = String(plain.drop { "#>-* ".contains($0) })
         return text.isEmpty ? nil : text
@@ -535,7 +562,9 @@ struct Turn: Codable, Identifiable, Equatable {
     var provider, botID, botName, groupID: String?
     var assignment: String?
     var codexAccess: CodexAccess?
+    var codexFast: Bool?
     var codexApproval: CodexApproval?
+    var approvalMemberJID: String?
     var teamFlow: TeamFlow?
     var teamInputs, teamMissing, teamInherited: [String]?
     var teamSnapshot: String?
@@ -616,9 +645,14 @@ struct Turn: Codable, Identifiable, Equatable {
     var canApply: Bool { phase == "done" && ["preview", "partial", "conflict", "reverted"].contains(merge) }
     var canUndo: Bool { phase == "done" && !written.isEmpty }
     func memberTitle(_ step: Step, name: String) -> String {
-        let peers = blocks.filter { $0.kind == "subagent" && $0.provider == step.provider }
-        guard peers.count > 1, let index = peers.firstIndex(where: { $0.id == step.id }) else { return name }
-        return "\(name) \(index + 1)"
+        var number = 0
+        var mine: Int?
+        for peer in blocks where peer.kind == "subagent" && peer.provider == step.provider {
+            number += 1
+            if mine == nil, peer.id == step.id { mine = number }
+            if number > 1, let mine { return "\(name) \(mine)" }
+        }
+        return name
     }
     var totalPlus: Int { files.reduce(0) { $0 + $1.plus } }
     var totalMinus: Int { files.reduce(0) { $0 + $1.minus } }
@@ -668,7 +702,11 @@ struct Turn: Codable, Identifiable, Equatable {
         case "conflict": return "需要处理冲突"
         case "undoConflict": return conflicts.isEmpty ? "撤回未完成" : "撤回遇到冲突"
         case "reverted": return "已撤回"
-        case "preview": return auto && !done ? "正在合并" : "待合并"
+        case "preview":
+            if let goal, !done && goal.state != "passed" {
+                return phase == "verify" ? "验收中，尚未合并" : "待验收"
+            }
+            return auto && !done ? "正在合并" : "待合并"
         default: return title
         }
     }

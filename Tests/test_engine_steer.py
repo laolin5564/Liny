@@ -137,6 +137,31 @@ class SteeringTests(unittest.TestCase):
         self.assertEqual(self.remote.attempts, [jid, before["jid"], after["jid"]])
         self.assertTrue(self.remote.jobs[jid]["options"]["steer"])
 
+    def test_direct_and_promoted_steers_keep_their_own_memory_snapshots(self):
+        original = dict(id=uid(), title="约定", body="主卡原版", revision=1, sourceSID=uid(), sourceJID=uid())
+        jid = self.run_first(memoryRefs=[original])
+        for rev, marker in ((2, "即时引导新版"), (3, "排队引导新版")):
+            note = dict(original, revision=rev, body=marker)
+            msg = self.message(memoryRefs=[note])
+            mid = msg["jid"]
+            if rev == 2:
+                msg["steerTo"] = jid
+            self.engine.command(msg)
+            if rev == 3:
+                self.engine.command(dict(op="promote", jid=mid, steerTo=jid))
+            self.engine.event(jid, where=lambda t: (mid, "sent") in states(t))
+            parent = self.engine.turns[jid]
+            card = next(b for b in parent["blocks"] if b["id"] == mid)
+            self.assertEqual(card["memoryRefs"], [note])
+            self.assertEqual(parent["memoryRefs"], [original])
+            parts = self.remote.receipts[mid][1]["message"]["content"]
+            self.assertEqual(parts[-1]["text"], msg["prompt"])
+            self.assertIn(marker, parts[0]["text"])
+            self.assertNotIn(original["body"], parts[0]["text"])
+        self.finish(jid)
+        self.engine.idle()
+        self.assertEqual(self.remote.attempts, [jid])
+
     def test_input_during_upload_reconnect_and_stream_text(self):
         first = self.message()
         jid = first["jid"]

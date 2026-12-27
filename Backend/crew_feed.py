@@ -57,10 +57,17 @@ def attach(card, child):
             text = block["kind"] == "text"
             recent.append(_item(block, text and not spoken))
             spoken = spoken or text
+    # A retry can retract a streamed answer, including the last visible step.
+    if not recent:
+        if not any(key in card for key in _FIELDS):
+            return False
+        clear(card)
+        return True
     recent.reverse()
-    if not recent or card.get("updates") == recent:
+    earlier = total - len(recent)
+    if card.get("updates") == recent and card.get("earlierUpdates") == earlier:
         return False
-    card.update(updates=recent, updatedAt=time.time(), earlierUpdates=total - len(recent))
+    card.update(updates=recent, updatedAt=time.time(), earlierUpdates=earlier)
     return True
 
 

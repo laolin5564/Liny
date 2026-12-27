@@ -15,14 +15,34 @@ extension Goal {
 /// Form section shared by a new task and a reply. nil keeps an ordinary message.
 struct GoalOptions: View {
     @Binding var command: String?
+    var focusOnOpen = false
+    @State private var suspendedCommand = ""
+    @FocusState private var editing: Bool
+
+    private var enabled: Binding<Bool> {
+        Binding(
+            get: { command != nil },
+            set: { on in
+                if on {
+                    command = command ?? suspendedCommand
+                    suspendedCommand = ""
+                    editing = true
+                } else if let current = command {
+                    // Only the open form remembers a temporary toggle. Submission still sees nil.
+                    suspendedCommand = current
+                    editing = false
+                    command = nil
+                }
+            })
+    }
 
     var body: some View {
         Section {
-            Toggle(isOn: Binding(get: { command != nil }, set: { command = $0 ? command ?? "" : nil })) {
+            Toggle(isOn: enabled) {
                 Label("目标模式", systemImage: "target")
             }
             .accessibilityIdentifier("goal.enabled")
-            if command != nil {
+            if let current = command {
                 TextField(
                     "验收命令，例如 swift test",
                     text: Binding(
@@ -32,11 +52,18 @@ struct GoalOptions: View {
                 )
                 .lineLimit(1...4).font(.callout.monospaced())
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($editing)
+                .onAppear { if focusOnOpen && current.isEmpty { editing = true } }
+                .accessibilityLabel("验收命令")
                 .accessibilityIdentifier("goal.command")
             }
         } footer: {
-            if command != nil {
-                Text("主持人会逐轮推进，并在电脑上运行这条命令，直到通过或需要你接手。开启自动合并时，验收通过后才会合并。")
+            if let current = command {
+                if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("请输入每轮结束后要在电脑上运行的验收命令。关闭目标模式即可按普通任务发送。")
+                } else {
+                    Text("每轮结束后，电脑会运行这条命令，直到通过或需要你接手。若开启自动合并，验收通过后才会合并。")
+                }
             }
         }
     }
@@ -47,7 +74,7 @@ struct GoalEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        Form { GoalOptions(command: $command) }
+        Form { GoalOptions(command: $command, focusOnOpen: true) }
             .navigationTitle("目标模式")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -65,9 +92,11 @@ struct GoalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
-                Label(goal.title, systemImage: goal.icon).font(.subheadline.weight(.semibold)).foregroundStyle(goal.tint)
+                Label(goal.title, systemImage: goal.icon)
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(goal.tint)
                 Spacer(minLength: 4)
                 Text("第 \(goal.round) 轮").font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    .fixedSize()
             }
             if !goal.detail.isEmpty {
                 Text(verbatim: goal.detail).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
@@ -90,19 +119,25 @@ struct GoalControls: View {
     @State private var failure = ""
 
     var body: some View {
-        if turn.canPauseGoal || turn.canResumeGoal || !failure.isEmpty {
+        if turn.canPauseGoal || turn.canResumeGoal {
             VStack(alignment: .leading, spacing: 6) {
                 if turn.canPauseGoal {
                     Button {
                         pause()
                     } label: {
                         if working {
-                            ProgressView().controlSize(.small)
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("正在请求暂停…")
+                            }
                         } else {
                             Label("本轮后暂停", systemImage: "pause")
                         }
                     }
                     .disabled(working).accessibilityIdentifier("goal.pause")
+                    if !failure.isEmpty {
+                        Text(verbatim: failure).foregroundStyle(.red).textSelection(.enabled)
+                    }
                 } else if turn.canResumeGoal {
                     Button {
                         resuming = true
@@ -111,9 +146,9 @@ struct GoalControls: View {
                     }
                     .accessibilityIdentifier("goal.resume")
                 }
-                if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
             }
             .font(.footnote).buttonStyle(.bordered)
+            .onChange(of: turn.canPauseGoal) { failure = "" }
             .sheet(isPresented: $resuming) {
                 NavigationStack { ResumeGoal(job: turn.id) }.presentationDetents([.medium, .large])
             }
@@ -142,6 +177,17 @@ private struct ResumeGoal: View {
             title: "继续目标", prompt: "补充说明（可选）", action: "继续", draftKey: "resume:" + job, optional: true
         ) { text in
             try await store.act(id: job) { .resumeGoal(requestID: $0, text: text) }
+            // A receipt can also mean the Mac tried and failed to start the next round.
+            // CrewComposer clears the note only when this closure returns successfully.
+            let turns = store.conversation?.timeline
+            let previous = turns?.turn(id: job)?.goal
+            let linked = previous?.nextJID?.isEmpty == false || turns?.contains { $0.goal?.previousJID == job } == true
+            guard linked else {
+                if let previous, previous.state == "blocked", !previous.detail.isEmpty {
+                    throw LinkFailure.rejected(previous.detail)
+                }
+                throw LinkFailure.rejected("已收到电脑回执，尚未看到下一轮。补充说明已保留，请查看最新进展。")
+            }
         } footer: {
             Text("可以说明调整后的做法、已处理的阻碍或新的限制。")
         }
@@ -158,11 +204,13 @@ struct ProgressSheet: View {
         List {
             if let detail = store.conversation, detail.session.id == sid {
                 if let turn = detail.goalTurn, let goal = turn.goal { goalSection(turn, goal, detail) }
-                if let turn = detail.turns.last(where: { !$0.crew.isEmpty }) { crewSection(turn) }
+                if let index = detail.timeline.crew { crewSection(detail.timeline[index]) }
                 if let journal = detail.journal, !journal.summary.isEmpty {
                     Section("关键进展") {
                         AnswerText(text: journal.summary).equatable()
-                        ForEach(detail.turns.filter { journal.sources.contains($0.id) }) { turn in
+                        let ids = Set(journal.sources)
+                        ForEach(detail.timeline.rows.filter { ids.contains($0.id) }) { row in
+                            let turn = detail.timeline[row.index]
                             link(turn.id, turn.prompt.isEmpty ? "查看来源" : turn.prompt, icon: "text.quote")
                         }
                     }
@@ -185,23 +233,27 @@ struct ProgressSheet: View {
         Section("目标") {
             VStack(alignment: .leading, spacing: 8) {
                 Label(goal.title, systemImage: goal.icon).font(.headline).foregroundStyle(goal.tint)
-                Text(verbatim: goal.objective).textSelection(.enabled)
+                if !goal.objective.isEmpty {
+                    Text(verbatim: goal.objective).textSelection(.enabled)
+                }
                 if !goal.detail.isEmpty {
                     Text(verbatim: goal.detail).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                GoalControls(turn: turn)
+                GoalControls(turn: turn).id("progress.controls." + turn.id)
             }
             .padding(.vertical, 4)
             LabeledContent("轮次") { Text("第 \(goal.round) 轮").monospacedDigit() }
             if !goal.command.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("验收命令").font(.subheadline)
-                    Text(verbatim: goal.command).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                    Text(verbatim: goal.command).font(.callout.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
             }
             if let check = turn.verification { VerificationCard(check: check) }
-            ForEach(detail.turns.filter { $0.goal?.id == goal.id }) { round in
+            ForEach(detail.timeline.rows.filter { detail.timeline[$0.index].goal?.id == goal.id }) { row in
+                let round = detail.timeline[row.index]
                 if let item = round.goal {
                     link(round.id, "第 \(item.round) 轮 · \(item.title)", icon: item.icon)
                 }

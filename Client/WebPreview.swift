@@ -54,19 +54,25 @@ struct WebPreview: View {
             }.frame(height: 50).padding(.horizontal, 13)
             DividerLine()
             HStack(spacing: 2) {
-                IconAction("chevron.left", "后退", size: 12, length: 23) { browser.view.goBack() }
-                    .disabled(!browser.canGoBack)
-                IconAction("chevron.right", "前进", size: 12, length: 23) { browser.view.goForward() }
-                    .disabled(!browser.canGoForward)
+                IconAction("chevron.left", "后退", size: 12, length: 23) {
+                    restoreAddress()
+                    browser.view.goBack()
+                }.disabled(!browser.canGoBack)
+                IconAction("chevron.right", "前进", size: 12, length: 23) {
+                    restoreAddress()
+                    browser.view.goForward()
+                }.disabled(!browser.canGoForward)
                 IconAction(
                     browser.loading ? "xmark" : "arrow.clockwise", browser.loading ? "停止加载" : "重新载入",
                     size: 12, length: 23
                 ) {
+                    restoreAddress()
                     if browser.loading { browser.view.stopLoading() } else { browser.reload() }
                 }.disabled(browser.page == nil && !browser.loading)
                 HStack(spacing: 3) {
                     TextField("网址或 localhost:端口", text: $address)
                         .textFieldStyle(.plain).focused($addressFocused).onSubmit { submit() }
+                        .onExitCommand { restoreAddress() }
                         .font(.system(size: 12.5)).help(address)
                     IconAction("arrow.right", "前往", size: 11, length: 22) { submit() }
                 }.padding(.leading, 9).padding(.trailing, 3).frame(height: 28)
@@ -77,7 +83,16 @@ struct WebPreview: View {
                 HStack {
                     Text(error).font(.system(size: 12)).foregroundStyle(Ink.amber).lineLimit(3).help(error)
                     Spacer(minLength: 5)
-                    IconAction("xmark", "关闭提示", size: 10, length: 20) { browser.issue = nil }
+                    if let retry = browser.retryURL {
+                        Button("重试") { navigate(retry) }.buttonStyle(SoftStyle()).fixedSize()
+                            .help(PreviewAddress.label(retry, project: browser.project))
+                    }
+                    IconAction("xmark", "关闭提示", size: 10, length: 20) {
+                        if !addressFocused, browser.retryURL != nil, let page = browser.page {
+                            address = page.absoluteString
+                        }
+                        browser.report(nil)
+                    }
                 }.padding(9)
             }
             ZStack {
@@ -130,8 +145,11 @@ struct WebPreview: View {
             .onChange(of: browser.page) { _, page in
                 if let page {
                     ws.previewURL = page
-                    if !addressFocused { address = page.absoluteString }
+                    if !addressFocused { address = (browser.retryURL ?? page).absoluteString }
                 }
+            }
+            .onChange(of: browser.retryURL) { _, url in
+                if let url, !addressFocused { address = url.absoluteString }
             }
     }
 
@@ -179,9 +197,16 @@ struct WebPreview: View {
         browser.load(url)
     }
 
+    private func restoreAddress() {
+        addressFocused = false
+        address = browser.page?.absoluteString ?? ""
+        browser.report(nil)
+    }
+
     private func submit() {
         guard let url = PreviewAddress.resolve(address, project: ws.currentProject?.url) else {
-            browser.issue = "请输入完整网址、本机地址或 HTML 文件路径。"
+            browser.report("请输入完整网址、本机地址或 HTML 文件路径。")
+            addressFocused = true
             return
         }
         navigate(url)
@@ -208,7 +233,7 @@ struct WebPreview: View {
                     return
                 }
                 ws.pasteImages([data])
-            } catch { browser.issue = "截图失败，请等页面加载完成后重试。" }
+            } catch { browser.report("截图失败，请等页面加载完成后重试。") }
         }
     }
 }
@@ -275,7 +300,8 @@ private struct PreviewSurface: NSViewRepresentable {
     let view: WKWebView
     private let world = WKContentWorld.world(name: "LinyPreviewPicker")
     @Published var page: URL?
-    @Published var issue: String?
+    @Published private(set) var issue: String?
+    @Published private(set) var retryURL: URL?
     @Published var loading = false
     @Published var ready = false
     @Published var picking = false
@@ -284,6 +310,8 @@ private struct PreviewSurface: NSViewRepresentable {
     @Published var canGoForward = false
     var project: URL?
     var requested: URL?
+    private var activeNavigation: WKNavigation?
+    private let superseded = NSHashTable<WKNavigation>.weakObjects()
     private var observations: [NSKeyValueObservation] = []
 
     override init() {
@@ -313,19 +341,32 @@ private struct PreviewSurface: NSViewRepresentable {
         if page != view.url { page = view.url }
     }
 
+    func report(_ message: String?, retry: URL? = nil) {
+        issue = message
+        retryURL = retry
+    }
+
     func load(_ url: URL) {
-        issue = nil
+        let navigation: WKNavigation?
         if url.isFileURL {
             guard FileManager.default.fileExists(atPath: url.path) else {
-                issue = "找不到这个 HTML 文件。"
+                report("找不到这个 HTML 文件。", retry: url)
                 return
             }
             let folder = url.deletingLastPathComponent()
             let root = project.flatMap { url.path.hasPrefix($0.path + "/") ? $0 : nil } ?? folder
-            view.loadFileURL(url, allowingReadAccessTo: root)
+            navigation = view.loadFileURL(url, allowingReadAccessTo: root)
         } else {
-            view.load(URLRequest(url: url))
+            navigation = view.load(URLRequest(url: url))
         }
+        guard let navigation else {
+            report("未能开始加载页面。", retry: url)
+            return
+        }
+        // Two address submissions can both precede WebKit's first didStart callback.
+        if let previous = activeNavigation, previous !== navigation { superseded.add(previous) }
+        activeNavigation = navigation
+        report(nil)
         requested = url
     }
 
@@ -338,7 +379,7 @@ private struct PreviewSurface: NSViewRepresentable {
         picking = value
         view.evaluateJavaScript("globalThis.linyPick(\(value))", in: nil, in: world) { [weak self] result in
             if case .failure = result, value, let self, self.picking {
-                self.issue = "此页面无法点选，请重新载入。"
+                self.report("此页面无法点选，请重新载入。")
                 self.picking = false
             }
         }
@@ -358,30 +399,57 @@ private struct PreviewSurface: NSViewRepresentable {
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let navigation, superseded.contains(navigation) { return }
+        if navigation !== activeNavigation { requested = nil }
+        activeNavigation = navigation
         picking = false
-        issue = nil
+        report(nil)
         ready = false
         loading = true
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard navigation === activeNavigation else { return }
+        activeNavigation = nil
         loading = false
         ready = true
         requested = nil
         syncPage()
         pick(false)
     }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failed(navigation, error)
+    }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error)
     {
-        failed(error)
+        failed(navigation, error)
     }
 
-    private func failed(_ error: Error) {
+    private func failed(_ navigation: WKNavigation?, _ error: Error) {
+        // A cancelled request can report failure after the next load has started.
+        guard navigation === activeNavigation else { return }
+        activeNavigation = nil
+        let attempted = requested
         requested = nil
         loading = false
         ready = view.url != nil
-        if (error as NSError).code != NSURLErrorCancelled { issue = error.localizedDescription }
+        // A failed navigation leaves the old document alive, including its
+        // click handler and any active outline in the isolated script world.
+        pick(false)
+        if (error as NSError).code != NSURLErrorCancelled {
+            // Only explicit address and file loads can be replayed as a fresh GET.
+            report(error.localizedDescription, retry: attempted)
+        }
         syncPage()
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let attempted = requested
+        activeNavigation = nil
+        requested = nil
+        picking = false
+        ready = false
+        loading = false
+        report("网页进程已退出，请重新载入页面。", retry: attempted)
     }
 
     func webView(

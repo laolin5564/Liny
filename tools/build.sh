@@ -19,6 +19,23 @@ cache="$(cd "$cache" && pwd)"
 buildTemp="${TMPDIR:-/tmp}"
 tmp="$(mktemp -d "${buildTemp%/}/minicode-build.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+if [[ "$style" == release ]]; then
+  # Local releases must include uncommitted inputs, including tests and private artwork.
+  # Only reuse the packaging environment. Never pick up an old engine, icon or hook cache.
+  workspace="$repo"
+  if [[ -n "${MINICODE_BUILD_PYTHON:-}" && "$MINICODE_BUILD_PYTHON" != /* ]]; then
+    MINICODE_BUILD_PYTHON="$repo/$MINICODE_BUILD_PYTHON"
+  elif [[ -z "${MINICODE_BUILD_PYTHON:-}" && -x "$cache/pack-env/bin/python" ]]; then
+    MINICODE_BUILD_PYTHON="$cache/pack-env/bin/python"
+  fi
+  cache="$tmp/cache"
+  mkdir "$cache"
+  export PYINSTALLER_CONFIG_DIR="$tmp/pyinstaller"
+  python3 -B tools/release_source.py capture "$tmp/source" "$tmp/build-inputs.sha256" > "$tmp/Source.sha256"
+  echo "正式版源码清单 $(cat "$tmp/Source.sha256")"
+  cd "$tmp/source"
+  repo="$PWD"
+fi
 name=Liny
 options=(-O -whole-module-optimization)
 signOptions=()
@@ -62,7 +79,23 @@ for source in Client/*.swift; do
   client+=("$source")
 done
 swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -O tools/screen.swift -o "$app/Contents/Helpers/LinyVision"
-swiftc -swift-version 5 -target arm64-apple-macosx14.0 "${options[@]}" -module-name "$name" -j 6 "${client[@]}" -o "$app/Contents/MacOS/$name"
+compile_client() {
+  swiftc -swift-version 5 -target arm64-apple-macosx14.0 "${options[@]}" -module-name "$name" -j 6 "${client[@]}" -o "$app/Contents/MacOS/$name"
+}
+if [[ "$style" == release ]]; then
+  python3 -B tools/release_source.py verify "$tmp/Source.sha256" "$repo" "$workspace"
+  compile_client &
+  compiler=$!
+  result=0
+  LINY_PYTHON="$noticePython" LINY_TEST_ENGINE="$app/Contents/Helpers/MiniEngine" \
+    ./tools/check.sh | tee "$tmp/full.log" || result=$?
+  wait "$compiler"
+  if (( result != 0 )); then exit "$result"; fi
+  python3 -B tools/release_source.py verify "$tmp/Source.sha256" "$repo" "$workspace"
+  cp "$tmp/Source.sha256" "$app/Contents/Resources/"
+else
+  compile_client
+fi
 python3 -B tools/signing.py sign "$app" ${signOptions[@]+"${signOptions[@]}"}
 if [[ -e "$target/$name.app" ]]; then
   existing=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/$name.app/Contents/Info.plist")
@@ -76,5 +109,8 @@ if ! ditto --norsrc --noextattr "$app" "$target/$name.app" || ! python3 -B tools
     mv "$tmp/old.app" "$target/$name.app"
   fi
   exit 1
+fi
+if [[ "$style" == release ]]; then
+  cp "$tmp/build-inputs.sha256" "$tmp/full.log" "$target/"
 fi
 echo "Built $target/$name.app"

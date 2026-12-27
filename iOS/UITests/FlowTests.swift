@@ -6,6 +6,9 @@ final class FlowTests: XCTestCase {
 
     private func launch(reset: Bool) {
         continueAfterFailure = false
+        // A failed orientation assertion can interrupt Swift's defer cleanup.
+        // Every fresh fixture starts in its own known layout.
+        if reset, XCUIDevice.shared.orientation != .portrait { XCUIDevice.shared.orientation = .portrait }
         app.launchArguments = ["-local-relay", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         if reset { app.launchArguments.append("-reset-test-device") }
         app.launch()
@@ -21,6 +24,14 @@ final class FlowTests: XCTestCase {
         return item
     }
 
+    // The iOS 26 toolbar wraps a Button in a second, always-enabled
+    // accessibility group with the same identifier. Inspect the control.
+    private var newTaskSend: XCUIElement {
+        let button = app.buttons["newTask.send"].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
+        return button
+    }
+
     private func capture(_ name: String) {
         let image = XCTAttachment(screenshot: app.screenshot())
         image.name = name
@@ -34,9 +45,20 @@ final class FlowTests: XCTestCase {
         return item
     }
 
+    private func selectScope(_ title: String) {
+        _ = find("list.search")
+        let menu = app.descendants(matching: .any)["filter.menu"].firstMatch
+        if menu.exists { menu.tap() }
+        row(title).tap()
+    }
+
     private func pair(liny2: Bool = false) {
         launch(reset: true)
         find("pair.manual").tap()
+        submitPairingLink(liny2: liny2)
+    }
+
+    private func submitPairingLink(liny2: Bool) {
         let input = find("pair.link")
         input.tap()
         let code = liny2 ? "EhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhI" : "ERERERERERERERERERERERERERERERERERERERERERE"
@@ -57,7 +79,8 @@ final class FlowTests: XCTestCase {
         let scan = find("pair.scan")
         capture("Pairing")
         scan.tap()
-        let back = app.buttons["返回上一页"]
+        // The scanner's fallback message is only present when the camera is unavailable.
+        let back = app.navigationBars.buttons["取消"]
         XCTAssertTrue(back.waitForExistence(timeout: 6))
         back.tap()
         find("pair.manual").tap()
@@ -65,11 +88,17 @@ final class FlowTests: XCTestCase {
         input.tap()
         input.typeText("bad-link")
         find("pair.connect").tap()
-        XCTAssertTrue(
-            app.descendants(matching: .any).matching(
-                NSPredicate(format: "label CONTAINS %@", "完整配对链接")
-            ).firstMatch.waitForExistence(timeout: 6))
-        XCTAssertTrue(find("pair.scan").isEnabled)
+        let issue = find("pair.issue")
+        XCTAssertTrue(issue.label.contains("完整配对链接"), issue.label)
+        XCTAssertTrue(find("pair.connect").isEnabled)
+        let rescan = app.buttons.matching(NSPredicate(format: "identifier == 'pair.scan' AND label == '改用扫码'"))
+            .firstMatch
+        XCTAssertTrue(rescan.waitForExistence(timeout: 6) && rescan.isEnabled)
+        // Correct the failed input in the same sheet without reading the secure field.
+        app.buttons["清空输入"].tap()
+        XCTAssertTrue(issue.waitForNonExistence(timeout: 6))
+        XCTAssertFalse(find("pair.connect").isEnabled)
+        submitPairingLink(liny2: false)
     }
 
     func testReviewAndReconnect() {
@@ -126,7 +155,12 @@ final class FlowTests: XCTestCase {
         prompt.tap()
         prompt.typeText("Review SearchBar")
         capture("Compose")
-        find("newTask.recipients").tap()
+        // The full settings row can lie underneath the keyboard accessory.
+        // Use the visible, thumb-reachable control and verify no premature send.
+        let people = find("newTask.quickRecipients")
+        XCTAssertTrue(people.isHittable)
+        people.tap()
+        XCTAssertFalse(app.descendants(matching: .any)["reply.prompt"].exists)
         find("target.agent:claude").tap()
         capture("Recipients")
         find("targets.done").tap()
@@ -222,6 +256,50 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(item.waitForExistence(timeout: 8), app.debugDescription)
     }
 
+    func testLongConversationOpensAndReturnsToLatest() {
+        pair()
+        row("随手记").tap()
+        row("导出带标签的笔记").tap()
+
+        let composer = find("reply.options")
+        let end = app.staticTexts["最后一篇笔记已导出。"]
+        let latest = app.buttons["thread.latest"]
+        // A tall final turn can exist in the accessibility tree with its last line offscreen.
+        func checkEnd(line: UInt = #line) {
+            XCTAssertTrue(end.waitForExistence(timeout: 8), app.debugDescription, line: line)
+            XCTAssertTrue(end.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription, line: line)
+            XCTAssertLessThanOrEqual(end.frame.maxY, composer.frame.minY, line: line)
+            XCTAssertFalse(latest.exists, line: line)
+        }
+        checkEnd()
+        let originalY = end.frame.maxY
+        app.swipeDown()
+        XCTAssertTrue(latest.waitForExistence(timeout: 5), app.debugDescription)
+        // Scroll far enough to unmount the latest turn completely.
+        app.swipeDown()
+        app.swipeDown()
+        XCTAssertTrue(latest.isHittable)
+        XCTAssertFalse(end.exists && end.isHittable)
+        latest.tap()
+        checkEnd()
+        XCTAssertEqual(end.frame.maxY, originalY, accuracy: 2)
+
+        // Grow the same reply without sending a message (which would force a separate jump).
+        let wrap = find("answer.code.wrap")
+        XCTAssertTrue(wrap.isHittable)
+        wrap.tap()
+        XCTAssertEqual(wrap.value as? String, "已开启")
+        checkEnd()
+        XCTAssertEqual(end.frame.maxY, originalY, accuracy: 2)
+
+        find("reply.prompt").tap()
+        find("reply.dismissKeyboard")
+        checkEnd()
+        find("reply.dismissKeyboard").tap()
+        checkEnd()
+        XCTAssertEqual(end.frame.maxY, originalY, accuracy: 2)
+    }
+
     func testRichReplyTable() {
         pair()
         row("光影相册").tap()
@@ -272,6 +350,14 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(end.isHittable, app.debugDescription)
         XCTAssertEqual(end.label, "10.2 km")
         capture("WideTableEnd")
+        let x = end.frame.minX
+        find("answer.table.rows").tap()
+        let first = find("answer.row.1.0")
+        XCTAssertTrue(first.label.contains("周次") && first.label.contains("上周"), first.label)
+        capture("WideTableRows")
+        find("answer.table.done").tap()
+        XCTAssertTrue(end.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(end.frame.minX, x, accuracy: 2)
     }
 
     func testSteeringQueueAndPromotion() {
@@ -305,6 +391,17 @@ final class FlowTests: XCTestCase {
         let command = find("goal.command")
         command.tap()
         command.typeText("make check")
+        let toggle = find("goal.enabled")
+        // On iOS 26 a form switch exposes the entire row to XCTest. Touch
+        // the track, not the middle of the row that can only dismiss the keyboard.
+        func changeGoal() {
+            let x = max(0.5, 1 - 26 / max(toggle.frame.width, 1))
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
+        }
+        changeGoal()
+        XCTAssertTrue(command.waitForNonExistence(timeout: 6), app.debugDescription)
+        changeGoal()
+        XCTAssertEqual(find("goal.command").value as? String, "make check")
         find("goal.done").tap()
         let prompt = find("reply.prompt")
         prompt.tap()
@@ -557,17 +654,17 @@ final class FlowTests: XCTestCase {
         back()
         find("inbox.connection")
         XCTAssertTrue(row("随手记").label.contains("1 未读"))
-        row("待处理 1").tap()
+        selectScope("待处理 1")
         _ = row("调整搜索栏间距")
         capture("Attention")
-        row("进行中 1").tap()
+        selectScope("进行中 1")
         _ = row("检查图片缓存")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "调整搜索栏间距")).firstMatch.exists)
-        row("未读 3").tap()
+        selectScope("未读 3")
         _ = row("审查离线同步逻辑")
         XCTAssertTrue(row("随手记").label.contains("未读 1 · 共 3"))
         capture("Unread")
-        row("全部").tap()
+        selectScope("全部")
         let search = find("list.search")
         search.tap()
         search.typeText("Codex")
@@ -671,10 +768,16 @@ final class FlowTests: XCTestCase {
     func testProjectSearchAndEarlierReview() {
         pair()
         row("随手记").tap()
+        selectScope("待处理 1")
         let search = find("list.search")
         search.tap()
-        search.typeText("Antigravity")
+        search.typeText("Antigravity\n")
+        // The only matching task is outside this scope. Widening the scope keeps the query.
+        let reset = find("filter.reset")
+        XCTAssertEqual(reset.label, "查看全部 1 个匹配对话")
+        reset.tap()
         _ = row("导出带标签的笔记")
+        XCTAssertEqual(search.value as? String, "Antigravity")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "调整搜索栏间距")).firstMatch.exists)
         find("list.clear").tap()
         row("调整搜索栏间距").tap()
@@ -684,7 +787,7 @@ final class FlowTests: XCTestCase {
         find("reply.send").tap()
         find("thread.review")
         back()
-        row("待处理 1").tap()
+        selectScope("待处理 1")
         row("调整搜索栏间距").tap()
         find("thread.review").tap()
         find("turn.apply")
@@ -695,5 +798,639 @@ final class FlowTests: XCTestCase {
         back()
         find("filter.reset").tap()
         _ = row("导出带标签的笔记")
+    }
+}
+
+extension FlowTests {
+    private func openNoteHistory() {
+        row("随手记").tap()
+        find("project.compose")
+        let history = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "导出带标签的笔记")).firstMatch
+        if !history.exists || !history.isHittable { app.swipeUp() }
+        row("导出带标签的笔记").tap()
+        find("reply.prompt")
+    }
+
+    @discardableResult private func visibleNoteEnd(line: UInt = #line) -> CGFloat {
+        let end = app.staticTexts["最后一篇笔记已导出。"]
+        XCTAssertTrue(end.waitForExistence(timeout: 8), line: line)
+        XCTAssertTrue(end.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription, line: line)
+        XCTAssertTrue(app.buttons["thread.latest"].waitForNonExistence(timeout: 3), line: line)
+        let frame = end.frame
+        XCTAssertLessThanOrEqual(frame.maxY, find("reply.options").frame.minY, line: line)
+        XCTAssertGreaterThanOrEqual(frame.minX, app.frame.minX, line: line)
+        XCTAssertLessThanOrEqual(frame.maxX, app.frame.maxX, line: line)
+        return frame.maxY
+    }
+
+    private var noteCode: XCUIElement {
+        let tags = (1...40).map { "tag-\($0)" }.joined(separator: ", ")
+        // XCUI's identifier subscript is limited to 128 characters. Match the full label.
+        return app.staticTexts.matching(NSPredicate(format: "label == %@", "tags: [\(tags)]")).firstMatch
+    }
+
+    func testAccessibleNoteReflowAcrossRotations() {
+        let device = XCUIDevice.shared
+        let previous = device.orientation
+        defer { device.orientation = previous }
+        device.orientation = .portrait
+        pair()
+        // Relaunch only the paired test app. Leave the simulator's text size unchanged.
+        app.terminate()
+        app.launchArguments.removeAll { $0 == "-reset-test-device" }
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
+        app.launch()
+        find("filter.menu")  // ListControls shows this menu only at accessibility sizes.
+        openNoteHistory()
+        let initialY = visibleNoteEnd()
+        let code = noteCode
+        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        let singleLineHeight = code.frame.height
+        let wrap = find("answer.code.wrap")
+        XCTAssertEqual(wrap.value as? String, "已关闭")
+        wrap.tap()
+        XCTAssertEqual(visibleNoteEnd(), initialY, accuracy: 2)
+        XCTAssertEqual(wrap.value as? String, "已开启")
+        let portrait = code.frame
+        XCTAssertGreaterThan(portrait.height, singleLineHeight)
+        XCTAssertLessThanOrEqual(portrait.width, app.frame.width)
+
+        device.orientation = .landscapeLeft
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        visibleNoteEnd()
+        XCTAssertEqual(wrap.value as? String, "已开启")
+        XCTAssertGreaterThan(code.frame.width, portrait.width)
+        XCTAssertLessThan(code.frame.height, portrait.height)
+        XCTAssertGreaterThan(code.frame.height, singleLineHeight)
+
+        device.orientation = .portrait
+        XCTAssertLessThan(app.frame.width, app.frame.height)
+        XCTAssertEqual(visibleNoteEnd(), initialY, accuracy: 2)
+        XCTAssertEqual(code.frame.height, portrait.height, accuracy: 2)
+        XCTAssertEqual(wrap.value as? String, "已开启")
+    }
+
+    func testNoteDraftAndSoftwareKeyboardDismissalInLandscape() throws {
+        let device = XCUIDevice.shared
+        let previous = device.orientation
+        defer { device.orientation = previous }
+        device.orientation = .portrait
+        // Check the simulator's keyboard on the pairing screen first. Losing focus
+        // in the conversation itself must fail the test, even before rotation.
+        launch(reset: true)
+        find("pair.manual").tap()
+        find("pair.link").tap()
+        let keyboard = app.keyboards.firstMatch
+        try XCTSkipUnless(keyboard.waitForExistence(timeout: 3), "配对时未显示软件键盘，无法测量遮挡与收起")
+        submitPairingLink(liny2: false)
+        openNoteHistory()
+        let portraitY = visibleNoteEnd()
+        let input = find("reply.prompt")
+        input.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        let draft = "Draft 101"
+        input.typeText(draft)
+        visibleNoteEnd()
+
+        device.orientation = .landscapeRight
+        XCTAssertGreaterThan(app.frame.width, app.frame.height)
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 3))
+        XCTAssertEqual(input.value as? String, draft)
+        let send = find("reply.send")
+        let dismiss = find("reply.dismissKeyboard")
+        XCTAssertTrue(send.isEnabled && send.isHittable && dismiss.isHittable)
+        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 1)
+        dismiss.tap()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, draft)
+        visibleNoteEnd()
+
+        device.orientation = .portrait
+        XCTAssertLessThan(app.frame.width, app.frame.height)
+        XCTAssertEqual(visibleNoteEnd(), portraitY, accuracy: 2)
+        XCTAssertEqual(input.value as? String, draft)
+        XCTAssertTrue(send.isEnabled && send.isHittable)
+    }
+
+    func testHorizontalCodeDragThenVerticalHistoryDrag() {
+        pair()
+        openNoteHistory()
+        let initialY = visibleNoteEnd()
+        // Run the same gestures on iOS 17 (DragGesture) and iOS 18+ (scroll phases).
+        let code = noteCode
+        XCTAssertTrue(code.waitForExistence(timeout: 5))
+        let original = code.frame
+        let y = original.midY / app.frame.height
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: y))
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: y))
+        right.press(forDuration: 0.08, thenDragTo: left)
+        // Some OS versions clip the reported accessibility frame to the horizontal viewport.
+        if original.width > app.frame.width { XCTAssertLessThan(code.frame.minX, original.minX) }
+        XCTAssertEqual(visibleNoteEnd(), initialY, accuracy: 2)
+        // Make a layout change after the horizontal gesture to expose a lost follow state.
+        find("answer.code.wrap").tap()
+        XCTAssertEqual(visibleNoteEnd(), initialY, accuracy: 2)
+
+        app.swipeDown()
+        let latest = find("thread.latest")
+        XCTAssertTrue(latest.isHittable)
+        let end = app.staticTexts["最后一篇笔记已导出。"]
+        XCTAssertFalse(end.exists && end.isHittable)
+        capture("HistoryDrag-" + ProcessInfo.processInfo.operatingSystemVersionString)
+        latest.tap()
+        XCTAssertEqual(visibleNoteEnd(), initialY, accuracy: 2)
+    }
+
+    func testBackgroundAndReturnKeepQuestionAndConversationDraftsSeparate() {
+        pair()
+        find("inbox.compose").tap()
+        let prompt = find("newTask.prompt")
+        prompt.tap()
+        prompt.typeText("Request clarification")
+        find("newTask.send").tap()
+        find("question.title")
+        let reply = find("reply.prompt")
+        reply.tap()
+        reply.typeText("Check margins")
+        back()
+        find("questions.open").tap()
+        let answer = find("question.text")
+        answer.tap()
+        answer.typeText("PDF")
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+        XCTAssertEqual(find("question.text").value as? String, "PDF")
+        find("question.answer").tap()
+        find("questions.empty")
+        back()
+        row("Request clarification").tap()
+        containsText("已选导出格式 PDF")
+        XCTAssertEqual(find("reply.prompt").value as? String, "Check margins")
+        XCTAssertFalse(app.buttons["question.answer"].exists)
+    }
+}
+
+
+extension FlowTests {
+    func testThreadFindReturnsToTheSameOlderPrompt() throws {
+        pair()
+        row("随手记").tap()
+        row("导出带标签的笔记").tap()
+        let end = app.staticTexts["最后一篇笔记已导出。"]
+        XCTAssertTrue(end.waitForExistence(timeout: 8))
+        XCTAssertTrue(end.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        // Start away from the bottom. A close that simply jumps to latest must fail.
+        let prompts = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "核对第 "))
+        var anchor: XCUIElement?
+        for _ in 0..<6 {
+            app.swipeDown()
+            anchor = prompts.allElementsBoundByIndex.first(where: { $0.isHittable })
+            if anchor != nil { break }
+        }
+        let visible = try XCTUnwrap(anchor)
+        let label = visible.label
+        let y = visible.frame.midY
+        XCTAssertTrue(find("thread.latest").isHittable)
+        capture("ThreadFindBefore")
+
+        find("thread.find").tap()
+        let query = find("thread.find.query")
+        query.tap()
+        query.typeText("17")
+        let count = find("thread.find.count")
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "1/3", timeout: 5))
+        let text = find("thread.find.text")
+        let prompt = "核对第 17 批笔记。"
+        // Reading a hit includes context. Copy still returns the exact field.
+        let context = try XCTUnwrap(text.value as? String)
+        XCTAssertTrue(context.contains(prompt))
+        XCTAssertTrue(context.contains("笔记 1 的标签已保留。"))
+        #if targetEnvironment(simulator)
+        find("thread.find.copy").tap()
+        find("thread.find.clear").tap()
+        // Paste in Liny itself. A direct UIPasteboard read from the separate
+        // test-runner process would block on iOS cross-app privacy settings.
+        query.press(forDuration: 1)
+        let paste = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ OR label == %@", "粘贴", "Paste")
+        ).firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 4))
+        paste.tap()
+        XCTAssertEqual(query.value as? String, prompt)
+        find("thread.find.clear").tap()
+        query.typeText("17")
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "1/3", timeout: 5))
+        #endif
+        capture("ThreadFindOldPrompt")
+
+        // The final reply has two occurrences, one in prose and one in the YAML.
+        find("thread.find.next").tap()
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "2/3", timeout: 5))
+        XCTAssertTrue((text.value as? String)?.contains("笔记 17 的标签已保留。") == true)
+        find("thread.find.next").tap()
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "3/3", timeout: 5))
+        XCTAssertTrue((text.value as? String)?.contains("tag-17,") == true)
+        find("thread.find.previous").tap()
+        XCTAssertTrue(count.wait(for: \.label, toEqual: "2/3", timeout: 5))
+
+        query.tap()
+        query.typeText("0000")
+        find("thread.find.empty")
+        XCTAssertFalse(text.exists)
+        find("thread.find.done").tap()
+
+        let restored = app.staticTexts[label]
+        XCTAssertTrue(restored.waitForExistence(timeout: 5))
+        XCTAssertTrue(restored.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(restored.frame.midY, y, accuracy: 4)
+        XCTAssertTrue(find("thread.latest").isHittable)
+        capture("ThreadFindRestored")
+    }
+}
+
+
+extension FlowTests {
+    func testAwayAnswerContinueAndReviewOriginalFile() {
+        // The fixture gives each pairing its own workspace. Seed a question in a
+        // thread that already has a file awaiting review, then cold-start paired.
+        pair(liny2: true)
+        let title = "调整搜索栏间距"
+        row(title).tap()
+        find("file.diff.SearchBar.swift")
+        let seed = find("reply.prompt")
+        seed.tap()
+        seed.typeText("Request clarification")
+        find("reply.send").tap()
+        find("question.title")
+        app.terminate()
+        launch(reset: false)
+
+        let inbox = find("questions.open")
+        capture("AwayHome")
+        inbox.tap()
+        XCTAssertTrue(find("question.title").label.contains("笔记要导出为什么格式"))
+        let answer = find("question.text")
+        XCTAssertTrue(answer.isEnabled)
+        answer.tap()
+        answer.typeText("PDF")
+        XCTAssertEqual(answer.value as? String, "PDF")
+        capture("AwayAnswer")
+        find("question.answer").tap()
+        find("questions.empty")
+        back()
+
+        // A disappearing card alone does not prove the original thread received the answer.
+        row(title).tap()
+        let heading = find("thread.title").label
+        XCTAssertTrue(heading.contains(title) && heading.contains("随手记"), heading)
+        containsText("已选导出格式 PDF")
+        XCTAssertFalse(app.buttons["question.answer"].exists)
+        let input = find("reply.prompt")
+        input.tap()
+        input.typeText("Keep 16 pt")
+        XCTAssertEqual(input.value as? String, "Keep 16 pt")
+        find("reply.send").tap()
+        containsText("已收到补充说明")
+        containsText("Keep 16 pt")
+        capture("AwayFollowUp")
+
+        // Navigating to the older patch and refreshing its merge status must
+        // leave the next unsent message in the composer.
+        input.tap()
+        input.typeText("Check dark mode")
+        find("reply.dismissKeyboard").tap()
+        let review = find("thread.review")
+        XCTAssertTrue(review.label.contains("待合并"), review.label)
+        review.tap()
+        let file = find("file.diff.SearchBar.swift")
+        XCTAssertTrue(file.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+        file.tap()
+        let search = find("diff.find")
+        XCTAssertTrue(search.wait(for: \.isEnabled, toEqual: true, timeout: 5), app.debugDescription)
+        capture("AwayOriginalPatch")
+        find("diff.done").tap()
+        find("turn.apply").tap()
+        find("turn.undo")
+        containsText("已合并到 Mac")
+        XCTAssertTrue(review.waitForNonExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(input.value as? String, "Check dark mode")
+        XCTAssertTrue(find("reply.send").isEnabled)
+        capture("AwayMerged")
+    }
+}
+
+
+#if targetEnvironment(simulator)
+import UIKit
+
+extension FlowTests {
+    func testHardwareReturnInsertsNewlineAndCommandReturnSends() {
+        pair()
+        find("inbox.compose").tap()
+        let prompt = find("newTask.prompt")
+        prompt.tap()
+        prompt.typeText("First")
+        // XCTest translates a literal line feed into HID Return (usage 40).
+        // On these iOS simulators XCUIKeyboardKey.return sends no key event.
+        prompt.typeKey("\n", modifierFlags: [])
+        prompt.typeText("Second")
+        XCTAssertEqual(prompt.value as? String, "First\nSecond")
+        XCTAssertTrue(newTaskSend.isEnabled)
+        prompt.typeKey("\n", modifierFlags: .command)
+        let reply = find("reply.prompt")
+        containsText("已收到任务")
+        reply.tap()
+        reply.typeText("Keep")
+        reply.typeKey("\n", modifierFlags: [])
+        reply.typeText("Both")
+        XCTAssertEqual(reply.value as? String, "Keep\nBoth")
+        XCTAssertTrue(find("reply.send").isHittable)
+        reply.typeKey("\n", modifierFlags: .command)
+        containsText("已收到补充说明")
+    }
+
+    func testNewTaskLongPasteIsEditableWithoutSending() {
+        pair(liny2: true)
+        find("inbox.compose").tap()
+        let prompt = find("newTask.prompt")
+        prompt.tap()
+        // Simulator only. Never read the user's clipboard or publish to Universal Clipboard.
+        let body = (1...256).map { "第\($0)行　👩🏽‍💻 核对 e\u{301} 与 #\($0)" }.joined(separator: "\n") + "\n保留@"
+        UIPasteboard.general.setItems(
+            [["public.utf8-plain-text": body]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
+        prompt.press(forDuration: 1)
+        let paste = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ OR label == %@", "粘贴", "Paste")
+        ).firstMatch
+        XCTAssertTrue(paste.waitForExistence(timeout: 4))
+        paste.tap()
+        let pasted = prompt.value as? String
+        XCTAssertTrue(pasted?.utf8.elementsEqual(body.utf8) == true, "长文粘贴后内容不完整")
+        XCTAssertFalse(app.buttons["reference.done"].exists, "粘贴尾部的 @ 不应打开引用列表")
+        prompt.typeText(XCUIKeyboardKey.delete.rawValue)
+        prompt.typeText("OK")
+        let edited = String(body.dropLast()) + "OK"
+        let value = prompt.value as? String
+        XCTAssertTrue(value?.utf8.elementsEqual(edited.utf8) == true, "末尾改字后正文发生变化")
+        XCTAssertTrue(newTaskSend.isEnabled)
+        XCTAssertFalse(app.descendants(matching: .any)["reply.prompt"].exists)
+    }
+
+    func testNewTaskExpandedEditingKeepsTextAndProject() {
+        pair()
+        find("inbox.compose").tap()
+        let prompt = find("newTask.prompt")
+        prompt.tap()
+        prompt.typeText("Keep")
+        find("newTask.expand").tap()
+        XCTAssertEqual(find("newTask.prompt").value as? String, "Keep")
+        find("newTask.switchProject").tap()
+        let album = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "choose.project.", "光影相册")
+        ).firstMatch
+        XCTAssertTrue(album.waitForExistence(timeout: 6))
+        album.tap()
+        let resumed = find("newTask.prompt")
+        XCTAssertTrue(resumed.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        XCTAssertEqual(resumed.value as? String, "Keep")
+        // A second tap would hide focus loss after dismissing the project chooser.
+        resumed.typeText(" editing")
+        XCTAssertEqual(resumed.value as? String, "Keep editing")
+        let send = find("newTask.quickSend")
+        XCTAssertTrue(send.isHittable)
+        send.tap()
+        XCTAssertTrue(find("thread.title").label.contains("光影相册"))
+        containsText("Keep editing")
+        containsText("已收到任务")
+    }
+}
+#endif
+
+
+extension FlowTests {
+    private var draftReferenceRemoval: XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label == %@", "移除引用 审查离线同步逻辑")).firstMatch
+    }
+
+    private func selectDraftReference() {
+        row("引用整段对话 审查离线同步逻辑").tap()
+        let done = find("reference.done")
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 6))
+    }
+
+    func testDraftProjectTaskSurvivesSwipeDownAndEditingTerminationButNotRePairing() {
+        pair(liny2: true)
+        row("光影相册").tap()
+        find("project.compose").tap()
+        find("reference.add").tap()
+        selectDraftReference()
+        let initial = "Review album"
+        let input = find("newTask.prompt")
+        input.tap()
+        input.typeText(initial)
+
+        // Drag the sheet itself, not the form's scroll view or the keyboard.
+        let bar = app.navigationBars["新任务"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 6))
+        bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
+            forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)))
+        XCTAssertTrue(input.waitForNonExistence(timeout: 6))
+        find("project.compose").tap()
+        let resumed = find("newTask.prompt")
+        XCTAssertEqual(resumed.value as? String, initial)
+        // The settings row may not be mounted on small screens.
+        resumed.tap()
+        XCTAssertTrue(find("newTask.quickRecipients").label.contains("Claude"))
+        find("newTask.dismissKeyboard").tap()
+        if !draftReferenceRemoval.exists { app.swipeUp() }
+        XCTAssertTrue(draftReferenceRemoval.waitForExistence(timeout: 6), app.debugDescription)
+        capture("DraftAfterSheetDismissal")
+        if !resumed.isHittable { app.swipeDown() }
+
+        // Type at the trailing edge and terminate in the foreground, without closing the form.
+        resumed.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.1)).tap()
+        resumed.typeText(" again")
+        app.terminate()
+        launch(reset: false)
+        row("光影相册").tap()
+        find("project.compose").tap()
+        XCTAssertEqual(find("newTask.prompt").value as? String, initial + " again")
+        XCTAssertTrue(draftReferenceRemoval.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertTrue(newTaskSend.isEnabled)
+        bar.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(bar.waitForNonExistence(timeout: 6))
+        find("project.compose")
+        back()
+        disconnect()
+
+        // Pair again in place. Calling pair() here would erase the test container and mask a leak.
+        find("pair.manual").tap()
+        submitPairingLink(liny2: true)
+        row("光影相册").tap()
+        find("project.compose").tap()
+        let fresh = find("newTask.prompt").value as? String
+        XCTAssertFalse(fresh?.contains(initial) == true)
+        XCTAssertFalse(draftReferenceRemoval.exists)
+        XCTAssertFalse(newTaskSend.isEnabled)
+    }
+
+    func testDraftReplyRestoresReferenceAfterEditingTerminationAndSendsOnlyOnTap() {
+        pair(liny2: true)
+        row("调整搜索栏间距").tap()
+        find("reply.add").tap()
+        find("reply.mention").tap()
+        selectDraftReference()
+        let input = find("reply.prompt")
+        input.tap()
+        let text = "Review offline notes"
+        input.typeText(text)
+        app.terminate()
+
+        launch(reset: false)
+        row("调整搜索栏间距").tap()
+        XCTAssertEqual(find("reply.prompt").value as? String, text)
+        XCTAssertTrue(draftReferenceRemoval.waitForExistence(timeout: 6), app.debugDescription)
+        XCTAssertFalse(app.descendants(matching: .any)["reference.sent.session"].firstMatch.exists)
+        capture("DraftReplyAfterRelaunch")
+
+        // The fixture resolves the original session ID, so restoring just a title cannot pass.
+        find("reply.send").tap()
+        containsText("已按发送时保存的引用继续处理")
+        XCTAssertFalse(find("reply.send").isEnabled)
+        XCTAssertFalse(draftReferenceRemoval.exists)
+        find("reference.sent.session").tap()
+        containsText("较晚同步的设备会覆盖另一端的修改")
+    }
+}
+
+extension FlowTests {
+    func testFileResultsReopenOriginalRoundAfterApplyAndUndo() {
+        pair()
+        row("随手记").tap()
+        row("调整搜索栏间距").tap()
+        find("turn.apply").tap()
+        find("turn.undo")
+        let input = find("reply.prompt")
+        input.tap()
+        input.typeText("Check spacing")
+        find("reply.send").tap()
+        containsText("已收到补充说明")
+        XCTAssertFalse(app.buttons["thread.review"].exists)
+        for status in ["已合并到 Mac", "已撤回"] {
+            find("thread.reviews").tap()
+            let original = app.buttons.matching(
+                NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "thread.review.", status)
+            ).firstMatch
+            XCTAssertTrue(original.waitForExistence(timeout: 6), app.debugDescription)
+            capture(status == "已撤回" ? "FileHistoryUndone" : "FileHistoryApplied")
+            original.tap()
+            let file = find("file.diff.SearchBar.swift")
+            XCTAssertTrue(file.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+            if status == "已合并到 Mac" {
+                find("turn.undo").tap()
+                find("turn.apply")
+                XCTAssertFalse(app.buttons["thread.review"].exists)
+            }
+        }
+        XCTAssertTrue(find("turn.apply").isEnabled)
+    }
+}
+
+
+extension FlowTests {
+    func testNextQuestionAndMoveToLaterPreserveDraftAndApproval() {
+        pair()
+        for (request, marker) in [
+            ("Request clarification", "question.title"), ("Request approval", "approval.accept")
+        ] {
+            find("inbox.compose").tap()
+            let prompt = find("newTask.prompt")
+            prompt.tap()
+            prompt.typeText(request)
+            find("newTask.send").tap()
+            find(marker)
+            back()
+            find("questions.open")
+            back()
+        }
+
+        find("questions.open").tap()
+        // The home card opens the newest question (approval here). Choose
+        // the clarification by its title before exercising Next and Later.
+        if app.buttons["approval.accept"].exists {
+            let other = find("question.select")
+            XCTAssertTrue(other.label.contains("导出"))
+            other.tap()
+        }
+        let input = find("question.text")
+        input.tap()
+        input.typeText("PDF")
+        let answer = find("question.answer")
+        let next = find("question.skip")
+        let later = find("question.later")
+        XCTAssertEqual(next.label, "下一条")
+        XCTAssertEqual(later.label, "移到稍后")
+        XCTAssertTrue(answer.wait(for: \.isHittable, toEqual: true, timeout: 4))
+        XCTAssertLessThanOrEqual(input.frame.maxX, answer.frame.minX)
+        XCTAssertLessThanOrEqual(later.frame.maxX, next.frame.minX)
+        XCTAssertGreaterThanOrEqual(next.frame.height, 44)
+        XCTAssertTrue(find("question.dismissKeyboard").isHittable)
+        capture("QuestionWriting")
+        next.tap()
+        find("approval.accept")
+        XCTAssertFalse(app.buttons["question.resume"].exists)
+        find("question.back").tap()
+        XCTAssertEqual(find("question.text").value as? String, "PDF")
+        later.tap()
+        find("approval.accept")
+        XCTAssertFalse(next.exists)
+        capture("QuestionMovedToLater")
+        let decline = find("approval.decline")
+        decline.tap()
+        XCTAssertTrue(decline.waitForNonExistence(timeout: 8))
+        let resume = find("question.resume")
+        XCTAssertTrue(resume.label.contains("有草稿"))
+        resume.tap()
+        XCTAssertEqual(find("question.text").value as? String, "PDF")
+        find("question.answer").tap()
+        find("questions.empty")
+    }
+}
+
+extension FlowTests {
+    func testCompareViewedPatchAfterRelaunchWithoutApplyingIt() {
+        pair(liny2: true)
+        let review = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'inbox.review.'")).firstMatch
+        XCTAssertTrue(review.waitForExistence(timeout: 6))
+        review.tap()
+        let file = find("file.diff.SearchBar.swift")
+        file.tap()
+        find("diff.text")
+        find("diff.done").tap()
+        find("files.changes")
+        app.terminate()
+        launch(reset: false)
+        if !file.exists, review.waitForExistence(timeout: 4) { review.tap() }
+        let filter = find("files.changes")
+        XCTAssertEqual(filter.label, "只看变化")
+        filter.tap()
+        XCTAssertTrue(file.waitForNonExistence(timeout: 5))
+        containsText("与上次查看的补丁相同")
+        containsText("合并仍按整轮处理")
+        capture("UnchangedPatch")
+        XCTAssertTrue(find("turn.apply").exists)
+        XCTAssertEqual(filter.label, "显示全部")
+        filter.tap()
+        XCTAssertTrue(file.waitForExistence(timeout: 3))
+        file.tap()
+        find("diff.text")
+        find("diff.done").tap()
+        XCTAssertTrue(find("turn.apply").exists)
     }
 }

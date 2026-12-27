@@ -25,6 +25,23 @@ final class ProjectIndexTests: XCTestCase {
             ], selected: sessions.first?.id ?? "", revision: 1)
     }
 
+    func testCrewLabelsNumberMatchingDisplayNamesInCardOrder() {
+        let data = catalog([], [])
+        let steps = [
+            ConversationStep(id: "z", kind: "subagent", body: "", name: "旧称", provider: "codex"),
+            ConversationStep(id: "b", kind: "subagent", body: ""),
+            ConversationStep(id: "a", kind: "subagent", body: "", name: "开发助手", provider: "removed"),
+            ConversationStep(id: "d", kind: "subagent", body: "", name: "校对"),
+            ConversationStep(id: "c", kind: "subagent", body: "", provider: "codex"),
+            ConversationStep(id: "e", kind: "subagent", body: "", provider: "removed"),
+        ]
+        let labels = data.crewLabels(steps)
+        XCTAssertEqual(
+            steps.compactMap { labels[$0.id] },
+            ["开发助手 1", "成员 1", "开发助手 2", "校对", "开发助手 3", "成员 2"])
+        XCTAssertTrue(data.crewLabels([]).isEmpty)
+    }
+
     func testSameNamesStaySeparateAndParallelMembersRemainIndividuallyReachable() throws {
         let data = catalog(
             [Project(id: "a", name: "样例"), Project(id: "b", name: "样例")],

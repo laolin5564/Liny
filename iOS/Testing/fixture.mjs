@@ -13,6 +13,11 @@ export const code = pairing.toString("base64url");
 // A second synthetic pairing opts into 2.0, keeping the legacy test device unchanged.
 const pairing2 = Buffer.alloc(32, 18);
 export const code2 = pairing2.toString("base64url");
+// Dedicated read-only peer. Ordinary pairing and the existing static long reply stay unchanged.
+const readingPairing = Buffer.alloc(32, 61);
+export const readingCode = readingPairing.toString("base64url");
+const layoutPairing = Buffer.alloc(32, 109);
+export const layoutCode = layoutPairing.toString("base64url");
 
 function open(key, { id, channel, packet }) {
   const bytes = Buffer.from(packet, "base64url");
@@ -160,7 +165,7 @@ function hosted(guests, prompt) {
   }) };
 }
 
-function workspace(liny2 = false) {
+export function workspace(liny2 = false) {
   const controls = new Map();
   const threads = new Map();
   const receipts = new Map();
@@ -193,8 +198,17 @@ function workspace(liny2 = false) {
     "帮我核对这批照片的导出结果。", exportReport), 86500);
 
   const done = id();
+  // Uneven history, a final reply taller than the viewport, and a line that can
+  // wrap after "back to latest" exercise lazy layout without a timed mock stream.
+  const batch = n => Array.from({ length: n }, (_, i) => `笔记 ${i + 1} 的标签已保留。`).join("\n\n");
+  for (let i = 1; i <= 32; i++) {
+    append(projects[0].id, done, "导出带标签的笔记", ask, turn(ask,
+      `核对第 ${i} 批笔记。`, batch(1 + i % 6)), 9900 - i);
+  }
+  const tags = Array.from({ length: 40 }, (_, i) => `tag-${i + 1}`).join(", ");
   append(projects[0].id, done, "导出带标签的笔记", ask, turn(ask,
-    "保留笔记标签，导出为 Markdown。", "每篇笔记的标签已经放在文档开头。"), 9800);
+    "保留笔记标签，导出为 Markdown。",
+    `${batch(35)}\n\n\`\`\`yaml\ntags: [${tags}]\n\`\`\`\n\n最后一篇笔记已导出。`), 9800);
   threads.get(done).session.unread = false;
   const weekly = id();
   append(projects[2].id, weekly, "按周汇总跑步里程", edit, turn(edit,
@@ -514,6 +528,73 @@ function workspace(liny2 = false) {
   };
 }
 
+// A fresh pairing starts its own 5,000-turn conversation. A poll appends one paragraph
+// to the same job. The activity outside the scroll view is a receipt for the new paragraph
+// even when SwiftUI has completely unmounted that job. No timer or write is involved.
+export function createReadingPeer() {
+  const project = { id: "6".repeat(32), name: "书稿校对" };
+  const options = member({ provider: "codex", model: "gpt-5", mode: "ask" }, false);
+  const prefix = Array.from({ length: 4999 }, (_, index) => {
+    const page = index + 1;
+    const lines = Array.from({ length: 2 + page % 5 }, (_, i) => `原句 ${page}.${i + 1}`);
+    return turn(options, `核对第 ${page} 页`, lines.join("\n\n"));
+  });
+  const prefixTag = id();
+  const last = turn(options, "继续校对末页", "", { status: "校对中", phase: "run", running: true });
+  const session = { ...options, id: "7".repeat(32), pid: project.id, title: "五千页书稿", updated: 1,
+    activeID: last.id, status: last.status, running: true, unread: false };
+  let version = 0;
+  return ({ method, path }) => {
+    const { pathname, searchParams } = new URL(path, "http://127.0.0.1");
+    if (method !== "GET") throw Error("只读校对样本");
+    if (pathname === "/state") {
+      return { projects: [project], sessions: [session], selected: session.id, providers, bots: [], revision: version };
+    }
+    if (!["/session", "/sources"].includes(pathname) || searchParams.get("id") !== session.id) {
+      throw Error("找不到校对样本");
+    }
+    if (pathname === "/session") {
+      version++;
+      last.activity = `校对进度 ${version}`;
+      last.answer += (version === 1 ? "" : "\n\n") + `新增段落 ${version}`;
+    }
+    const snapshot = { session, prefixTag, turnsTag: String(version).padStart(32, "0") };
+    if (pathname === "/session" && searchParams.has("knownTurns") && searchParams.get("knownPrefix") === prefixTag) {
+      return { ...snapshot, turnCount: prefix.length + 1, lastTurn: { ...last } };
+    }
+    return { ...snapshot, turns: [...prefix, { ...last }] };
+  };
+}
+
+// The two tasks are intentionally indistinguishable by title, folder name or
+// provider. Their folder IDs first differ at digit ten. No real tasks can run.
+export function createLayoutPeer() {
+  const options = member({ provider: "codex", model: "gpt-5", mode: "ask" }, false);
+  const title = "核对离线笔记与云端归档\n保留原图和手写批注";
+  const rows = ["未完成", "待合并"].map((status, i) => {
+    const pid = "a".repeat(9) + (i + 1) + "0".repeat(22);
+    const sid = String(i + 1).repeat(32);
+    const job = String(i + 3).repeat(32);
+    const session = { ...options, id: sid, pid, title, updated: 10 - i, status, running: false, unread: true,
+      attentionReason: status, attentionID: job, lastTurnID: job };
+    const answer = turn(options, title, "来自项目 " + pid.slice(0, 10), { id: job, status });
+    return { session, turns: [answer] };
+  });
+  const projects = rows.map(({ session }) => ({ id: session.pid, name: "旅行手记与离线照片归档" }));
+  projects.push({ id: "f".repeat(32), name: "空白手记" });
+  return ({ method, path }) => {
+    if (method !== "GET") throw Error("只读排版样本");
+    const { pathname, searchParams } = new URL(path, "http://127.0.0.1");
+    if (pathname === "/state") {
+      return { projects, sessions: rows.map(row => row.session), selected: rows[0].session.id,
+        providers, bots: [], questions: [], revision: 1 };
+    }
+    const row = rows.find(row => row.session.id === searchParams.get("id"));
+    if (!row || !["/session", "/sources"].includes(pathname)) throw Error("找不到排版样本");
+    return row;
+  };
+}
+
 export async function startFixture(port = 18973) {
   const hostToken = randomBytes(32).toString("base64url");
   const server = relay(hash(hostToken));
@@ -521,6 +602,8 @@ export async function startFixture(port = 18973) {
   await once(server, "listening");
   const origin = "http://127.0.0.1:" + server.address().port;
   const devices = new Map([[hash(pairing), { key: pairing }], [hash(pairing2), { key: pairing2 }]]);
+  devices.set(hash(readingPairing), { key: readingPairing });
+  devices.set(hash(layoutPairing), { key: layoutPairing });
   const channels = () => [...devices.keys()];
   const stop = new AbortController();
   const post = async (route, value) => {
@@ -533,12 +616,14 @@ export async function startFixture(port = 18973) {
     return response.json();
   };
   function dispatch(device, call, channel) {
-    if (device.key === pairing || device.key === pairing2) {
+    if ([pairing, pairing2, readingPairing, layoutPairing].includes(device.key)) {
       if (call.method !== "POST" || call.path !== "/pair" || call.body?.code !== device.key.toString("base64url")) {
         throw Error("请扫描最新二维码。");
       }
       const key = randomBytes(32);
-      devices.set(hash(key), { key, respond: workspace(device.key === pairing2) });
+      const respond = device.key === layoutPairing ? createLayoutPeer()
+        : device.key === readingPairing ? createReadingPeer() : workspace(device.key === pairing2);
+      devices.set(hash(key), { key, respond });
       return { token: key.toString("base64url") };
     }
     if (call.method === "POST" && call.path === "/revoke") {

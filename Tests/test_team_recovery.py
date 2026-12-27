@@ -221,6 +221,63 @@ class TeamRecoveryTests(unittest.TestCase):
             self.send(self.request("agy", first, project=str(other)))
         self.assertEqual(self.local.attempts, [first])
 
+    def test_relay_restart_keeps_original_attempt_when_same_bot_runs_again(self):
+        def step(label, *sources):
+            return self.request(
+                "codex", *sources, model="same", botName="同名成员",
+                botID=uid(), assignment="分工" + label,
+            )
+
+        def submit(request, reply, *, hold=False):
+            sid = request["sid"]
+            self.local.frames[request["jid"]].append(
+                ("ok", 100, [dict(init(sid), model="same"), result(sid, reply)])
+            )
+            return self.send(request, hold=hold)
+
+        first = step("甲")
+        a = submit(first, "甲最初交付")
+        self.client.event(a, "done")
+        second = step("乙", a)
+        b = submit(second, "乙原始复核", hold=True)
+        self.client.event(b, "run")
+        original_brief = self.client.turns[b]["_teamBrief"]
+        last = step("丙", a, b)
+        c = submit(last, "丙最终意见")
+        self.client.event(c, "waiting")
+        retry = dict(first, jid=uid())
+        later = submit(retry, "甲另一次交付")
+        self.client.event(later, "done")
+        self.assertNotIn(c, self.local.attempts)
+
+        self.restart()
+        self.client.command(last)
+        del self.local.hold_from[b]
+        self.client.idle()
+        self.restart()
+        self.client.idle()
+
+        self.assertEqual(self.local.attempts, [a, b, later, c])
+        self.assertEqual(self.client.turns[b]["_teamBrief"], original_brief)
+        self.assertIn("甲最初交付", original_brief)
+        brief = self.client.turns[c]["_teamBrief"]
+        self.assertNotIn(later, brief)
+        self.assertNotIn("甲另一次交付", brief)
+        sequence = [a, "分工甲", "甲最初交付", b, "分工乙", "乙原始复核"]
+        positions = [brief.index(item) for item in sequence]
+        self.assertEqual(positions, sorted(positions))
+        parts = self.local.jobs[c]["message"]["message"]["content"]
+        self.assertEqual([part.get("text") for part in parts].count(brief), 1)
+        for request, reply in (
+            (first, "甲最初交付"), (second, "乙原始复核"),
+            (last, "丙最终意见"), (retry, "甲另一次交付"),
+        ):
+            turn = self.client.turns[request["jid"]]
+            self.assertEqual(turn["phase"], "done")
+            for field in ("sid", "jid", "groupID", "botID", "assignment", "teamInputs"):
+                self.assertEqual(turn[field], request[field])
+            self.assertEqual([t["body"] for t in turn["blocks"] if t["kind"] == "text"], [reply])
+
 
 if __name__ == "__main__":
     unittest.main()

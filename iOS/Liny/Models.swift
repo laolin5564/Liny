@@ -7,6 +7,7 @@ struct Project: Codable, Identifiable, Equatable {
 struct ModelOption: Codable, Identifiable, Equatable {
     let id, title: String
     let efforts: [String]
+    var supportsFast: Bool?
 }
 
 struct Provider: Codable, Identifiable, Equatable {
@@ -19,6 +20,15 @@ struct Provider: Codable, Identifiable, Equatable {
     var images, steering, mcp, quota, resume: Bool?
     var modes: [String]?
     var host: String?
+    var supportsCodexFast: Bool?
+
+    func offersFast(for target: Target) -> Bool {
+        guard id == "codex", supportsCodexFast == true, target.provider == id, target.botID.isEmpty else {
+            return false
+        }
+        let model = target.model.isEmpty ? defaultModel ?? "" : target.model
+        return models.first { $0.id == model }?.supportsFast != false
+    }
 
     func supports(mode: String) -> Bool {
         guard let modes, !modes.isEmpty else { return true }
@@ -121,38 +131,44 @@ func opensMention(from old: String, to new: String) -> Bool {
 }
 
 struct GoalAlert: Identifiable, Equatable {
-    let sid, sessionTitle: String
+    let scope, pid, sid, sessionTitle: String
     let goal: Goal
-    var id: String { goal.eventID }
+    // Preserve component boundaries even if identifiers contain slashes.
+    var id: [String] { [scope, pid, sid, goal.eventID] }
 }
 
 /// Compare catalogs without opening conversations. The first one only sets the baseline.
 struct GoalWatch {
-    private var seen: Set<String>?
-    private var states: [String: String] = [:]
+    // A later pairing can contain a clone with all the same IDs.
+    private let scope = UUID().uuidString
+    private var seen: Set<GoalAlert.ID>?
+    private var states: [[String]: String] = [:]
     private(set) var alerts: [GoalAlert] = []
 
     mutating func update(_ catalog: Catalog) {
-        guard catalog.supportsLiny2 else { return }
+        guard catalog.supportsLiny2 else {
+            self = GoalWatch()
+            return
+        }
         let first = seen == nil
         var known = seen ?? []
-        var live = Set<String>()
+        var live = Set<GoalAlert.ID>()
         for session in catalog.sessions {
             guard let goal = session.goal else { continue }
-            live.insert(goal.eventID)
-            let previous = states.updateValue(goal.state, forKey: goal.id)
-            guard known.insert(goal.eventID).inserted, !first else { continue }
+            let event = GoalAlert(
+                scope: scope, pid: session.pid, sid: session.id, sessionTitle: session.displayTitle, goal: goal)
+            live.insert(event.id)
+            let previous = states.updateValue(goal.state, forKey: [session.pid, session.id, goal.id])
+            guard known.insert(event.id).inserted, !first else { continue }
             // A pause the user asked for is not news. A goal that paused by itself is.
             if goal.state == "paused", previous == "pausing" { continue }
-            if goal.state == "passed" || goal.needsUser {
-                alerts.append(GoalAlert(sid: session.id, sessionTitle: session.displayTitle, goal: goal))
-            }
+            if goal.state == "passed" || goal.needsUser { alerts.append(event) }
         }
         seen = known
         alerts.removeAll { !live.contains($0.id) }
     }
 
-    mutating func dismiss(_ id: String) { alerts.removeAll { $0.id == id } }
+    mutating func dismiss(_ id: GoalAlert.ID) { alerts.removeAll { $0.id == id } }
 }
 
 /// The Mac freezes the text when it accepts the message. The phone sends only the address.
@@ -224,6 +240,10 @@ struct Session: Codable, Identifiable, Equatable {
     var attentionID: String?
     var goal: Goal?
     var imported: Bool?
+    var codexFast: Bool?
+    var activeID: String?
+    var lastTurnID: String?
+    var lastPhase: String?
 
     var reference: SessionReference {
         SessionReference(sid: id, kind: imported == true ? "import" : "session", title: displayTitle)
@@ -232,7 +252,7 @@ struct Session: Codable, Identifiable, Equatable {
     var target: Target {
         Target(
             provider: provider, model: model, effort: effort, mode: mode, botID: botID,
-            auto: botID.isEmpty ? nil : auto)
+            auto: botID.isEmpty ? nil : auto, codexFast: provider == "codex" && botID.isEmpty ? codexFast : nil)
     }
 
     // A team can assign different models and permissions to the same Bot.
@@ -244,7 +264,7 @@ struct Session: Codable, Identifiable, Equatable {
 struct Catalog: Codable, Equatable {
     let projects: [Project]
     let sessions: [Session]
-    let providers: [Provider]
+    var providers: [Provider]
     let bots: [Bot]
     let selected: String
     let revision: Int
@@ -252,6 +272,11 @@ struct Catalog: Codable, Equatable {
     var orchestration: Bool? = nil
     var questions: [PhoneQuestion]?
     var liny2: Bool? = nil
+    var receiptLookup: Bool? = nil
+    var imageSend: Bool? = nil
+    var imageMaxBytes: Int? = nil
+    var providersTag: String? = nil
+    var providersUnchanged: Bool? = nil
     var supportsOrchestration: Bool { orchestration == true }
     var supportsLiny2: Bool { liny2 == true }
 
@@ -287,7 +312,11 @@ struct Catalog: Codable, Equatable {
 struct FileChange: Codable, Identifiable, Equatable {
     let path: String
     let plus, minus: Int
-    var id: String { path }
+    // Swift String equality folds canonically equivalent filenames.
+    var id: Data { Data(path.utf8) }
+    static func == (left: Self, right: Self) -> Bool {
+        left.plus == right.plus && left.minus == right.minus && left.path.utf8.elementsEqual(right.path.utf8)
+    }
 }
 
 struct ConversationStep: Codable, Identifiable, Equatable {
@@ -317,7 +346,8 @@ struct ConversationStep: Codable, Identifiable, Equatable {
     var mergeLabel: String? {
         guard let mergeState, !mergeState.isEmpty else { return legacyConflict == nil ? nil : "未合并" }
         switch mergeState {
-        case "merged", "ok", "applied", "done": return "已合并"
+        case "merged", "ok", "applied", "done": return "已并入主持人副本"
+        case "unchanged" where changedPaths?.isEmpty == false: return "主持人副本中已包含相同内容"
         case "conflict": return "合并有冲突"
         case "pending", "waiting", "queued": return "等待合并"
         case "merging", "busy", "running": return "正在合并"
@@ -358,7 +388,7 @@ struct Approval: Codable, Identifiable, Equatable {
     let choices: [Choice]
 }
 
-struct QuestionKey: Hashable {
+struct QuestionKey: Hashable, Codable {
     let jid, id: String
 }
 
@@ -416,15 +446,18 @@ struct CandidateVerification: Codable, Equatable, Identifiable {
     let started, ended: TimeInterval
     let exitCode: Int?
 
+    // The Mac ranks candidates only when the result and exit code agree.
+    var passedCheck: Bool { state == "passed" && exitCode == 0 }
+
     var title: String {
         switch state {
         case "running": "正在验收"
-        case "passed": "验收通过"
+        case "passed": passedCheck ? "验收通过" : (exitCode == nil ? "缺少退出码" : "退出码异常")
         case "failed": "验收未通过"
         case "error": "验收出错"
         case "cancelled": "验收已取消"
         case "interrupted": "验收已中断"
-        default: "验收记录"
+        default: "验收状态未知"
         }
     }
 }
@@ -450,6 +483,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var steps: [ConversationStep]?
     var approval: Approval?
     var steerTarget: SteeringTarget?
+    var reviewTarget: Target?
     var promoteTo: String?
     var recoverable: Bool?
     var stage: String?
@@ -462,6 +496,10 @@ struct Turn: Codable, Identifiable, Equatable {
     var canResume: Bool?
     var sessionRefs: [SessionReference]?
     var crewMessages: [CrewMessage]?
+    var imageCount: Int?
+    // Optional desktop writeback details. Omission is distinct from an empty list.
+    var merge, mergeError: String?
+    var written, conflicts, pendingPaths: [String]?
     var replyText: String {
         guard let steps else { return answer }
         return steps.filter { $0.kind == "text" }.map(\.body).joined(separator: "\n\n")
@@ -521,14 +559,25 @@ struct ReferenceChoice: Identifiable, Equatable {
 extension Catalog {
     /// Keyed by card, because two members can share a provider and a model.
     func crewLabels(_ steps: [ConversationStep]) -> [String: String] {
+        guard !steps.isEmpty else { return [:] }
+        let titles = Dictionary(providers.lazy.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        var totals: [String: Int] = [:]
         let names = steps.map { step in
-            providers.first { $0.id == step.provider }?.title ?? step.name ?? "成员"
+            let name = step.provider.flatMap { titles[$0] } ?? step.name ?? "成员"
+            totals[name, default: 0] += 1
+            return name
         }
+        var ordinals: [String: Int] = [:]
         var labels: [String: String] = [:]
-        for (index, step) in steps.enumerated() {
-            let same = names.indices.filter { names[$0] == names[index] }
-            let number = (same.firstIndex(of: index) ?? 0) + 1
-            labels[step.id] = names[index] + (same.count > 1 ? " \(number)" : "")
+        labels.reserveCapacity(steps.count)
+        for (step, name) in zip(steps, names) {
+            if totals[name] == 1 {
+                labels[step.id] = name
+            } else {
+                let number = ordinals[name, default: 0] + 1
+                ordinals[name] = number
+                labels[step.id] = "\(name) \(number)"
+            }
         }
         return labels
     }
@@ -536,11 +585,26 @@ extension Catalog {
 
 struct Conversation: Codable, Equatable {
     let session: Session
-    let turns: [Turn]
-    var team: TeamOverview? = nil
-    var journal: Journal? = nil
+    let timeline: TurnTimeline
+    var team: TeamOverview?
+    var journal: Journal?
 
-    var goalTurn: Turn? { turns.last { $0.goal != nil } }
+    // Preserve the wire format and existing array-based adapters. The app reads
+    // the collection directly so a last-turn update never copies the prefix.
+    private enum CodingKeys: String, CodingKey { case session, timeline = "turns", team, journal }
+    var turns: [Turn] { timeline.array }
+    var goalTurn: Turn? { timeline.goal.map { timeline[$0] } }
+
+    init(session: Session, turns: [Turn], team: TeamOverview? = nil, journal: Journal? = nil) {
+        self.init(session: session, timeline: TurnTimeline(turns), team: team, journal: journal)
+    }
+
+    init(session: Session, timeline: TurnTimeline, team: TeamOverview?, journal: Journal?) {
+        self.session = session
+        self.timeline = timeline
+        self.team = team
+        self.journal = journal
+    }
 }
 
 struct Target: Codable, Identifiable, Equatable {
@@ -556,7 +620,21 @@ struct Target: Codable, Identifiable, Equatable {
     var dependencies: [String]? = nil
     var writeScopes: [String]? = nil
     var followUpJID: String? = nil
+    var codexFast: Bool?
     var id: String { slotID ?? (botID.isEmpty ? "agent:" + provider : "bot:" + botID) }
+
+    /// A supported host needs an explicit standard speed to override the CLI's own default.
+    func withCodexSpeed(in catalog: Catalog?) -> Target {
+        var result = self
+        if provider == "codex", botID.isEmpty, followUpJID == nil,
+            let agent = catalog?.providers.first(where: { $0.id == provider }), agent.supportsCodexFast == true
+        {
+            result.codexFast = codexFast == true && agent.offersFast(for: self)
+        } else {
+            result.codexFast = nil
+        }
+        return result
+    }
 
     var usesCrewFields: Bool {
         memberID != nil || followUpJID != nil || dependencies?.isEmpty == false || writeScopes?.isEmpty == false
@@ -583,8 +661,9 @@ struct Target: Codable, Identifiable, Equatable {
         while !waiting.isEmpty {
             let ready = waiting.filter { $0.needs.isSubset(of: done) }
             guard !ready.isEmpty else { return "成员之间互相等待，请调整前置成员。" }
-            done.formUnion(ready.map(\.id))
+            // Remove only this layer before its completion unlocks the next one.
             waiting.removeAll { $0.needs.isSubset(of: done) }
+            done.formUnion(ready.map(\.id))
         }
         return nil
     }
@@ -600,7 +679,9 @@ struct ReplyPlan {
         if session.usesAssignment(for: selection) {
             recipient = session.target
         } else {
-            recipient = catalog.bots.first { $0.id == selection.botID }?.target ?? selection
+            recipient =
+                catalog.bots.first { $0.id == selection.botID }?.target
+                ?? selection.withCodexSpeed(in: catalog)
         }
         self.auto = recipient.auto ?? auto
     }
@@ -616,13 +697,21 @@ struct Submission: Codable, Equatable {
     var requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     let pid, sid, prompt: String
     let auto: Bool
-    let targets: [Target]
+    var targets: [Target]
     var teamPreset: TeamPresetReference? = nil
     var teamFlow: String? = nil
     var collaborators: [Target]? = nil
     var steerTo: String? = nil
     var goalCommand: String? = nil
     var sessionRefs: [SessionReference]? = nil
+    var images: [PhoneImageItem]? = nil
+
+    func withCodexSpeed(in catalog: Catalog?) -> Submission {
+        var result = self
+        result.targets = targets.map { $0.withCodexSpeed(in: catalog) }
+        result.collaborators = collaborators?.map { $0.withCodexSpeed(in: catalog) }
+        return result
+    }
 
     var usesWork: Bool {
         goalCommand != nil || sessionRefs != nil || collaborators?.contains(where: \.usesCrewFields) == true
@@ -631,6 +720,7 @@ struct Submission: Codable, Equatable {
     // Older Mac versions deliberately ignore unknown /send fields. Use a distinct
     // route so a downgrade cannot silently turn an invitation or a steer into a plain turn.
     var route: String {
+        if images != nil { return "/send-images" }
         if usesWork { return "/work" }
         return teamFlow != nil || collaborators != nil || steerTo != nil || targets.contains { $0.assignment != nil }
             ? "/compose" : "/send"
@@ -662,6 +752,7 @@ struct Submission: Codable, Equatable {
     }
 
     var hasRecipients: Bool {
+        if let images { return !images.isEmpty && hasImageRecipient }
         if usesWork { return workIssue == nil }
         if let teamPreset {
             return route == "/send" && sid.isEmpty && targets.isEmpty && !auto
@@ -681,12 +772,37 @@ struct Submission: Codable, Equatable {
     }
 }
 
+/// Result of an authenticated read. Missing records are not rejections,
+/// and a malformed response can never authorize a second submission.
+struct ReceiptLookup: Codable, Equatable {
+    let requestID: String
+    let found: Bool
+    var sids: [String]? = nil
+    var jids: [String]? = nil
+    var hasImages: Bool? = nil
+
+    func resolved(for value: Submission) throws -> Receipt? {
+        guard requestID == value.requestID else { throw LinkFailure.invalidReply }
+        if !found {
+            guard sids == nil, jids == nil else { throw LinkFailure.invalidReply }
+            return nil
+        }
+        guard let sids, let jids, hasImages == (value.images?.isEmpty == false) else {
+            throw LinkFailure.invalidReply
+        }
+        let receipt = Receipt(sids: sids, jids: jids)
+        guard receipt.initialSession(for: value) != nil else { throw LinkFailure.invalidReply }
+        return receipt
+    }
+}
+
 struct Receipt: Codable, Equatable {
     let sids, jids: [String]
 
     func initialSession(for value: Submission, catalog: Catalog? = nil, savedFlow: String? = nil) -> String? {
         guard !sids.isEmpty, sids.count == jids.count, value.hasRecipients,
-            !sids.contains(""), !jids.contains(""),
+            sids.allSatisfy({ !$0.isEmpty && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) }),
+            jids.allSatisfy({ !$0.isEmpty && $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) }),
             Set(sids).count == sids.count, Set(jids).count == jids.count
         else { return nil }
         // The Mac expands a preset. A retry may outlive that revision in the catalog.

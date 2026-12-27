@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// The library retains only the source key. Transcript text belongs to the local snapshot.
@@ -21,14 +22,78 @@ struct ImportedTranscript: Decodable, Sendable {
     let source, native: String
     let messages: [ImportedMessage]
 
-    static func read(root: URL, sid: String, origin: HistoryOrigin) throws -> [ImportedMessage] {
+    // Published snapshots are immutable. Reuse their decoded text between the title
+    // reader, transcript and reference previews, but never across file replacement.
+    private struct Version: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified, modifiedNS, changed, changedNS: Int
+
+        init?(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = st.st_dev
+            inode = st.st_ino
+            size = st.st_size
+            modified = st.st_mtimespec.tv_sec
+            modifiedNS = st.st_mtimespec.tv_nsec
+            changed = st.st_ctimespec.tv_sec
+            changedNS = st.st_ctimespec.tv_nsec
+        }
+    }
+
+    private final class Snapshot {
+        let version: Version
+        let origin: HistoryOrigin
+        let messages: [ImportedMessage]
+
+        init(_ version: Version, _ origin: HistoryOrigin, _ messages: [ImportedMessage]) {
+            self.version = version
+            self.origin = origin
+            self.messages = messages
+        }
+    }
+
+    private static let cache: NSCache<NSString, Snapshot> = {
+        let cache = NSCache<NSString, Snapshot>()
+        cache.countLimit = 12
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+
+    private static func fileURL(root: URL, sid: String) throws -> URL {
         guard sid.utf8.count == 32, sid.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
         else { throw CocoaError(.fileReadInvalidFileName) }
-        let file = root.appendingPathComponent("Imported").appendingPathComponent(sid + ".json")
-        let transcript = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file, options: .mappedIfSafe))
+        return root.appendingPathComponent("Imported").appendingPathComponent(sid + ".json")
+    }
+
+    fileprivate static func prefetch(root: URL, sid: String, origin: HistoryOrigin) {
+        guard let file = try? fileURL(root: root, sid: sid), let version = Version(file.path),
+            version.size <= cache.totalCostLimit,
+            origin.count <= (cache.totalCostLimit - Int(version.size)) / MemoryLayout<ImportedMessage>.stride
+        else { return }
+        _ = try? read(root: root, sid: sid, origin: origin)
+    }
+
+    static func read(root: URL, sid: String, origin: HistoryOrigin) throws -> [ImportedMessage] {
+        let file = try fileURL(root: root, sid: sid)
+        let path = file.path
+        let version = Version(path)
+        if let version, let cached = cache.object(forKey: path as NSString),
+            cached.version == version, cached.origin == origin
+        {
+            return cached.messages
+        }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let transcript = try JSONDecoder().decode(Self.self, from: data)
         guard transcript.source == origin.source, transcript.native == origin.native,
             transcript.messages.count == origin.count
         else { throw CocoaError(.fileReadCorruptFile) }
+        let cost = data.count + transcript.messages.count * MemoryLayout<ImportedMessage>.stride
+        if let version, cost <= cache.totalCostLimit, Version(path) == version {
+            cache.setObject(Snapshot(version, origin, transcript.messages), forKey: path as NSString, cost: cost)
+        }
         return transcript.messages
     }
 }
@@ -36,9 +101,11 @@ struct ImportedTranscript: Decodable, Sendable {
 struct HistoryBatch {
     let path: String
     let queue: [DiscoveredSession]
+    let copies: [String: String]
     var ticket = Identity.new()
     var processed = 0
     var opened: String?
+    var prefetched = false
     var added = 0
     var reused = 0
     var failures = 0
@@ -50,7 +117,9 @@ struct HistoryBatch {
 extension Workspace {
     func historyCopy(_ row: DiscoveredSession, in path: String) -> String? {
         guard let pid = library.projects.first(where: { $0.path == path })?.id else { return nil }
-        return library.sessions.first(where: { $0.pid == pid && $0.imported?.key == row.id })?.id
+        return library.sessions.first {
+            $0.pid == pid && $0.imported?.source == row.source && $0.imported?.native == row.native
+        }?.id
     }
 
     func chooseHistoryFolder(_ rows: [DiscoveredSession]) {
@@ -91,18 +160,50 @@ extension Workspace {
             return
         }
         importReport = nil
-        advanceHistory(HistoryBatch(path: url.path, queue: unique))
+        // Only this batch can add imports and its queue is already unique. Index
+        // requested copies once, including archived rows, in library order.
+        var copies = [String: String]()
+        if let pid = library.projects.first(where: { $0.path == url.path })?.id {
+            for item in library.sessions where item.pid == pid {
+                guard let key = item.imported?.key, ids.remove(key) != nil else { continue }
+                copies[key] = item.id
+                if ids.isEmpty { break }
+            }
+        }
+        advanceHistory(HistoryBatch(path: url.path, queue: unique, copies: copies))
     }
 
     private func advanceHistory(_ initial: HistoryBatch) {
         var batch = initial
+        let pid = library.projects.first(where: { $0.path == batch.path })?.id
         while batch.processed < batch.queue.count && !batch.stopping {
             let row = batch.active
-            if let sid = historyCopy(row, in: batch.path) {
+            var existing = batch.copies[row.id]
+            if let sid = existing {
+                let copy = conversation(sid)
+                if copy?.pid != pid || copy?.imported?.key != row.id {
+                    // The sheet may have closed and a copy been deleted mid-batch.
+                    existing = historyCopy(row, in: batch.path)
+                }
+            }
+            if let sid = existing {
                 batch.opened = batch.opened ?? sid
                 batch.reused += 1
                 batch.processed += 1
                 continue
+            }
+            // Warm the first session while later requests are in flight. A title
+            // migration already reads its own snapshot, so don't race it here.
+            if !batch.prefetched, discoveryOpen, let first = batch.opened, let item = conversation(first),
+                let origin = item.imported
+            {
+                batch.prefetched = true
+                if item.titleSource != nil || !ConversationTitle.needsTopic(item.label) {
+                    let root = Identity.root
+                    Task.detached(priority: .utility) {
+                        ImportedTranscript.prefetch(root: root, sid: first, origin: origin)
+                    }
+                }
             }
             batch.ticket = Identity.new()
             historyImport = batch
@@ -133,7 +234,12 @@ extension Workspace {
         let row = batch.active
         if let origin = event.imported, origin.count > 0, origin.key == row.id {
             let previous = library
-            let pid = register(batch.path)
+            let pid: String
+            if let project = library.projects.first(where: { $0.path == batch.path }), !project.hidden, !project.folded {
+                pid = project.id
+            } else {
+                pid = register(batch.path)
+            }
             var options = preset(row.source)
             if batch.path == Identity.chat.path { options.mode = .ask }
             let thread = Conversation(
@@ -170,6 +276,8 @@ extension Workspace {
         }
         guard !candidates.isEmpty else { return nil }
         let root = Identity.root
+        let appended = candidates.count == 1 && library.sessions.last?.id == candidates[0].id
+            ? library.sessions.indices.last : nil
         return Task { [weak self] in
             let suggestions = await Task.detached(priority: .utility) {
                 candidates.compactMap { item -> Conversation? in
@@ -195,7 +303,12 @@ extension Workspace {
             }.value
             guard let self, !self.closing, !suggestions.isEmpty else { return }
             var current = self.library.sessions
-            let indices = Dictionary(current.indices.map { (current[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
+            var indices = [String: Int]()
+            if let appended, current.indices.contains(appended), current[appended].id == suggestions[0].id {
+                indices[suggestions[0].id] = appended
+            } else {
+                for i in current.indices where indices[current[i].id] == nil { indices[current[i].id] = i }
+            }
             var changed = false
             for var item in suggestions {
                 guard let i = indices[item.id], current[i].titleSource == nil,

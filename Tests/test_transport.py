@@ -370,3 +370,254 @@ class TransportTest(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "尚未结束"),
         ):
             t.cleanup(self.jid)
+
+
+class DownloadResumeTests(unittest.TestCase):
+    """Interrupted result trees are never visible as finished workspaces."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.dest = self.root / "result"
+        self.jid = uuid.uuid4().hex
+        self.link = transport.for_target("resume.invalid")
+        source = self.root / "source"
+        source.mkdir()
+        self.content = "合成文件".encode() * 1024
+        (source / "edit").write_bytes(self.content)
+        self.reply = f"ok {transport._tree_digest(source)}\n".encode()
+        self.call = self.enterContext(
+            patch.object(self.link, "_call", return_value=self.reply)
+        )
+        self.sync = self.enterContext(
+            patch.object(self.link, "_sync", side_effect=self.cut)
+        )
+
+    def cut(self, src, dst):
+        self.assertEqual(src, f"{self.link._root}/jobs/{self.jid}/result/")
+        self.assertFalse(self.dest.exists())
+        self.stage = Path(dst)
+        (self.stage / "edit").write_bytes(self.content[:6144])
+        raise transport.Offline("合成下载中断")
+
+    def interrupt(self):
+        with self.assertRaises(transport.Offline):
+            self.link.download(self.jid, self.dest)
+        self.assertFalse(self.dest.exists())
+        self.assertTrue(self.stage.is_dir(), "断线后丢失了本轮私有暂存目录")
+
+    def assert_clean(self):
+        self.assertEqual(list(self.root.rglob(".receive-*")), [])
+
+    def test_resume_twice_preserves_prefix_and_checks_original_digest(self):
+        self.interrupt()
+        self.assertEqual(self.stage.parent.stat().st_mode & 0o777, 0o700)
+
+        def resume(_, dst):
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(Path(dst), self.stage)
+            edit = Path(dst) / "edit"
+            start = len(edit.read_bytes())
+            self.assertEqual(edit.read_bytes(), self.content[:start])
+            with edit.open("ab") as f:
+                f.write(self.content[start : start + 3072])
+            if start == 6144:
+                raise transport.Offline("再次断线")
+
+        self.sync.side_effect = resume
+        self.interrupt()
+        self.link.download(self.jid, self.dest)
+        self.call.assert_called_once_with("check", self.jid)
+        self.assertEqual((self.dest / "edit").read_bytes(), self.content)
+        self.assert_clean()
+
+    def test_unusable_partial_retries_clean_and_never_publishes_bad_result(self):
+        for failure in ("mismatch", "rsync", "bad_twice"):
+            with self.subTest(failure=failure):
+                self.sync.side_effect = self.cut
+                self.interrupt()
+
+                def damaged(_, dst):
+                    self.assertFalse(self.dest.exists())
+                    if Path(dst) == self.stage:
+                        if failure == "rsync":
+                            raise RuntimeError("损坏的同步基础")
+                        (Path(dst) / "edit").write_bytes(b"invalid")
+                        return
+                    self.assertEqual(list(Path(dst).iterdir()), [])
+                    if failure != "bad_twice":
+                        (Path(dst) / "edit").write_bytes(self.content)
+
+                self.sync.side_effect = damaged
+                if failure == "bad_twice":
+                    with self.assertRaisesRegex(RuntimeError, "校验"):
+                        self.link.download(self.jid, self.dest)
+                    self.assertFalse(self.dest.exists())
+                else:
+                    self.link.download(self.jid, self.dest)
+                    self.assertEqual((self.dest / "edit").read_bytes(), self.content)
+                    shutil.rmtree(self.dest)
+                self.assert_clean()
+
+    def test_missing_or_replaced_partial_does_not_follow_links(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / "keep").write_bytes(b"untouched")
+        for replacement in ("missing", "stage", "parent"):
+            with self.subTest(replacement=replacement):
+                self.sync.side_effect = self.cut
+                self.interrupt()
+                target = self.stage if replacement == "stage" else self.stage.parent
+                shutil.rmtree(target)
+                if replacement != "missing":
+                    target.symlink_to(other)
+
+                def recover(_, dst):
+                    self.assertNotEqual(Path(dst).resolve(), other)
+                    self.assertEqual(list(Path(dst).iterdir()), [])
+                    (Path(dst) / "edit").write_bytes(self.content)
+
+                self.sync.side_effect = recover
+                self.link.download(self.jid, self.dest)
+                self.assertEqual((self.dest / "edit").read_bytes(), self.content)
+                self.assertEqual((other / "keep").read_bytes(), b"untouched")
+                shutil.rmtree(self.dest)
+                self.assert_clean()
+
+    def test_cancel_and_cleanup_drop_only_their_own_partial_even_if_offline(self):
+        for op in ("cancel", "cleanup"):
+            with self.subTest(op=op):
+                self.interrupt()
+                first, first_stage = self.jid, self.stage
+                self.jid = uuid.uuid4().hex
+                self.interrupt()
+                self.assertNotEqual(self.stage, first_stage)
+                with patch.object(self.link, "_state", side_effect=transport.Offline()):
+                    with self.assertRaises(transport.Offline):
+                        getattr(self.link, op)(first)
+                    self.assertFalse(first_stage.exists())
+                    self.assertTrue(self.stage.exists())
+                    with self.assertRaises(transport.Offline):
+                        self.link.cleanup(self.jid)
+                self.assert_clean()
+
+    def test_stop_during_transfer_does_not_publish_or_keep_a_late_partial(self):
+        for action in ("stop", "cancel", "cleanup"):
+            for interrupted in (False, True):
+                with self.subTest(action=action, interrupted=interrupted):
+                    self.jid = uuid.uuid4().hex
+                    self.dest = self.root / self.jid / "result"
+                    stop = self.dest.parent / "stop"
+
+                    def late(_, dst):
+                        if action == "stop":
+                            stop.touch()
+                        else:
+                            with patch.object(
+                                self.link, "_state", return_value="removed"
+                            ):
+                                getattr(self.link, action)(self.jid)
+                        (Path(dst) / "edit").write_bytes(self.content)
+                        if interrupted:
+                            raise transport.Offline("晚到的断线")
+
+                    self.sync.side_effect = late
+                    with self.assertRaises(
+                        transport.Offline if interrupted else RuntimeError
+                    ):
+                        self.link.download(self.jid, self.dest)
+                    self.assertFalse(self.dest.exists())
+                    self.assert_clean()
+                    stop.unlink(missing_ok=True)
+
+    def test_destination_change_rechecks_digest_and_discards_old_basis(self):
+        self.interrupt()
+        previous = self.stage
+        self.dest = self.root / "another" / "result"
+        self.dest.parent.mkdir()
+        (self.dest.parent / "stop").touch()
+
+        def receive(_, dst):
+            self.assertFalse(previous.exists())
+            self.assertEqual(list(Path(dst).iterdir()), [])
+            (Path(dst) / "edit").write_bytes(self.content)
+
+        self.sync.side_effect = receive
+        self.link.download(self.jid, self.dest)
+        self.assertEqual(self.call.call_count, 2)
+        self.assertEqual((self.dest / "edit").read_bytes(), self.content)
+        self.assert_clean()
+
+    def test_partial_rsync_only_for_private_remote_result_receivers(self):
+        link = transport.for_target("fixture.invalid")
+        with patch.object(transport, "_run") as run:
+            for src, dst, partial in (
+                (f"{link._root}/jobs/{self.jid}/result/", "stage", True),
+                (f"{link._root}/sessions/{self.jid}/workspace/", "stage", False),
+                ("base", f"{link._root}/uploads/{self.jid}/base/", False),
+            ):
+                link._sync(src, dst)
+                args = run.call_args.args[0]
+                self.assertEqual("--partial" in args, partial)
+                self.assertIn("--checksum", args)
+                self.assertNotIn("--inplace", args)
+                self.assertNotIn("--append", args)
+
+    def test_concurrent_receiver_never_cancels_the_original_writer(self):
+        first = self.dest
+        other = self.root / "second"
+        occupied = self.root / "existing"
+        occupied.mkdir()
+        calls = []
+
+        def sync(_, dst):
+            calls.append(Path(dst))
+            if len(calls) == 1:
+                with self.assertRaises(ValueError):
+                    self.link.download(self.jid, occupied)
+                with self.assertRaises(RuntimeError):
+                    self.link.download(self.jid, first)
+                self.link.download(self.jid, other)
+            (Path(dst) / "edit").write_bytes(self.content)
+
+        self.sync.side_effect = sync
+        self.link.download(self.jid, first)
+        self.assertEqual(len(calls), 2)
+        for dest in (first, other):
+            self.assertEqual((dest / "edit").read_bytes(), self.content)
+        self.assert_clean()
+
+    def test_cancellation_revokes_all_writers_for_one_job(self):
+        second = self.root / "second"
+        calls = []
+
+        def sync(_, dst):
+            calls.append(Path(dst))
+            if len(calls) == 1:
+                with self.assertRaisesRegex(RuntimeError, "已停止"):
+                    self.link.download(self.jid, second)
+            else:
+                with patch.object(self.link, "_state", return_value="cancelled"):
+                    self.link.cancel(self.jid)
+                self.assertTrue(all(stage.exists() for stage in calls))
+            (Path(dst) / "edit").write_bytes(self.content)
+
+        self.sync.side_effect = sync
+        with self.assertRaisesRegex(RuntimeError, "已停止"):
+            self.link.download(self.jid, self.dest)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(self.dest.exists())
+        self.assertFalse(second.exists())
+        self.assert_clean()
+
+    def test_replaced_partial_parent_file_does_not_prevent_cancel_or_cleanup(self):
+        for action, state in (("cancel", "cancelled"), ("cleanup", "removed")):
+            self.interrupt()
+            parent = self.stage.parent
+            shutil.rmtree(parent)
+            parent.write_text("unrelated")
+            with patch.object(self.link, "_state", return_value=state) as command:
+                getattr(self.link, action)(self.jid)
+            command.assert_called_once_with(action, self.jid)
+            self.assertEqual(parent.read_text(), "unrelated")
+            parent.unlink()
+        self.assert_clean()

@@ -444,10 +444,10 @@ sub diagnostic {
     local $_=shift;
     return 'usage_limit' if /hit your limit|out of extra usage|rate_limit_error|usage limit|rate limit|quota exceeded/i;
     return 'session_missing' if /no conversation found|session not found|no session|could not find conversation|cannot resume|unable to resume/i;
+    return 'network_error' if /ECONNRESET|ETIMEDOUT|connection error|overloaded_error|connection refused|network error/i;
     return 'session_exists' if /session (id )?.*already in use/i;
     return 'cli_flags' if /unknown option|invalid argument|unrecognized option|invalid choice/i;
     return 'model_auth_error' if /not logged in|invalid api key|authentication_error|please run \/login/i;
-    return 'network_error' if /ECONNRESET|ETIMEDOUT|connection error|overloaded_error|connection refused|network error/i;
     return 'model_unavailable' if /issue with the selected model|model .*not available|model.*does not exist|invalid model/i;
     return 'permission_denied' if /permission_denied|permission denied/i;
     return '';
@@ -467,22 +467,27 @@ sub invoke {
     open my $first,'<',"$job/message" or finish('missing_input');
     my $input=<$first> // '';
     close $first;
+    exit 2 if -e "$job/status";
     open my $journal,'>>',"$job/stream" or finish('stream_error');
-    $journal->autoflush(1);
     my $err=gensym;
     my $pid=open3(my $in,my $out,$err,@command,($resume ? '--resume' : '--session-id'),$uuid);
     local $SIG{PIPE}='IGNORE';
     fcntl($in,F_SETFL,fcntl($in,F_GETFL,0)|O_NONBLOCK) or finish('stream_error');
     my $read=IO::Select->new($out,$err);
     my $write=IO::Select->new();
-    my ($diag,$already,$error,$buffer)=('',0,'','');
+    my ($diag,$preflight,$error,$buffer)=('',1,'','');
+    my ($result,$failed,$invalid);
+    my $inspect=$interactive ? qr/"type"\s*:\s*"(?:user|result)"/ : qr/"type"\s*:\s*"result"/;
     my ($closed,$seal,$order_size,$next)=(0,!$interactive,0,0);
     my (@order,%pending);
     my $diagnose=sub {
         my ($line)=@_;
         my $reason=diagnostic($line);
-        $diag=$reason if $reason;
-        $already=1 if $reason eq 'session_exists' && index(lc($line),$uuid)>=0;
+        $diag=$reason if $reason && $diag ne 'network_error';
+        # Accept only the standalone CLI refusal for this exact session.
+        # Other diagnostics, even on the same line, leave execution unknown.
+        $preflight=0 if $line =~ /\S/ &&
+            $line !~ /\A\s*(?:error:\s*)?session(?: id)?\s+["']?\Q$uuid\E["']?\s+(?:is\s+)?already in use\.?\s*\z/i;
     };
     my $ack=sub {
         my ($id)=@_;
@@ -514,7 +519,17 @@ sub invoke {
             }
         }
         $write->add($in) if !$closed && length($input);
-        my ($ready,$writable)=IO::Select->select($read,$write,undef,$closed ? undef : 0.10);
+        my ($ready,$writable)=IO::Select->select($read,$write,undef,$closed ? 1 : 0.10);
+        # Cancellation publishes status before launchd unloads this job.
+        # Stop sending inputs and appending late frames during that gap.
+        if (-e "$job/status" || !-d "$job/started") {
+            kill 'TERM',$pid;
+            close $in unless $closed;
+            close $out;
+            close $err;
+            waitpid($pid,0);
+            exit 2;
+        }
         next unless $ready;
         if (@$writable) {
             my $n=syswrite($in,$input);
@@ -535,29 +550,51 @@ sub invoke {
                 next;
             }
             if ($fh==$err) {
+                my $at=length($error);
                 $error.=$bytes;
-                while ($error =~ s/\A([^\n]*\n)//) { $diagnose->($1); }
+                while ((my $end=index($error,"\n",$at))>=0) {
+                    $diagnose->(substr($error,0,$end+1,''));
+                    $at=0;
+                }
                 next;
             }
+            # Even a partial stdout frame rules out a preflight-only refusal.
+            $preflight=0;
+            my $at=length($buffer);
             $buffer.=$bytes;
-            while ((my $end=index($buffer,"\n"))>=0) {
+            while ((my $end=index($buffer,"\n",$at))>=0) {
                 my $line=substr($buffer,0,$end+1,'');
-                if ($interactive && $line =~ /"type"\s*:\s*"(user|result)"/) {
+                $at=0;
+                if ($line =~ $inspect) {
                     my $frame=eval { decode_json($line) };
-                    if ($frame && $frame->{type} eq 'user' && $frame->{isReplay}) {
+                    if (ref($frame) ne 'HASH') {
+                        $invalid=1;
+                    } elsif ($interactive && ($frame->{type}//'') eq 'user' && $frame->{isReplay}) {
                         $ack->($frame->{uuid});
                         next; # Don't copy the prompt or its images back over SSH.
-                    }
-                    if ($frame && $frame->{type} eq 'result') {
-                        $ack->($_) for @{$frame->{user_message_uuids} // []};
-                        if (!$seal && !$frame->{queued_turn_count}) {
-                            seal_input();
-                            $seal=1;
+                    } elsif (($frame->{type}//'') eq 'result') {
+                        # Keep the latest result unless an earlier one failed.
+                        # Drain subsequent output through EOF in either case.
+                        if (!$failed) {
+                            $result=$frame;
+                            $failed=$frame->{is_error} || ($frame->{subtype}//'') ne 'success'
+                                || ($frame->{session_id}//'') ne $uuid;
+                        }
+                        if ($interactive) {
+                            $ack->($_) for @{$frame->{user_message_uuids} // []};
+                            if (!$seal && !$frame->{queued_turn_count}) {
+                                $journal->flush or finish('stream_error');
+                                seal_input();
+                                $seal=1;
+                            }
                         }
                     }
                 }
                 print {$journal} $line or finish('stream_error');
             }
+            # Flush each pipe read, without waiting for the next event or
+            # forcing one filesystem write per tiny streaming delta.
+            $journal->flush or finish('stream_error');
         }
     }
     $diagnose->($error) if length $error;
@@ -566,32 +603,22 @@ sub invoke {
     waitpid($pid,0);
     my $code=$?;
     exit 2 if -e "$job/status";
-    finish('invalid_response') if !$code && length($buffer);
-    return ($code,$diag,$already);
+    finish('invalid_response') if !$code && ($invalid || length($buffer));
+    return ($code,$diag,$preflight,$result);
 }
 my $resume=$cfg->{resume} || -f "$session/native";
 my $prior=-f "$session/attempted";
 open my $attempt,'>',"$session/attempted" or finish('session_path');
 print {$attempt} "$jid\n";
 close $attempt or finish('session_path');
-my ($code,$diag,$already)=invoke($resume);
+my ($code,$diag,$preflight,$result)=invoke($resume);
 # A cancelled first turn can reserve the CLI UUID before it writes init.
 # Only an explicit preflight refusal of this exact UUID, on a prior local
 # conversation and with zero output, permits initialising the CLI in resume
 # mode. Never retry a prompt that produced a frame or a network failure.
-if (!$resume && $prior && $code && $already && $diag eq 'session_exists' && -z "$job/stream") {
-    ($code,$diag)=invoke(1);
-}
-my $result;
-if (open my $stream,'<',"$job/stream") {
-    while (my $line=<$stream>) {
-        next unless $line =~ /"type"\s*:\s*"result"/;
-        my $item=eval { decode_json($line) };
-        next unless $item && $item->{type} eq 'result';
-        $result=$item;
-        last if $item->{is_error} || ($item->{subtype}//'') ne 'success'
-            || ($item->{session_id}//'') ne $uuid;
-    }
+if (!$resume && $prior && $code>0 && !($code & 127) && $preflight
+    && $diag eq 'session_exists' && -z "$job/stream") {
+    ($code,$diag,$preflight,$result)=invoke(1);
 }
 if ($code || !$result || $result->{is_error} || ($result->{subtype} // '') ne 'success') {
     my $reason=$result ? diagnostic($result->{result} // '') : '';

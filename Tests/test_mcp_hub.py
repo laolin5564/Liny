@@ -262,6 +262,26 @@ class HubTests(unittest.TestCase):
             self.assertFalse(failed["ok"])
             self.assertIn("未返回权限结果", failed["message"])
 
+    def test_first_list_changed_during_discovery_refreshes_one_time(self):
+        server = hub.Server({"id": "browser", "name": "示例"}, ".")
+        session = hub.Session([server.config])
+        session.clients = [server]
+        pages = []
+
+        def fake_list():
+            pages.append(None)
+            server.listed_revision = server.revision
+            if len(pages) == 1:
+                server.revision += 1
+                return [{"name": "old"}]
+            return [{"name": "new"}]
+
+        with patch.object(server, "start", side_effect=fake_list):
+            for index in (1, 2):
+                reply = session.respond({"method": "tools/list", "id": index})
+                self.assertEqual([row["name"] for row in reply["result"]["tools"]], ["browser_new"])
+        self.assertEqual(len(pages), 2)
+
     def test_aliases_are_unique_and_restore_original_tool_names(self):
         services = [self.config("a", "first"), self.config("b", "second")]
         with hub.Session(services) as session:

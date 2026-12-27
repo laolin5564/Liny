@@ -26,8 +26,38 @@ Backend/changes.py + Backend/mergekit.py. All paths pathlib.Path. No network. Ou
 - integrate(root:Path, stage:Path, branch:str) -> dict; undo(root:Path,stage:Path,branch:str) -> dict. Atomic three-way merge into project respecting independent edits, preserving real git index, reversed only own contribution. Prevent writes to wrong branch. Idempotent, reapply after undo supported. Response {'status':str ('applied','unchanged','reverted','conflict'), 'changed':list[str], 'conflicts':list[str], 'reason':str}. Conflict leaves both inputs intact. Include actual changed/deleted/added, binary and executable. Guard against losing data on interruption, identical/parallel worktree.
 - Optional optimize disk use by APFS clone if appropriate.
 
+A pending write describes intent. A verified receipt records a completed write. On an interrupted partial write, compare the observed tree and permissions before completing remaining paths. Keep the local changes if the observations have diverged. A matching file alone does not grant ownership for undo. See [merge recovery](Merge.md).
+
+## Phone polling
+
+Clients start with a complete response and keep its optional tag in memory alongside the data. Tags are opaque, 32 lowercase hexadecimal characters, specific to a host process. Discard them when the pairing or connection changes. Older clients omit the query hints and receive complete responses.
+
+| Read | Optional hint | Response for an exact match |
+| --- | --- | --- |
+| `GET /state` | `knownProviders` from `providersTag` | The same tag, `providersUnchanged: true` and `providers: []`. Reuse the previous providers only. Projects, sessions, Bots, questions and team presets are current. |
+| `GET /session?id=…` | `knownTurns` from `turnsTag` for the same session and detail mode | The same tag, `turnsUnchanged: true` and no `turns` field. Reuse the previous turns only. Session, team and journal data are current. |
+| `GET /session?id=…` | Both `knownTurns` and `knownPrefix` from the previous `prefixTag` | If only the final turn changed, the host can return a new `turnsTag`, the same `prefixTag`, `turnCount` and a complete `lastTurn`. Keep the previous rows up to the last one. |
+
+An unchanged response takes priority. To replace the last turn, verify the session, detail mode, prefix, row count and last ID. The host invalidates the prefix on edits to any earlier turn, reordering, inserts or removals. A client that omits `knownPrefix` always receives the full list on a change. In a full response, `turnCount` is optional for older hosts. When present, it must equal the length of `turns`, including pending rows. An empty array clears the list. If a hinted reply is inconsistent, retry the same route once without hints.
+
+Run `node Desktop/test/measure-stream.cjs` to compare full and last-turn responses for a synthetic 500-turn session. Each pair uses the same revision and checks the reassembled list against the full response. Phone sizes measure UTF-8 JSON before transport framing or compression. Times exclude networking and rendering.
+
+During restoration or an outstanding engine receipt the inner response can carry status 503, `retryable: true` and a displayable `message`. Preserve the pending operation and its business request ID across retries. Each transport attempt still needs a fresh envelope ID. See [phone compatibility](PhoneProtocol.md).
+
+## Desktop streaming
+
+The renderer can send `knownProviders` even on a session switch. Only a matching desktop `providersTag` permits reuse. If `providersUnchanged` is true, both `providers` and `sources` must be empty arrays. Restore both from the same version or retry once without hints. Phone directory tags have a separate scope because their providers exclude disabled entries and editable metadata. The streaming benchmark includes a 6,000-model directory and verifies that restoring it preserves changes to unrelated settings.
+
+The Windows and Linux renderer requests `state` with its selected session, revision and `append: true`. It may receive a full state, a complete public turn, no changes, or `turn.append` with the answer offset in UTF-16 units and the number of steps already received. Merge only when the turn ID and both offsets match. Otherwise request a full state. The main process keeps one delivered revision for the active stream and falls back to the complete turn after a skipped reply or a rewritten prefix. Run `node Desktop/test/measure-stream.cjs` to compare serialized sizes and verify reconstruction with synthetic messages.
+
 ## Swift input surface
 
 Client/PromptEditor.swift by editor owner. Self-contained NSViewRepresentable or SwiftUI View named PromptEditor, exact call
 PromptEditor(text: Binding<String>, height: Binding<CGFloat>, focusID: Int, onSend: @escaping () -> Void, onImages: @escaping ([Data]) -> Void, onFiles: @escaping ([URL]) -> Void)
 focusID increments to request focus; update height between 44 and 184pt for padding-free adjustable content (I apply .frame(height:height) externally); transparent and no placeholder, parent owns placeholder/attachment chips. Enter submit, Shift-Enter/Option-Enter newline and Chinese input method. Image clipboard and drop give data ready for NSImage, file URLs as passed, no image inserted as text. Multi-line plain text native editing/undo, Cmd+V, copy. Project files dragged from Finder can be dropped, pasted if URLs. Appearance system. No external dependencies.
+
+## Search and session restoration
+
+Conversation search captures a session and a revision. It may deliver a first preview and a screen of results before the final list. A pending wrap to the oldest hit waits for completion. Imported hits refer to a local session and an immutable message index. The byte filter may reject impossible matches only. Use Foundation for matching ranges and preserve the source bytes when copying.
+
+The transcript keeps a row identifier and a relative offset for each reading position. The current selection is local to its session and row, validated against the native text when mounted, and never saved to the conversation file. The editor's optional transcript selection callback can route Copy to a visible restored selection when the editor has only an insertion point. Draft selections and marked text take precedence.

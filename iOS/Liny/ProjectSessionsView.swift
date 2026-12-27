@@ -35,11 +35,11 @@ struct ProjectSessionsView: View {
                         ListControls(
                             query: $query, scope: $scope,
                             counts: query.isEmpty ? project.counts : ConversationCounts(matches),
-                            prompt: "搜索项目内的对话或智能体")
-                        if sessions.isEmpty { NoMatches(scope: $scope, query: $query) }
-                        ForEach(sessions) { session in
-                            SessionLink(session: session, catalog: catalog)
+                            prompt: "搜索对话标题、状态或智能体")
+                        if sessions.isEmpty {
+                            NoMatches(scope: $scope, query: $query, total: matches.count)
                         }
+                        SessionRows(project: project, sessions: sessions, catalog: catalog)
                     }
                 }
                 .listStyle(.plain)
@@ -93,6 +93,7 @@ struct ListSearch: View {
             if !query.isEmpty {
                 Button {
                     query = ""
+                    editing = true
                 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                         .frame(width: 44, height: 44)
@@ -154,22 +155,39 @@ struct ListControls: View {
 struct NoMatches: View {
     @Binding var scope: ConversationScope
     @Binding var query: String
+    let total: Int
+
+    private var searching: Bool { !query.allSatisfy(\.isWhitespace) }
+    private var hiddenByScope: Bool { searching && scope != .all && total > 0 }
 
     var body: some View {
         ContentUnavailableView {
-            Label(message, systemImage: query.isEmpty ? "checkmark.circle" : "text.magnifyingglass")
+            Label(message, systemImage: searching ? "text.magnifyingglass" : "checkmark.circle")
+        } description: {
+            if searching && !hiddenByScope {
+                Text("列表搜索包含项目名、对话标题、状态和智能体等信息，不含聊天正文。")
+            }
         } actions: {
-            Button("查看全部") {
-                query = ""
-                scope = .all
+            Button(actionTitle) {
+                if searching && !hiddenByScope {
+                    query = ""
+                } else {
+                    scope = .all
+                }
             }
             .accessibilityIdentifier("filter.reset")
         }
         .listRowSeparator(.hidden)
     }
 
+    private var actionTitle: String {
+        if hiddenByScope { return "查看全部 \(total) 个匹配对话" }
+        return searching ? "清除搜索" : "查看全部"
+    }
+
     private var message: String {
-        if !query.isEmpty { return "没有匹配的结果" }
+        if hiddenByScope { return "「\(scope.rawValue)」中没有匹配的对话" }
+        if searching { return "当前列表没有匹配项" }
         switch scope {
         case .attention: return "暂无待处理的对话"
         case .unread: return "没有未读对话"
@@ -198,9 +216,36 @@ struct SyncIssueRow: View {
     }
 }
 
-struct SessionLink: View {
+struct SessionRows: View {
+    let project: ProjectGroup
+    let sessions: [Session]
+    let catalog: Catalog
+
+    var body: some View {
+        let labels = memberLabels()
+        ForEach(sessions) { session in
+            SessionLink(session: session, catalog: catalog, memberLabel: labels[session.id])
+        }
+    }
+
+    // Number same-name teammates from the complete group so filtering and
+    // incoming replies cannot change which conversation “Codex 2” opens.
+    private func memberLabels() -> [String: String] {
+        let groups = Set(sessions.compactMap(\.groupID)).subtracting([""])
+        guard !groups.isEmpty else { return [:] }
+        let members = project.sessions.filter { groups.contains($0.groupID ?? "") }
+        var labels: [String: String] = [:]
+        for peers in Dictionary(grouping: members, by: \.groupID).values where peers.count > 1 {
+            labels.merge(catalog.peerLabels(peers)) { first, _ in first }
+        }
+        return labels
+    }
+}
+
+private struct SessionLink: View {
     let session: Session
     let catalog: Catalog
+    let memberLabel: String?
     @EnvironmentObject private var store: PhoneStore
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -242,7 +287,7 @@ struct SessionLink: View {
                 Image(systemName: "person.2").accessibilityLabel("协作任务")
             }
             AgentIcon(provider: session.provider, model: session.model, size: 16)
-            Text(catalog.name(session.target))
+            Text(memberLabel ?? catalog.name(session.target))
         }
         .font(.subheadline).foregroundStyle(.secondary)
         HStack(spacing: 4) {

@@ -2,6 +2,56 @@ import AppKit
 import Darwin
 import Foundation
 import UserNotifications
+import os
+
+/// Scan each read once. Only a frame split across reads needs an accumulator.
+struct EngineEventFramer {
+    private var partial = Data()
+
+    mutating func consume(_ bytes: Data, emit: (Data) -> Void) {
+        var start = bytes.startIndex
+        while let end = bytes[start...].firstIndex(of: 10) {
+            let part = bytes[start..<end]
+            if !partial.isEmpty {
+                partial.append(part)
+                emit(partial)
+                partial = Data()
+            } else if !part.isEmpty {
+                emit(part)
+            }
+            start = bytes.index(after: end)
+        }
+        if start < bytes.endIndex {
+            partial.append(bytes[start...])
+        }
+    }
+}
+
+/// The first frame schedules delivery immediately. Until the main queue takes it,
+/// subsequent frames (even from another read) can share the same dispatch.
+private struct EngineEventBatch: Sendable {
+    private let pending: OSAllocatedUnfairLock<[Event]?>
+
+    init(_ first: Event) {
+        pending = OSAllocatedUnfairLock(initialState: [first])
+    }
+
+    func append(_ event: Event) -> Bool {
+        pending.withLock { events in
+            // Bound the work per main-queue callback. The reader opens a new batch on overflow.
+            guard let count = events?.count, count < 32 else { return false }
+            events?.append(event)
+            return true
+        }
+    }
+
+    func take() -> [Event] {
+        pending.withLock { events in
+            defer { events = nil }
+            return events ?? []
+        }
+    }
+}
 
 /// Serial reads preserve stream frame order. JSON decoding and blocking I/O stay off SwiftUI's thread.
 final class EngineConnection: @unchecked Sendable {
@@ -48,30 +98,35 @@ final class EngineConnection: @unchecked Sendable {
         pipe = input
         process = runner
         reader.async { [weak self] in
-            var buffer = Data()
+            var framer = EngineEventFramer()
             let decoder = JSONDecoder()
-            while true {
-                let bytes = output.fileHandleForReading.availableData
-                if bytes.isEmpty { break }
-                buffer.append(bytes)
-                while let end = buffer.firstIndex(of: 10) {
-                    let line = buffer[..<end]
-                    if !line.isEmpty {
-                        do {
-                            let event = try decoder.decode(Event.self, from: line)
-                            DispatchQueue.main.async { [weak self] in
-                                if self?.session == snapshot { self?.onEvent?(event) }
-                            }
-                        } catch {
-                            let problem = Event(
-                                kind: "problem", message: "无法读取一条事件，请重新连接。\(error.localizedDescription)")
-                            DispatchQueue.main.async { [weak self] in
-                                if self?.session == snapshot { self?.onEvent?(problem) }
-                            }
-                        }
-                    }
-                    buffer.removeSubrange(...end)
+            var current: EngineEventBatch?
+            func enqueue(_ line: Data) {
+                let event: Event
+                do {
+                    event = try decoder.decode(Event.self, from: line)
+                } catch {
+                    event = Event(
+                        kind: "problem", message: "无法读取一条事件，请重新连接。\(error.localizedDescription)")
                 }
+                if current?.append(event) == true { return }
+                let batch = EngineEventBatch(event)
+                current = batch
+                DispatchQueue.main.async { [weak self] in
+                    for item in batch.take() {
+                        guard let self, self.session == snapshot else { return }
+                        self.onEvent?(item)
+                    }
+                }
+            }
+            while true {
+                let received = autoreleasepool {
+                    let bytes = output.fileHandleForReading.availableData
+                    guard !bytes.isEmpty else { return false }
+                    framer.consume(bytes, emit: enqueue)
+                    return true
+                }
+                if !received { break }
             }
             runner.waitUntilExit()
             let status = runner.terminationStatus

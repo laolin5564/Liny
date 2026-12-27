@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-node --test iOS/Testing/fixture.test.mjs
+node --test iOS/Testing/*.test.mjs
 iOS/Testing/interop.sh
 device="${LINY_SIMULATOR_ID:-}"
 if [[ -z "$device" ]]; then

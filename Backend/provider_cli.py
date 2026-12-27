@@ -29,21 +29,34 @@ from steering import Inbox
 EFFORTS = providers.EFFORTS
 MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-AUTH_FAILURE = re.compile(
-    r"not (?:authenticated|signed in|logged in)|please (?:log ?in|sign ?in)|"
-    r"authentication (?:required|failed)|unauthenticated|\b(?:signed|logged) out\b|未登录",
-    re.I,
+_AUTH_DENIED = (
+    r"not (?:authenticated|signed in|logged in)|authentication required|"
+    r"unauthenticated|\b(?:signed|logged) out\b|未登录"
 )
+_AUTH_RETRY = r"please (?:log ?in|sign ?in)|authentication failed"
+AUTH_FAILURE = re.compile(_AUTH_DENIED + "|" + _AUTH_RETRY, re.I)
 _AGY_LOGIN = re.compile(
-    r"\bagy login\b|\b(?:login|sign[ -]?in) required\b|\bsigned out\b|"
+    _AUTH_DENIED + r"|\b(?:login|sign[ -]?in) required\b|"
     r"\b(?:session|credentials?|oauth token) (?:has |have )?expired\b|"
     r"\b(?:unauthorized|invalid_grant)\b|\b(?:http|status(?: code)?)[: =]+401\b",
     re.I,
 )
+_AGY_RETRY = re.compile(
+    _AUTH_RETRY + r"""|\b(?:run|use|try)\s+[`'"]?agy login\b(?!\s+--)"""
+    r"|\A\s*agy login[.!]?\s*\Z",
+    re.I,
+)
+_AGY_SIGNED_IN = re.compile(
+    r"^[ \t]*(?:[✓✔✅]\s*)?(?:(?:you are|status:)\s+)?"
+    r"(?:(?:currently|successfully)\s+)?(?:(?:signed in|logged in|authenticated)"
+    r"(?:\s+(?:as|using|with|via|to|successfully)\b|[.!]?\s*$)|已登录)",
+    re.I | re.M,
+)
 _AGY_NETWORK = re.compile(
-    r"\b(?:timeout|timed out|deadline exceeded|connection (?:reset|refused)|"
-    r"no such host|network is unreachable|temporary failure in name resolution|"
-    r"bad gateway|service unavailable|gateway timeout)\b",
+    r"\b(?:timeout|timed out|deadline exceeded|connection (?:reset|refused|failed|closed)|"
+    r"no such host|network(?:error)?|temporary failure in name resolution|"
+    r"dns|enotfound|eai_again|econn(?:reset|refused|aborted)|e(?:host|net)unreach|"
+    r"etimedout|failed to (?:connect|fetch)|bad gateway|service unavailable)\b|网络错误|网络不可用",
     re.I,
 )
 CHATGPT = re.compile(r"^\s*logged in (?:using|with|via) chatgpt\b", re.I | re.M)
@@ -97,12 +110,20 @@ class _TransientCheck(PublicError):
     """Only a status lookup failed. No user message has been sent."""
 
 
+def _agy_needs_login(raw):
+    # A network error may include a generic login suggestion. Explicit denials
+    # such as HTTP 401 still win, even if the CLI also reports a timeout.
+    if _AGY_LOGIN.search(raw):
+        return True
+    return bool(_AGY_RETRY.search(raw) and not _AGY_NETWORK.search(raw))
+
+
 class _StatusTimeout(_TransientCheck):
     def __init__(self, partial):
         super().__init__("读取本机智能体状态超时，请稍后重试。")
         # A CLI can print its login diagnostic before stalling at a prompt.
         text = ANSI.sub("", partial.decode("utf-8", "replace"))
-        self.agy_login = bool(AUTH_FAILURE.search(text) or _AGY_LOGIN.search(text))
+        self.agy_login = _agy_needs_login(text)
 
 
 def _protocol(provider) -> providers.CLIAdapter:
@@ -326,7 +347,16 @@ def _codex_rows(catalog):
                 efforts.append(key)
         label = item.get("display_name")
         title = label if isinstance(label, str) and label.strip() else name
-        rows.append(dict(id=name, alias="", title=title, efforts=efforts))
+        row = dict(id=name, alias="", title=title, efforts=efforts)
+        tiers = item.get("service_tiers")
+        legacy = item.get("additional_speed_tiers")
+        if isinstance(tiers, list):
+            row["supportsFast"] = any(
+                isinstance(tier, dict) and tier.get("id") == "priority" for tier in tiers
+            )
+        elif isinstance(legacy, list):
+            row["supportsFast"] = "fast" in legacy
+        rows.append(row)
     return rows
 
 
@@ -557,9 +587,10 @@ def _agy_status(exe, cancelled):
         return "unknown"
     code, raw = _check(exe, ["login", "--status"], cancelled, combined=True)
     _check_key("agy", raw)
-    if AUTH_FAILURE.search(raw) or code == 1 and not _AGY_NETWORK.search(raw):
+    if _agy_needs_login(raw):
         raise _LoginProblem("signedOut", LOGIN["agy"])
-    return "official" if code == 0 else "unknown"
+    # Some versions print usage with exit code 0, or fail with 1 while offline.
+    return "official" if code == 0 and _AGY_SIGNED_IN.search(raw) else "unknown"
 
 
 def _agy_account(exe, cancelled):
@@ -571,7 +602,7 @@ def _agy_account(exe, cancelled):
             raise _LoginProblem("signedOut", LOGIN["agy"]) from None
         raise
     _check_key("agy", raw)
-    if AUTH_FAILURE.search(raw) or _AGY_LOGIN.search(raw):
+    if _agy_needs_login(raw):
         raise _LoginProblem("signedOut", LOGIN["agy"])
     if code != 0:
         if _AGY_NETWORK.search(raw):

@@ -43,13 +43,94 @@ def status(turn, state, detail, *, resume=False, **changes):
     turn["goal"] = dict(turn["goal"], state=state, detail=detail, canResume=resume, **changes)
 
 
+def _matches(turn, check):
+    command = turn["goal"].get("command")
+    if not command or check.get("command") != command:
+        return False
+    # A completed turn may have later manual checks. Only the automatic
+    # checkpoint is pinned to the original check ID (absent in old stores).
+    check_id = turn.get("_goalCheckID") if turn.get("_step") == "verify" else None
+    return not check_id or check.get("id") == check_id
+
+
+def _outcome(turn):
+    """Only the original command on a materialized candidate can advance a goal."""
+    checks = turn.get("verifications") or [{}]
+    check = checks[-1]
+    # Older stores can retain a paused goal after a successful manual recheck.
+    # A later check of another command on the same tree is independent. Never
+    # look past a newer original check, a missing record or a different tree.
+    if turn.get("phase") == "done" and not _matches(turn, check):
+        source = check.get("source")
+        for item in reversed(checks):
+            if not source or item.get("source") != source or not item.get("command"):
+                return None
+            if _matches(turn, item):
+                check = item
+                break
+    if not _matches(turn, check):
+        return None
+    if check.get("state") == "running":
+        return "running"
+    code = check.get("exitCode")
+    if type(code) is not int or not check.get("source"):
+        return None
+    if check.get("state") == "passed" and code == 0:
+        return "passed"
+    if check.get("state") == "failed" and code > 0 and code not in (126, 127):
+        return "retry"
+    return None
+
+
+def _passed(turn):
+    detail = "验收通过。"
+    merge = turn.get("merge")
+    written = len(turn.get("written", []))
+    if merge == "partial":
+        detail = f"验收通过，已写回 {written} 个文件，仍有改动待处理。"
+    elif merge == "undoConflict":
+        detail = f"验收通过，撤回未完成，仍有 {written} 个文件保留改动。"
+    elif turn.get("mergeError") or turn.get("conflicts"):
+        detail = "验收通过，写回项目时需要处理合并问题。"
+    elif merge == "applied":
+        detail = "验收通过，已合并到项目。"
+    elif merge == "unchanged":
+        detail = "验收通过，项目内容已一致，无需写回。"
+    elif merge == "reverted":
+        detail = "验收通过，改动已撤回。"
+    elif turn.get("files"):
+        detail = "验收通过，改动已保留，等待你合并。"
+    status(turn, "passed", detail)
+
+
+def refresh_completed(turn):
+    """Reflect manual rechecks and merges without dispatching a turn or writing files."""
+    goal = turn.get("goal") or {}
+    if not goal or turn["phase"] not in {"done", "error"} or goal.get("nextJID"):
+        return False
+    if goal.get("state") != "passed" and (
+        goal.get("state") not in {"paused", "blocked"}
+        or not goal.get("canResume")
+        or _outcome(turn) != "passed"
+    ):
+        return False
+    if turn["phase"] == "error":
+        status(turn, "passed", "验收通过，收尾时出错。" + (turn.get("error") or ""))
+    else:
+        _passed(turn)
+    return turn["goal"] != goal
+
+
 def terminal(turn, phase, error):
     if not turn.get("goal"):
         return
     if phase == "cancelled":
         status(turn, "cancelled", "已停止持续目标，已完成的轮次仍可查看。")
     elif phase == "error":
-        status(turn, "blocked", error or "本轮中断。", resume=turn["_step"] not in {"receive", "merge"})
+        if turn["goal"]["state"] == "passed" or _outcome(turn) == "passed":
+            status(turn, "passed", "验收通过，收尾时出错。" + (error or ""))
+        else:
+            status(turn, "blocked", error or "本轮中断。", resume=turn["_step"] not in {"receive", "merge"})
 
 
 def inherit(turn, previous):
@@ -175,11 +256,12 @@ def _roster(previous, turns):
 
 def followup(previous, next_id, prompt, *, turns, answer=None):
     fields = ("sid", "project", "provider", "model", "effort", "mode", "auto", "botID",
-              "botName", "codexAccess", "attachments", "memoryRefs")
+              "botName", "codexAccess", "codexFast", "memoryRefs")
     message = {key: previous[key] for key in fields if key in previous}
     members = _roster(previous, turns)
     message.update(
         op="send", jid=next_id, prompt=prompt, instruction=previous.get("_instruction", ""),
+        attachments=answer_queue.continuation_attachments(previous),
         members=members, solo=not members, agentPresets=previous.get("_presets", []),
         modelCatalog=previous.get("_catalog", {}), consultModel=previous.get("_consultModel", ""),
         importSource=previous.get("_importSource", ""),
@@ -199,9 +281,15 @@ def _deliver(engine, turn):
 
 def _advance(engine, turn, prompt):
     if not turn["goal"].get("nextJID"):
+        prior = turn["goal"]
         status(turn, "retrying", "已交给下一轮继续。", nextJID=uuid.uuid4().hex)
         turn["_goalNextPrompt"] = prompt
-        engine.save(turn)
+        try:
+            engine.save(turn)
+        except OSError:
+            turn["goal"] = prior
+            turn.pop("_goalNextPrompt", None)
+            raise
     try:
         _deliver(engine, turn)
     except (ValueError, OSError, RuntimeError) as exc:
@@ -215,12 +303,26 @@ def _advance(engine, turn, prompt):
 
 def restore(engine):
     for turn in list(engine.turns.values()):
-        if (
+        goal = turn.get("goal") or {}
+        if not goal or turn["phase"] == "cancelled" or turn["sid"] in engine.deleted_sessions:
+            continue
+        if refresh_completed(turn):
+            # Reconstruct old progress labels without rewriting the history.
+            engine.push(turn)
+        elif (
             turn.get("_goalNextPrompt")
-            and turn.get("goal", {}).get("nextJID") not in engine.turns
-            and turn["sid"] not in engine.deleted_sessions
+            and goal.get("state") == "retrying"
+            and goal.get("nextJID")
+            and goal["nextJID"] not in engine.turns
         ):
-            _advance(engine, turn, turn["_goalNextPrompt"])
+            if _outcome(turn) == "passed":
+                # Older clients could save a resume after a successful manual recheck.
+                goal.pop("nextJID")
+                turn.pop("_goalNextPrompt")
+                _passed(turn)
+                engine.save(turn)
+            else:
+                _advance(engine, turn, turn["_goalNextPrompt"])
 
 
 def handle(engine, msg):
@@ -235,33 +337,68 @@ def handle(engine, msg):
         if not isinstance(extra, str):
             raise ValueError("补充说明格式不正确。")
         receipts = turn.setdefault("_goalReceipts", {})
+        goal = turn["goal"]
         if request in receipts:
             if receipts[request] != [action, extra]:
                 raise ValueError("相同目标请求编号不能更改内容。")
-            engine.push(turn)
-            return
-        goal = turn["goal"]
+            # A failed enqueue leaves the original round resumable. A retry
+            # with the same payload must not acknowledge a nonexistent round.
+            if action != "resume" or goal.get("nextJID") or goal["state"] == "passed":
+                engine.push(turn)
+                return
         if action == "pause" and goal["state"] in {"active", "checking", "pausing"}:
             status(turn, "pausing", "本轮完成后暂停，保留当前改动和验收结果。")
-        elif action == "resume" and goal.get("canResume") and not goal.get("nextJID"):
+        elif action == "resume" and goal.get("canResume") and refresh_completed(turn):
+            if extra.strip():
+                try:
+                    engine.save(turn)
+                except OSError:
+                    turn["goal"] = goal
+                    raise
+                raise ValueError("原验收命令已通过，未启动下一轮。补充要求可以另发消息。")
+        elif (
+            action == "resume" and goal["state"] in {"paused", "blocked"}
+            and goal.get("canResume") and not goal.get("nextJID")
+        ):
+            if _outcome(turn) == "running":
+                raise ValueError("正在重新验收原目标，结果会在本轮更新。")
             engine.require_enabled(turn)
+            # Persist the request together with the outbox, before delivery.
+            # Do not let an earlier failed prompt claim a different retry's receipt.
+            for key, value in list(receipts.items()):
+                if value[0] == "resume":
+                    del receipts[key]
+            receipts[request] = [action, extra]
             _advance(engine, turn, extra.strip() or "继续这一目标，从保留的成果接着处理。")
+            if not turn["goal"].get("nextJID"):
+                raise ValueError(turn["goal"]["detail"])
+            return
         else:
             raise ValueError("目标状态已更新，请查看最新一轮。")
         receipts[request] = [action, extra]
-        engine.save(turn)
+        try:
+            engine.save(turn)
+        except OSError:
+            # A repeated request must not acknowledge an unsaved decision.
+            turn["goal"] = goal
+            receipts.pop(request)
+            raise
 
 
 def run(engine, turn):
     """Called with a completed candidate, never before the host has integrated."""
+    if turn["phase"] in {"done", "error", "cancelled"}:
+        return
     if answer_queue.pending(turn):
         status(turn, "waiting", "需要你的回答，答复后从这份成果继续。")
         engine.complete(turn)
         return
     with engine.stateLock:
-        if turn["goal"]["state"] != "pausing":
+        checked = bool(turn.get("verifications"))
+        if not checked and turn["goal"]["state"] != "pausing":
             status(turn, "checking", "正在独立副本中运行验收命令。")
-    engine.checks.start(turn, turn["goal"]["command"], automatic=True)
+    if not checked:
+        engine.checks.start(turn, turn["goal"]["command"], automatic=True)
     finish(engine, turn)
 
 
@@ -269,35 +406,41 @@ def finish(engine, turn):
     if engine.close.is_set():
         return
     with engine.stateLock:
+        if turn["phase"] in {"done", "error", "cancelled"}:
+            return
         check = (turn.get("verifications") or [{}])[-1]
         state = check.get("state")
         if turn["sid"] in engine.deleted_sessions or (engine.stage(turn) / "stop").exists():
             engine.finish_cancel(turn)
             return
-        if turn["goal"].get("nextJID"):
-            _deliver(engine, turn)
-        elif state == "passed" and check.get("exitCode") == 0:
+        outcome = _outcome(turn)
+        if outcome == "passed":
             # Persist the decision before touching the project. workflow.apply_changes
             # journals individual batches, so restart never reruns a check or model.
             status(turn, "passed", "验收通过。")
             engine.save(turn, False)
+        elif turn["goal"]["state"] in {"blocked", "paused"}:
+            # A pause or enqueue failure was checkpointed before complete().
+            # Replaying the failed check here would allocate an unsolicited round.
+            pass
+        elif turn["goal"].get("nextJID"):
+            _deliver(engine, turn)
         elif turn["goal"]["state"] == "pausing" or state == "cancelled":
             status(turn, "paused", "已保留本轮成果，随时可以继续。", resume=True)
-        elif state == "failed" and check.get("exitCode") not in (126, 127):
+        elif outcome == "retry":
             _advance(engine, turn, "修复上轮验收失败的问题，保留已完成部分并继续原目标。")
+        elif state in {"passed", "failed"} and not _matches(turn, check):
+            status(turn, "blocked", "验收命令或记录编号与本轮目标不一致，请按原命令重新验收。", resume=True)
+        elif state == "passed" or (state == "failed" and not check.get("source")):
+            status(turn, "blocked", "验收记录缺少有效的版本或退出码，请重新验收。", resume=True)
         else:
             detail = (check.get("output") or "验收未完成。").strip()[-450:]
             status(turn, "blocked", detail, resume=True)
     if turn["goal"]["state"] == "passed":
-        if turn["files"] and turn["auto"]:
+        if turn["files"] and turn["auto"] and turn["merge"] not in {"applied", "unchanged", "reverted"}:
             try:
                 workflow.apply_changes(engine.stage(turn), turn, lambda: engine.save(turn, False))
             except Exception as exc:  # Keep the reviewed preview available for retry.
                 turn["mergeError"] = str(exc)
-            if turn["mergeError"] or turn["conflicts"]:
-                status(turn, "passed", "验收通过，写回项目时需要处理合并问题。")
-            else:
-                status(turn, "passed", "验收通过，已合并到项目。")
-        elif turn["files"]:
-            status(turn, "passed", "验收通过，改动已保留，等待你合并。")
+        _passed(turn)
     engine.complete(turn)

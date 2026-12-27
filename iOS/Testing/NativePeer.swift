@@ -64,6 +64,7 @@ private final class LocalVault: DeviceVault {
 public func verifyNativePeer(
     link: String, desktop: String, mobile: String, empty: String,
     simulate: @MainActor (String, String, String, String) async throws -> Void,
+    settleReview: @MainActor (String, [String], ReviewOutcome) -> Void,
     deliver: @escaping @MainActor (Data) async throws -> Data
 ) async throws {
     let client = try LinkClient { request in
@@ -175,6 +176,7 @@ public func verifyNativePeer(
     let sent = try await client.send(token, value: job)
     let retry = try await client.send(token, value: job)
     precondition(sent.jids.count == 1 && sent == retry)
+    try await verifyReviewRecovery(client, token: token, project: mobile, settle: settleReview)
     try await client.revoke(token)
 }
 
@@ -277,4 +279,135 @@ private func verifyOrchestration(
     let refreshed = try await client.session(token, id: group.sids[1])
     precondition(refreshed.team?.members.first?.sid == group.sids[0])
     precondition(refreshed.team?.members.first?.id != group.jids[0])
+}
+
+public enum ReviewOutcome {
+    case error(String)
+    case lostDownload
+    case reply(String, missing: [String] = [])
+}
+
+@MainActor private func verifyReviewRecovery(
+    _ client: LinkClient, token: String, project: String, settle: @MainActor (String, [String], ReviewOutcome) -> Void
+) async throws {
+    let suite = "liny.review." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+    defer {
+        preferences.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: root)
+    }
+    let vault = LocalVault()
+    try vault.save(DeviceRecord(token: token, pending: nil, address: client.origin?.absoluteString))
+    let store = PhoneStore(api: client, vault: vault, preferences: preferences, draftRoot: root)
+    let roles = ["实现", "核对边界", "核对性能", "核对交互", "汇总"]
+    let targets = roles.map { Target(provider: "codex", mode: "ask", assignment: $0) }
+    try await store.send(Submission(pid: project, sid: "", prompt: "核对五人组", auto: false,
+                                    targets: targets, teamFlow: "review"))
+    await store.refresh()
+    guard let initial = store.currentTeam, initial.flow == "review", initial.members.count == 5 else {
+        preconditionFailure("Missing five-person team: " + store.issue)
+    }
+    let sids = initial.members.map(\.sid)
+    let original = initial.members.map(\.id)
+    precondition(store.currentSessionID == sids[4])
+    precondition(initial.members.map(\.stage) == ["执行", "复核", "复核", "复核", "汇总"])
+    precondition(Set(initial.members.map(initial.label)).count == 5)
+
+    @MainActor func team() -> TeamOverview {
+        guard let current = store.currentTeam, current.id == initial.id, store.issue.isEmpty else {
+            preconditionFailure("Unexpected group change: " + store.issue)
+        }
+        precondition(current.members.map(\.sid) == sids)
+        precondition(current.members.compactMap(\.assignment) == roles)
+        return current
+    }
+    @MainActor func retry(_ slot: Int) async throws -> String {
+        let displayed = team()
+        let member = displayed.members[slot]
+        let action = displayed.recoveryAction(for: member, from: displayed, questions: store.questions)
+        precondition(action == .retryTeam)
+        try await store.act(.retryTeam, id: member.id)
+        let pending = team()
+        precondition(pending.members[slot].running && pending.members[slot].id != member.id)
+        precondition(pending.recoveryAction(for: member, from: displayed) == nil)
+        for index in sids.indices where index != slot {
+            precondition(pending.members[index].id == displayed.members[index].id)
+        }
+        return pending.members[slot].id
+    }
+    @MainActor func rejectRetry(_ job: String) async throws {
+        let ids = team().members.map(\.id)
+        do {
+            try await store.act(.retryTeam, id: job)
+            preconditionFailure("Mac accepted an obsolete or blocked retry")
+        } catch LinkFailure.rejected(let reason) {
+            precondition(!reason.isEmpty)
+            precondition(team().members.map(\.id) == ids)
+        }
+    }
+
+    settle(original[0], [], .error("额度不足"))
+    for i in 1...3 { settle(original[i], [original[0]], .error("上一位成员没有交付可用结果，接力未继续。")) }
+    settle(original[4], Array(original.prefix(4)), .error("成员均未交付可用结果，未调用汇总模型。"))
+    await store.refresh()
+    let failed = team()
+    precondition(failed.finished == 5 && failed.delivered == 0 && failed.attempts == 5)
+    precondition(failed.focus()?.issue == "额度不足")
+    precondition(failed.members.compactMap(\.actionLabel) == ["重试此步"])
+    try await rejectRetry(original[1])
+    let producer = try await retry(0)
+    precondition(team().focus()?.id == producer && team().members.allSatisfy { $0.actionLabel == nil })
+    try await rejectRetry(original[0])
+    settle(producer, [], .reply("已修正边界"))
+    await store.refresh()
+    precondition(team().members.filter { $0.actionLabel != nil }.map(\.sid) == Array(sids[1...3]))
+    precondition(team().members[4].hint?.contains("复核") == true)
+    try await rejectRetry(original[4])
+
+    // Retry out of display order. One completed review is still on the remote host.
+    var inputs = [producer] + Array(original[1...3])
+    for i in [2, 1, 3] {
+        precondition(team().members[4].actionLabel == nil)
+        inputs[i] = try await retry(i)
+        settle(inputs[i], [producer], i == 2 ? .lostDownload : .reply(roles[i]))
+        await store.refresh()
+    }
+    let incomplete = team()
+    precondition(incomplete.focus()?.id == inputs[2] && incomplete.focus()?.recoveryAction == .recover)
+    precondition(incomplete.delivered == 3 && incomplete.members[4].actionLabel == "重试此步")
+    try await rejectRetry(inputs[2])
+    let partial = try await retry(4)
+    settle(partial, inputs, .reply("仅收到两份复核", missing: [inputs[2]]))
+    await store.refresh()
+    let partialTeam = team()
+    let lead = partialTeam.members[4]
+    precondition(lead.missingSIDs == [sids[2]] && lead.actionLabel == nil)
+    precondition(partialTeam.dependencyNote(for: lead)?.contains(partialTeam.label(for: partialTeam.members[2])) == true)
+    precondition(partialTeam.delivered == 4 && partialTeam.attempts == 10)
+    let oldHistory = store.conversation!.turns
+    try await store.act(.recover, id: inputs[2])
+    precondition(team().delivered == 4) // Receipt alone does not deliver a result.
+    settle(inputs[2], [producer], .reply(roles[2]))
+    await store.refresh()
+    let recovered = team()
+    precondition(recovered.members.map(\.id) == inputs + [partial])
+    precondition(recovered.delivered == 5 && recovered.attempts == 10)
+    precondition(recovered.members[4].missingSIDs == [sids[2]])
+    precondition(recovered.focus()?.id == partial && recovered.focus()?.actionLabel == "重新汇总")
+    precondition(store.conversation?.turns == oldHistory)
+    let final = try await retry(4)
+    settle(final, inputs, .reply("已核对三份复核"))
+    await store.refresh()
+    let complete = team()
+    precondition(complete.focus() == nil && complete.members.allSatisfy { $0.actionLabel == nil })
+    precondition(complete.members.map(\.id) == inputs + [final])
+    precondition(complete.members.map(\.attempts) == [2, 2, 2, 2, 3])
+    precondition(complete.members[4].missingSIDs == [] && complete.delivered == 5)
+    precondition(complete.members.compactMap(\.preview) == ["已修正边界", roles[1], roles[2], roles[3], "已核对三份复核"])
+    precondition(store.conversation?.turns.map(\.id) == [original[4], partial, final])
+    precondition(Array(store.conversation!.turns.prefix(oldHistory.count)) == oldHistory)
+    try await rejectRetry(partial)
+    precondition(store.catalog?.sessions.filter { sids.prefix(4).contains($0.id) && $0.unread }.count == 4)
+    print("Five-person review passed: quota, stale attempts, blocked inputs, recovery and new summary")
 }

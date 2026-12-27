@@ -4,10 +4,11 @@ const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {Workspace} = require('./lib/workspace.cjs');
 const {Phone} = require('./lib/phone.cjs');
+const {search} = require('./lib/search.cjs');
 const official = require('./lib/official.cjs');
 
 const page=path.join(__dirname,'renderer','index.html');
-let window,ws,phone,pending,fetching,closing=false;
+let window,ws,phone,pending,fetching,searching,previewing,closing=false;
 function changed() {
   if (pending) return;
   pending=setTimeout(()=>{
@@ -18,7 +19,20 @@ function changed() {
 
 async function dispatch(command, arg = {}) {
   switch(command) {
-    case 'state': return {...ws.state(true),phone:phone.info(),version:app.getVersion(),platform:process.platform};
+    case 'state': {
+      const result=ws.desktopState(arg);
+      if (result.partial) return result;
+      return {...result,phone:phone.info(),version:app.getVersion(),platform:process.platform};
+    }
+    case 'search': {
+      searching?.abort();
+      if (!arg.term) return [];
+      const job=new AbortController();
+      searching=job;
+      try { return await search(ws.data.sessions,arg.term,job.signal); }
+      catch (e) { if (job.signal.aborted) return []; throw e; }
+      finally { if (searching===job) searching=null; }
+    }
     case 'select': return ws.select(arg.id);
     case 'session': return ws.updateSession(arg.id,arg.change);
     case 'project': {
@@ -43,12 +57,18 @@ async function dispatch(command, arg = {}) {
     case 'cancelModels': fetching?.abort();return;
     case 'send': return ws.submit(arg);
     case 'action': return ws.action(arg.id,arg.action);
-    case 'diff': return ws.files.diff(ws.findTurn(arg.id).turn,arg.path);
+    case 'diff': {
+      previewing?.abort();
+      const job=new AbortController();
+      previewing=job;
+      try { return await ws.files.diff(ws.findTurn(arg.id).turn,arg.path,job.signal); }
+      catch (e) { if (job.signal.aborted) return ''; throw e; }
+      finally { if (previewing===job) previewing=null; }
+    }
+    case 'cancelDiff': previewing?.abort();return;
     case 'theme':
-      if (['light','dark','system'].includes(arg.choice)) {
-        nativeTheme.themeSource=ws.data.theme=arg.choice;
-        ws.emit();
-      }
+      ws.setTheme(arg.choice);
+      nativeTheme.themeSource=ws.data.theme;
       return;
     case 'showData': await shell.openPath(ws.store.root);return;
     case 'phoneConfigure': return phone.configure(arg);
@@ -62,7 +82,7 @@ async function dispatch(command, arg = {}) {
 
 function openWindow() {
   window=new BrowserWindow({
-    title:'Liny',width:1240,height:824,minWidth:790,minHeight:570,backgroundColor:nativeTheme.shouldUseDarkColors?'#1d1e20':'#ffffff',
+    title:'Liny',width:1240,height:824,minWidth:360,minHeight:420,backgroundColor:nativeTheme.shouldUseDarkColors?'#1d1e20':'#ffffff',
     autoHideMenuBar:true,show:false,icon:path.join(__dirname,'renderer','liny.png'),
     webPreferences:{preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true}
   });
@@ -101,12 +121,14 @@ async function boot() {
   });
   openWindow();
   void ws.refresh();
-  void phone.start().catch(()=>{phone.error='请检查原连接地址和系统权限。';changed();});
+  void phone.start().catch(()=>{phone.error='请检查原连接地址和系统权限。';ws.emit(false);});
   app.on('before-quit',event=>{
     if (closing) return;
     event.preventDefault();
     closing=true;
     fetching?.abort();
+    searching?.abort();
+    previewing?.abort();
     phone.stop();
     ws.close().finally(()=>app.quit());
   });

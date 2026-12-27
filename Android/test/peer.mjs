@@ -11,7 +11,7 @@ const key = () => randomBytes(32);
 const id = () => randomBytes(16).toString("hex");
 const hash = value => createHash("sha256").update(value).digest("hex");
 const channel = key();
-let device;
+let device, nextPair, nextRelayStatus;
 const project = { id: id(), name: "旅途笔记" };
 const provider = {
   id: "test-lab", title: "星图模型", available: true, host: "自定义 API", modes: ["ask", "agent"],
@@ -40,11 +40,21 @@ function serve({ method, path, body }, envelope, secret) {
   const url = new URL(path, "https://unit.invalid");
   switch (method + " " + url.pathname) {
     case "POST /pair":
-      assert.equal(body.code, channel.toString("base64url"));
+      assert.equal(body.code, secret.toString("base64url"));
       assert.equal(body.name, "Android");
-      assert.equal(secret, channel);
+      assert.ok(secret === channel || secret === nextPair);
+      if (secret === nextPair) nextPair = undefined;
       device = key();
       return { token: device.toString("base64url") };
+    case "POST /test/relay-interruption":
+      assert.equal(secret, device);
+      assert.ok([401, 503].includes(body.status));
+      nextRelayStatus = body.status;
+      return { ok: true };
+    case "POST /test/fresh-code":
+      assert.equal(secret, device);
+      nextPair = key();
+      return { code: nextPair.toString("base64url") };
     case "GET /state":
       return { projects: [project], sessions: [...threads.values()].reverse().map(t => t.session),
         providers: [provider], bots: [], selected: existing, liny2: true, questions: [], teamPresets: [] };
@@ -91,7 +101,7 @@ function incoming(bytes) {
   const { id, channel: route, packet } = envelope;
   assert.deepEqual(Object.keys(envelope).sort(), ["channel", "id", "packet"]);
   assert.match(id, /^[a-f0-9]{32}$/);
-  const secret = [channel, device].find(key => key && hash(key) === route);
+  const secret = [channel, device, nextPair].find(key => key && hash(key) === route);
   if (!secret) return {};
   const data = Buffer.from(packet, "base64url");
   const reader = createDecipheriv("aes-256-gcm", secret, data.subarray(0, 12));
@@ -99,7 +109,10 @@ function incoming(bytes) {
   reader.setAuthTag(data.subarray(-16));
   const request = JSON.parse(Buffer.concat([reader.update(data.subarray(12, -16)), reader.final()]));
   if (request.path === "/redirect") return { redirect: true };
+  const loseReceipt = directory && request.path === "/send" && request.body.prompt === "模拟首次回执丢失"
+    && !receipts.has(request.body.requestID);
   const body = serve(request, envelope, secret);
+  if (loseReceipt) return { drop: true };
   const message = body ? { status: 200, body } : { status: 400, body: { error: "请求不存在。" } };
   const iv = randomBytes(12);
   const writer = createCipheriv("aes-256-gcm", secret, iv);
@@ -135,7 +148,13 @@ if (directory) {
     assert.equal(req.headers.authorization, undefined);
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const { reply, redirect } = incoming(Buffer.concat(chunks));
+    if (nextRelayStatus) {
+      const status = nextRelayStatus;
+      nextRelayStatus = undefined;
+      return res.writeHead(status).end();
+    }
+    const { reply, redirect, drop } = incoming(Buffer.concat(chunks));
+    if (drop) return res.destroy();
     if (redirect) return res.writeHead(307, { location: "/other" }).end();
     res.writeHead(reply ? 200 : 401, { "Content-Type": "application/json" });
     res.end(reply);

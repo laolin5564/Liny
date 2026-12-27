@@ -34,6 +34,16 @@
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify({id,channel,packet:url64(combined)})
     });
+    // Keep HTTP status for existing bridge callers. A proxy or a relay
+    // missing this route cannot attest to a desktop rejection or revocation.
+    if ([400, 401, 403, 404, 409, 429].includes(reply.status)) {
+      let message = "中继暂时无法转发，请核对连接地址和电脑上的 Liny。";
+      if (reply.status === 401) message = path === "/pair"
+        ? "中继未找到配对码，请核对电脑上的二维码或稍后重试。"
+        : "中继未识别这台设备，请核对连接地址和电脑上的配对列表。";
+      if (reply.status === 409 || reply.status === 429) message = "中继繁忙，请稍后重试。";
+      return Object.assign(error(reply.status, message), { linySource: "relay" });
+    }
     if (!reply.ok) return reply;
     const result = await reply.json();
     if (result.channel !== channel || result.id !== id) return error(502,"回复不匹配，请再试一次。");
@@ -43,6 +53,10 @@
       const plain = await crypto.subtle.decrypt(parameters("out",sealed.slice(0,12)),key,sealed.slice(12));
       message = JSON.parse(new TextDecoder().decode(plain));
     } catch { return error(502,"未能验证电脑的回复，请重试。"); }
-    return new Response(JSON.stringify(message.body),{status:message.status,headers:{"Content-Type":"application/json"}});
+    // Set provenance locally, after verifying the request ID and envelope.
+    // Never take it from the network's headers or response body.
+    if (!Number.isInteger(message?.status)) return error(502,"电脑回复不完整，请重试。");
+    const response = new Response(JSON.stringify(message.body),{status:message.status,headers:{"Content-Type":"application/json"}});
+    return Object.assign(response, { linySource: "desktop" });
   };
 })();

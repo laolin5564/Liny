@@ -21,6 +21,8 @@ struct ToolSettings: View {
 
     private enum Field: Hashable { case list, name, command }
 
+    private var availableProviders: [String] { enabledIDs.filter(AgentInfo.mcpIDs.contains) }
+
     private var rows: [ToolServer] {
         manager.profile.servers.map { drafts[$0.id] ?? $0 }
             + fresh.filter { stored($0) == nil }.compactMap { drafts[$0] }
@@ -119,6 +121,9 @@ struct ToolSettings: View {
                 .focusEffectDisabled()
                 .focused($focus, equals: .list)
                 .onMoveCommand { move($0) }
+                .onAppear {
+                    if let id = current?.id { reader.scrollTo(id) }
+                }
                 .onChange(of: selected) { _, id in
                     if let id { reader.scrollTo(id) }
                 }
@@ -150,7 +155,7 @@ struct ToolSettings: View {
                     .foregroundStyle(chosen ? Ink.accent : Ink.muted).frame(width: 20)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title(server)).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                    Text(title(server)).font(.system(size: 13, weight: .medium)).lineLimit(1).help(title(server))
                     HStack(spacing: 5) {
                         StatusDot(color: state.color, size: 6)
                         Text(state.title).font(.system(size: 11.5)).foregroundStyle(Ink.muted).lineLimit(1)
@@ -181,6 +186,8 @@ struct ToolSettings: View {
         if dirty(server) { return ("有未保存的更改", Ink.amber) }
         if manager.testing.contains(server.id) { return ("正在测试", Ink.accent) }
         if !server.enabled { return ("已停用", Ink.hint) }
+        if !manager.profile.enabled { return ("工具总开关已关闭", Ink.hint) }
+        if !server.providers.contains(where: availableProviders.contains) { return ("无可用智能体", Ink.hint) }
         if let check = manager.checks[server.id] {
             return check.ok
                 ? ("可用 · \(check.names.count) 个工具", Ink.green) : (check.names.isEmpty ? "连接失败" : "请检查权限", Ink.amber)
@@ -290,7 +297,7 @@ struct ToolSettings: View {
         VStack(alignment: .leading, spacing: 9) {
             Text("可使用的智能体").font(.system(size: 12.5, weight: .semibold))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), alignment: .leading)], spacing: 8) {
-                ForEach(enabledIDs.filter(AgentInfo.mcpIDs.contains), id: \.self) { id in
+                ForEach(availableProviders, id: \.self) { id in
                     Toggle(
                         AgentInfo.short(id),
                         isOn: Binding(
@@ -309,7 +316,9 @@ struct ToolSettings: View {
             .font(.system(size: 12.5))
             if enabledIDs.isEmpty {
                 caption("请先在「模型与智能体」中选择要启用的智能体。")
-            } else if !server.providers.contains(where: enabledIDs.contains) {
+            } else if availableProviders.isEmpty {
+                caption("当前启用的智能体不支持 MCP。可在「模型与智能体」中启用支持 MCP 的智能体。")
+            } else if !server.providers.contains(where: availableProviders.contains) {
                 Text("还没有选择智能体，新任务不会使用此服务。").font(.system(size: 12)).foregroundStyle(Ink.amber)
             }
         }
@@ -361,7 +370,11 @@ struct ToolSettings: View {
                 }
                 .buttonStyle(SoftStyle()).disabled(blocked).opacity(blocked ? 0.55 : 1)
             }
-            if busy {
+            if !valid(server) {
+                caption(server.builtin ? "填写启动命令后即可保存并测试。" : "填写名称和启动命令后即可保存并测试。")
+            } else if busy && dirty(server) {
+                caption("正在测试上次保存的配置，当前更改尚未测试。")
+            } else if busy {
                 caption("正在启动服务并读取工具列表…")
             } else if dirty(server) {
                 caption("配置有更改，保存后可重新测试。")
@@ -479,25 +492,27 @@ struct ToolSettings: View {
 
     /// Late callbacks from a text field must not bring a deleted service back.
     private func edit(_ id: String, _ change: (inout ToolServer) -> Void) {
-        guard var copy = drafts[id] ?? stored(id) else { return }
+        guard let original = drafts[id] ?? stored(id) else { return }
+        var copy = original
         change(&copy)
-        drafts[id] = copy
+        if copy != original { drafts[id] = copy }
     }
 
     /// Switches are stored immediately without also storing unfinished text edits.
     private func update(_ id: String, _ change: (inout ToolServer) -> Void) {
-        if drafts[id] != nil { edit(id, change) }
         if var saved = stored(id) {
             change(&saved)
             manager.save(saved)
+            guard manager.problem == nil else { return }
         }
+        if drafts[id] != nil { edit(id, change) }
     }
 
     private func text(_ server: ToolServer, _ path: WritableKeyPath<ToolServer, String>) -> Binding<String> {
         Binding(
-            get: { server[keyPath: path] },
+            get: { (drafts[server.id] ?? stored(server.id) ?? server)[keyPath: path] },
             set: { value in
-                if value != server[keyPath: path] { edit(server.id) { $0[keyPath: path] = value } }
+                edit(server.id) { $0[keyPath: path] = value }
             })
     }
 
@@ -513,12 +528,8 @@ struct ToolSettings: View {
     private func commit(_ id: String) {
         guard let draft = drafts[id], valid(draft) else { return }
         let copy = cleaned(draft)
-        if let saved = stored(id), saved.command != copy.command || saved.args != copy.args {
-            manager.checks[id] = nil
-        }
-        drafts[id] = copy
-        manager.problem = nil
         manager.save(copy)
+        if manager.problem == nil { drafts[id] = nil }
     }
 
     private func test(_ server: ToolServer) {
@@ -531,7 +542,7 @@ struct ToolSettings: View {
     private func add() {
         if let blank = fresh.first(where: { id in
             guard stored(id) == nil, let item = drafts[id] else { return false }
-            return item.name.trimmed.isEmpty && item.command.trimmed.isEmpty
+            return item.name.trimmed.isEmpty && item.command.trimmed.isEmpty && item.args.allSatisfy(\.isEmpty)
         }) {
             selected = blank
         } else {
@@ -541,24 +552,32 @@ struct ToolSettings: View {
             selected = server.id
         }
         // The name field exists only after the new selection has rendered.
-        DispatchQueue.main.async { focus = .name }
+        let added = selected
+        DispatchQueue.main.async {
+            if selected == added { focus = .name }
+        }
     }
 
     private func remove(_ id: String) {
         let ids = rows.map(\.id)
-        if current?.id == id, let index = ids.firstIndex(of: id) {
+        let wasCurrent = current?.id == id
+        if stored(id) != nil {
+            manager.delete(id)
+            guard manager.problem == nil else { return }
+        }
+        if wasCurrent, let index = ids.firstIndex(of: id) {
             selected = index + 1 < ids.count ? ids[index + 1] : index > 0 ? ids[index - 1] : nil
         }
         drafts[id] = nil
         fresh.removeAll { $0 == id }
-        if stored(id) != nil { manager.delete(id) }
     }
 
     private func restore(_ id: String) {
         guard let original = ToolServer.defaults.first(where: { $0.id == id }) else { return }
+        manager.save(original)
+        guard manager.problem == nil else { return }
         drafts[id] = nil
         manager.checks[id] = nil
-        manager.save(original)
     }
 
     private func move(_ direction: MoveCommandDirection) {
@@ -574,20 +593,24 @@ struct ToolSettings: View {
     private func prune() {
         fresh.removeAll { stored($0) != nil }
         drafts = drafts.filter { id, draft in
-            stored(id) == nil ? fresh.contains(id) : dirty(draft)
+            // A trailing newline starts the next argument. Keep it when a switch updates the profile.
+            guard let saved = stored(id) else { return fresh.contains(id) }
+            return draft != saved
         }
     }
 
     /// Save complete edits on tab changes and on Done. Keep the editor visible if a write fails.
     private func saveEdits() -> Bool {
         manager.problem = nil
-        var failed: String?
+        var failed: (server: ToolServer, message: String)?
         for server in rows where dirty(server) && valid(server) {
             commit(server.id)
-            if let message = manager.problem { failed = message }
+            if failed == nil, let message = manager.problem { failed = (server, message) }
         }
-        if let failed { manager.problem = failed }
-        return failed == nil
+        guard let failed else { return true }
+        selected = failed.server.id
+        manager.problem = "「\(title(failed.server))」\(failed.message)"
+        return false
     }
 
     private func openPrivacy(_ pane: String) {

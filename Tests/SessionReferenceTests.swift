@@ -60,6 +60,15 @@ private enum SessionReferenceTests {
 
         checkCandidates(ws, a: a, b: b, first: first, second: second, here: here, imported: imported, full: full)
         checkSearch(ws, b: b, other: other)
+        checkBrowser(ws, project: b)
+        let immediate = ws.sessionReferenceIndex()
+        let prepared = await SessionReferenceIndex.prepare(library: ws.library, turns: ws.turns, current: here.id)
+        precondition(prepared?.candidates.map(\.id) == immediate.candidates.map(\.id))
+        precondition(prepared?.sourceIDs == Set(immediate.candidates.map(\.id)))
+        precondition(prepared?.projects == immediate.projects)
+        let interrupted = SessionReferenceIndex(
+            library: ws.library, turns: ws.turns, current: here.id, cancelled: { true })
+        precondition(interrupted.candidates.isEmpty && interrupted.projects.isEmpty && interrupted.sourceIDs.isEmpty)
         try await checkPreviews(ws, first: first, imported: imported, full: full)
         checkNavigation(ws, first: first, here: here, full: full)
         print("Session reference tests passed: records, six sources, duplicate names, search, previews and navigation")
@@ -125,6 +134,65 @@ private enum SessionReferenceTests {
         precondition(index.matches("登录优化 make").map(\.kind) == [.check])
         precondition(index.matches("login.swift").first?.kind == .change)
         precondition(index.matches("秘密工具输出").isEmpty && index.matches("未完成的回答").isEmpty)
+    }
+
+    private static func checkBrowser(_ ws: Workspace, project: Project) {
+        let index = ws.sessionReferenceIndex()
+        let sessions = index.matches("登录", kind: .session)
+        precondition(sessions.count == 3)
+        let request = SessionReferenceBrowser.Request(text: "登录", kind: .session, version: 1)
+        let local = SessionReferenceBrowser.Request(text: "登录", kind: .session, project: project.id, version: 1)
+        let replies = SessionReferenceBrowser.Request(text: "登录", kind: .reply, version: 1)
+        var browser = SessionReferenceBrowser([])
+
+        // Before results arrive, the top boundary and each individual toggle matter.
+        browser.press(.up, for: request)
+        browser.press(.down, for: request)
+        browser.press(.toggle, for: request)
+        browser.press(.down, for: request)
+        browser.press(.toggle, for: request)
+        precondition(!browser.canFinish(for: request))
+        precondition(browser.replace(sessions, for: request))
+        precondition(browser.current?.id == sessions[2].id)
+        precondition(browser.chosen == [sessions[1].reference, sessions[2].reference])
+        browser.press(.toggle, for: request)
+        precondition(browser.chosen == [sessions[1].reference])
+        precondition(browser.reveal(sessions[1].id))
+        precondition(!browser.reveal("missing") && browser.current?.id == sessions[1].id)
+
+        // Refresh by identity rather than by the previous position.
+        var refresh = request
+        refresh.version += 1
+        browser.replace([sessions[1], sessions[2], sessions[0]], for: refresh)
+        precondition(browser.position == 0 && browser.current?.id == sessions[1].id)
+        browser.press(.down, for: refresh)
+        precondition(browser.current?.id == sessions[2].id)
+
+        // A Return belonging to a different project or category must never select an unrelated result.
+        browser.press(.toggle, for: local)
+        browser.replace(index.matches("登录", kind: .reply), for: replies)
+        precondition(browser.chosen == [sessions[1].reference])
+        browser.press(.toggle, for: request)
+        browser.replace([sessions[2]], for: local)
+        precondition(browser.chosen == [sessions[1].reference])
+        browser.press(.toggle, for: request)
+        precondition(!browser.canFinish(for: request))
+        browser.clearPending()  // Escape during a deferred ⌘↩.
+        precondition(!browser.replace(sessions, for: request))
+        precondition(browser.chosen == [sessions[1].reference])
+
+        // Initial index creation may bump the snapshot version while a key is queued.
+        var first = SessionReferenceBrowser([])
+        first.press(.down, for: .init())
+        first.press(.toggle, for: .init())
+        first.replace(sessions, for: .init(version: 1))
+        precondition(first.chosen == [sessions[1].reference])
+        let empty = SessionReferenceBrowser.Request(text: "无结果")
+        first.press(.toggle, for: empty)
+        precondition(!first.canFinish(for: empty))
+        precondition(!first.replace([], for: empty))
+        precondition(first.current == nil && first.chosen == [sessions[1].reference])
+        precondition(first.canFinish(for: empty))
     }
 
     private static func checkPreviews(

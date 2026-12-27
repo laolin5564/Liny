@@ -88,6 +88,49 @@ test("long tool output is redacted, can be paged in-memory and never changes the
   assert.deepEqual(await fs.readdir(cwd), ["sample"]);
 });
 
+test("preview and paged output count whole Unicode characters across boundaries", async t => {
+  const { cwd, call, schemas } = await fixture(t, "ask");
+  const file = path.join(cwd, "sample");
+  const first = "a".repeat(8191) + "😀" + "b".repeat(8191) + "🐠";
+  await fs.writeFile(file, first);
+  assert.equal(await call("read_file", { path: "sample" }), first);
+  assert.ok(!schemas().some(s => s.name === "read_tool_output"));
+  const tail = "🚢" + "c".repeat(8191);
+  await fs.writeFile(file, first + tail);
+  const preview = await call("read_file", { path: "sample" });
+  assert.ok(preview.isWellFormed());
+  assert.match(preview, /😀\n…共 24576 字符/);
+  assert.ok(preview.endsWith(tail));
+  const output_id = "output-1";
+  assert.equal(await call("read_tool_output", { output_id }), first);
+  assert.equal(await call("read_tool_output", { output_id, start_char: 16384, end_char: 16385 }), "🐠🚢");
+  assert.equal(await call("read_tool_output", { output_id, start_char: 16385 }), tail);
+  assert.match(await call("read_tool_output", { output_id, start_char: 24577 }), /^错误/);
+});
+
+test("large line ranges and searches preserve CRLF, line numbers and final lines", async t => {
+  const { cwd, call } = await fixture(t, "ask");
+  const body = "\n".repeat(8191) + "hit1\r\nhit2\nhit3\r";
+  await fs.writeFile(path.join(cwd, "many"), body);
+  assert.equal(await call("read_file", { path: "many", start_line: 8192, end_line: 8193 }), "hit1\r\nhit2\n");
+  assert.equal(await call("read_file", { path: "many", start_line: 8194 }), "hit3\r");
+  assert.equal(await call("read_file", { path: "many", start_line: 8195 }), "");
+  assert.equal(await call("search_files", { query: "hit" }), "many:8192:hit1\nmany:8193:hit2\nmany:8194:hit3\r");
+});
+
+test("cancellation during a large single-file search stops before caching output", async t => {
+  const { cwd, call, ctrl, schemas } = await fixture(t, "ask");
+  await fs.writeFile(path.join(cwd, "many"), "hit\n".repeat(20000));
+  const readFile = fs.readFile;
+  t.mock.method(fs, "readFile", async (...args) => {
+    const bytes = await readFile(...args);
+    setImmediate(() => ctrl.abort());
+    return bytes;
+  });
+  await assert.rejects(call("search_files", { query: "hit" }), { name: "AbortError" });
+  assert.ok(!schemas().some(s => s.name === "read_tool_output"));
+});
+
 test("Windows launch uses the system PowerShell and a constant stdin bootstrap", () => {
   const runtime = shell("win32", { SystemRoot: "D:\\Windows" });
   assert.equal(runtime.file, "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");

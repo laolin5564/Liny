@@ -38,6 +38,7 @@ struct CrewComposer<Footer: View>: View {
                     axis: .vertical
                 )
                 .lineLimit(3...10).focused($focused).disabled(working)
+                .onChange(of: text) { _, _ in failure = "" }
                 .accessibilityIdentifier("crew.text")
             } footer: {
                 footer()
@@ -55,7 +56,7 @@ struct CrewComposer<Footer: View>: View {
                 Button {
                     send()
                 } label: {
-                    if working { ProgressView() } else { Text(action) }
+                    if working { ProgressView().accessibilityLabel(Text("正在" + action)) } else { Text(action) }
                 }
                 .disabled(working || (!optional && value.isEmpty))
                 .accessibilityIdentifier("crew.send")
@@ -65,6 +66,7 @@ struct CrewComposer<Footer: View>: View {
 
     private func send() {
         guard !working else { return }
+        let draft = text
         let sent = value
         working = true
         failure = ""
@@ -72,7 +74,7 @@ struct CrewComposer<Footer: View>: View {
             defer { working = false }
             do {
                 try await submit(sent)
-                if value == sent { store.crewDrafts[draftKey] = nil }
+                if text.utf8.elementsEqual(draft.utf8) { store.crewDrafts[draftKey] = nil }
                 dismiss()
             } catch {
                 failure = error.localizedDescription
@@ -119,7 +121,10 @@ struct MemberActions: View {
     }
 
     private var message: some View {
-        CrewComposer(title: "发给\(name)", prompt: "补充要求或回答问题", action: "发送", draftKey: "message:" + step.id) { text in
+        CrewComposer(
+            title: "发给\(name)", prompt: "补充要求或回答问题", action: "发送",
+            draftKey: "message:\(sid):\(turn.id):\(step.id)"
+        ) { text in
             try await store.act(id: turn.id) {
                 .messageMember(requestID: $0, memberID: step.memberID ?? "", text: text)
             }
@@ -129,7 +134,10 @@ struct MemberActions: View {
     }
 
     private var followUp: some View {
-        CrewComposer(title: "追问\(name)", prompt: "想继续问什么？", action: "发送", draftKey: "follow:" + step.id) { text in
+        CrewComposer(
+            title: "追问\(name)", prompt: "想继续问什么？", action: "发送",
+            draftKey: "follow:\(sid):\(turn.id):\(step.id)"
+        ) { text in
             let request = try store.followUp(step, sid: sid, text: text)
             do {
                 try await store.send(request)
@@ -159,30 +167,21 @@ struct CrewFooter: View {
         let messages = turn.crewMessages ?? []
         if canAdd || !messages.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    if !messages.isEmpty {
-                        Button {
-                            expanded.toggle()
-                        } label: {
-                            Label(
-                                "成员消息 \(messages.count)",
-                                systemImage: expanded ? "chevron.up" : "bubble.left.and.bubble.right"
-                            )
-                            .frame(minHeight: 40).contentShape(Rectangle())
-                        }
-                        .accessibilityIdentifier("crew.messages")
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        messageButton(messages).fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 4)
+                        addButton.fixedSize(horizontal: true, vertical: false)
                     }
-                    Spacer(minLength: 4)
-                    if canAdd {
-                        Button {
-                            adding = true
-                        } label: {
-                            Label("添加成员", systemImage: "person.badge.plus")
-                        }
-                        .buttonStyle(.bordered).accessibilityIdentifier("crew.add")
+                    VStack(alignment: .leading, spacing: 4) {
+                        messageButton(messages)
+                        addButton
                     }
                 }
-                if expanded { ForEach(messages) { row($0) } }
+                if expanded {
+                    let names = memberNames
+                    ForEach(messages) { row($0, names: names) }
+                }
             }
             .font(.footnote)
             .sheet(isPresented: $adding) {
@@ -197,18 +196,58 @@ struct CrewFooter: View {
         }
     }
 
-    private func name(_ member: String) -> String? {
-        guard let step = turn.crew.first(where: { $0.memberID == member }) else { return nil }
-        return store.catalog?.crewLabels(turn.steps?.filter { $0.kind == "subagent" } ?? [])[step.id]
+    @ViewBuilder private func messageButton(_ messages: [CrewMessage]) -> some View {
+        if !messages.isEmpty {
+            let failed = messages.filter(\.failed).count
+            Button {
+                expanded.toggle()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(
+                        "成员消息 \(messages.count)",
+                        systemImage: expanded ? "chevron.up" : "bubble.left.and.bubble.right"
+                    )
+                    if failed > 0 {
+                        Text("\(failed) 条未送达").foregroundStyle(.red)
+                    }
+                }
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .accessibilityHint(expanded ? "收起成员消息" : "展开成员消息")
+            .accessibilityIdentifier("crew.messages")
+        }
     }
 
-    private func row(_ message: CrewMessage) -> some View {
-        let route = [name(message.senderID), "发给 " + (name(message.memberID) ?? "成员")].compactMap { $0 }
+    @ViewBuilder private var addButton: some View {
+        if canAdd {
+            Button {
+                adding = true
+            } label: {
+                Label("添加成员", systemImage: "person.badge.plus").frame(minHeight: 30)
+            }
+            .buttonStyle(.bordered).accessibilityIdentifier("crew.add")
+        }
+    }
+
+    private var memberNames: [String: String] {
+        let steps = turn.steps?.filter { $0.kind == "subagent" } ?? []
+        let labels = store.catalog?.crewLabels(steps) ?? [:]
+        var names = [String: String]()
+        for step in steps {
+            guard let id = step.memberID, !id.isEmpty, names[id] == nil else { continue }
+            names[id] = labels[step.id] ?? step.name
+        }
+        return names
+    }
+
+    private func row(_ message: CrewMessage, names: [String: String]) -> some View {
+        let route = [names[message.senderID], "发给 " + (names[message.memberID] ?? "成员")].compactMap { $0 }
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(route.joined(separator: " ")).fontWeight(.medium)
                 Spacer(minLength: 4)
                 Text(message.status).foregroundStyle(message.failed ? Color.red : Color.secondary)
+                    .layoutPriority(1)
             }
             Text(verbatim: message.text).font(.subheadline).textSelection(.enabled)
             if !message.detail.isEmpty {
@@ -266,7 +305,7 @@ private struct AddMemberView: View {
                 }
                 .accessibilityIdentifier("crew.provider")
                 ModelSettings(provider: provider, target: $member, identifier: "crew.new")
-                AssignmentField(target: $member, identifier: "crew.assignment")
+                AssignmentField(target: $member, identifier: "crew.assignment", required: true)
                 CrewOptions(target: $member, peers: peers, identifier: "new")
             } footer: {
                 if let issue = problem ?? connectionIssue(provider) {
@@ -280,6 +319,7 @@ private struct AddMemberView: View {
             }
         }
         .disabled(working)
+        .onChange(of: member) { _, _ in failure = "" }
         .navigationTitle("添加成员")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -303,12 +343,13 @@ private struct AddMemberView: View {
                 member.provider = id
                 member.model = ""
                 member.effort = ""
+                member.codexFast = nil
             })
     }
 
     private func add() {
         guard ready else { return }
-        let value = member.assigned
+        let value = member.assigned.withCodexSpeed(in: catalog)
         working = true
         failure = ""
         Task {

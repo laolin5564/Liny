@@ -10,47 +10,108 @@ struct ReviewLine {
         }
     }
 
+    /// Keep both columns aligned across hunks, including one-sided changes.
+    struct Gutter {
+        private let width: Int
+        var columns: Int { 2 * (width + 1) }
+
+        init(_ rows: [ReviewLine]) {
+            let largest = rows.reduce(0) { max($0, $1.location?.old ?? 0, $1.location?.new ?? 0) }
+            width = max(5, String(largest).utf8.count)
+        }
+
+        func numbers(_ location: Location) -> String {
+            func column(_ line: Int?) -> String {
+                let digits = line.map(String.init) ?? ""
+                return String(repeating: " ", count: max(0, width - digits.utf8.count)) + digits
+            }
+            return column(location.old) + " " + column(location.new) + " "
+        }
+    }
+
     let text: String
     var location: Location?
     var isHunk: Bool { text.hasPrefix("@@ ") }
 
-    static func parse(_ patch: String) -> [Self] {
-        let hasHunk = patch.hasPrefix("@@ ") || patch.contains("\n@@ ")
-        var rows: [Self] = []
-        var old = 0
-        var new = 0
-        var inside = false
-        patch.enumerateLines { line, _ in
-            var row = Self(text: line)
-            if row.isHunk {
-                let parts = line.split(separator: " ", maxSplits: 3)
-                func start(_ part: Substring, prefix: Character) -> Int? {
-                    guard part.first == prefix else { return nil }
-                    return Int(part.dropFirst().prefix(while: { $0.isNumber }))
-                }
-                inside = false
-                if parts.count == 4, parts[3].hasPrefix("@@"),
-                    let a = start(parts[1], prefix: "-"), let b = start(parts[2], prefix: "+")
-                {
-                    old = a
-                    new = b
-                    inside = true
-                }
-            } else if line.hasPrefix("diff --git ") {
-                inside = false
-                if hasHunk { return }
-            } else if !inside {
-                if hasHunk && (line.hasPrefix("index ") || line.hasPrefix("--- ") || line.hasPrefix("+++ ")) {
-                    return
-                }
-            } else if let sign = line.first, " +-".contains(sign), old < Int.max, new < Int.max {
-                row.location = Location(old: sign == "+" ? nil : old, new: sign == "-" ? nil : new)
-                if sign != "+" { old += 1 }
-                if sign != "-" { new += 1 }
-            }
-            rows.append(row)
+    private var isFileHeader: Bool {
+        text.hasPrefix("diff --git ") || text.hasPrefix("index ") || text.hasPrefix("--- ") || text.hasPrefix("+++ ")
+    }
+
+    /// The declared lengths disambiguate real "---"/"+++" content from the next file's headers.
+    private static func hunk(_ header: some Collection<UInt8>) -> (Range<Int>, Range<Int>)? {
+        var tail = header.dropFirst(3)  // "@@ "
+        func take(_ character: Unicode.Scalar) -> Bool {
+            guard tail.first == UInt8(ascii: character) else { return false }
+            tail.removeFirst()
+            return true
         }
-        return rows
+
+        func number() -> Int? {
+            let digits = tail.prefix { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }
+            tail = tail[digits.endIndex...]
+            return Int(String(decoding: digits, as: UTF8.self))
+        }
+
+        func range(_ sign: Unicode.Scalar) -> Range<Int>? {
+            guard take(sign), let start = number(), let count = take(",") ? number() : 1,
+                (count == 0 || start > 0), count <= Int.max - start
+            else { return nil }
+            return start..<(start + count)
+        }
+
+        guard let old = range("-"), take(" "), let new = range("+"), take(" "), take("@"), take("@"),
+            tail.isEmpty || take(" ") || take("\t")
+        else { return nil }
+        return (old, new)
+    }
+
+    static func parse(_ patch: String) -> [Self] {
+        var source = patch
+        return source.withUTF8 { bytes in
+            var rows: [Self] = []
+            var old = 0..<0
+            var new = 0..<0
+            var hasHunk = false
+            // Git splits on LF even if the source contains a CR or a Unicode line separator.
+            let separator: UInt8 = bytes.contains(10) ? 10 : 13  // Also accept CR-only patches.
+            // Read the sign as one byte: a combining mark can join it in a Swift Character.
+            var start = 0
+            while start < bytes.count {
+                let end = bytes[start...].firstIndex(of: separator) ?? bytes.count
+                let crlf = separator == 10 && end < bytes.count && end > start && bytes[end - 1] == 13
+                let record = bytes[start..<(crlf ? end - 1 : end)]
+                let line = String(decoding: record, as: UTF8.self)
+                let sign = bytes[start]
+                start = end + 1
+
+                var row = Self(text: line)
+                if row.isHunk {
+                    if !hasHunk {
+                        // Binary and mode-only patches have no hunk. Keep their metadata visible.
+                        rows.removeAll(where: \.isFileHeader)
+                        hasHunk = true
+                    }
+                    (old, new) = hunk(record) ?? (0..<0, 0..<0)
+                } else if !old.isEmpty || !new.isEmpty {
+                    switch sign {
+                    case UInt8(ascii: "-") where !old.isEmpty:
+                        row.location = Location(old: old.popFirst(), new: nil)
+                    case UInt8(ascii: "+") where !new.isEmpty:
+                        row.location = Location(old: nil, new: new.popFirst())
+                    case UInt8(ascii: " ") where !old.isEmpty && !new.isEmpty:
+                        row.location = Location(old: old.popFirst(), new: new.popFirst())
+                    case UInt8(ascii: "\\"):
+                        break  // Missing final newline marker consumes neither side.
+                    default:
+                        old = 0..<0
+                        new = 0..<0
+                    }
+                }
+                if hasHunk && row.location == nil && row.isFileHeader { continue }
+                rows.append(row)
+            }
+            return rows
+        }
     }
 }
 

@@ -21,7 +21,85 @@ private enum MarkdownSelectionTests {
 
     private struct Failure: Error { let message: String }
 
+    private static func checkStreamingParser() throws {
+        let stream = MDParser.Stream()
+        func check(_ text: String) throws {
+            let expected = MDParser.parse(text)
+            guard stream.update(text) == expected, stream.current(text) == expected else {
+                throw Failure(message: "Streaming parse diverged at \(text.debugDescription)")
+            }
+        }
+        // Deliver one scalar at a time, including a CR and LF in separate frames.
+        let cases = [
+            "中文  的尾部\t会继续🙂e\u{301}  \r\n第二行  内容\n\n结束",
+            "前言\n\n标题|表头\n---|---\n一|二\n文字|另一列\n换行",
+            "普通文字\n\n~~~swift\nprint(42)\n~~~\n紧随其后的**强调**和[链接](https://example.org)",
+            "# 标题\r\n\r\n段落🙂e\u{301}\n\n- 项目\n\n  ~~~swift\n  a()\r\n\tb()\n  ~~~\n\n结束",
+            "前文\n| A | B |\n|---|---:|\n| 一 | 二 |\n空行\n| a | b |\n|-|xx\n\n尾段",
+            "> 引文\n> 1. A\n>    - B\n\n- [ ] 第一项\n  ~~~py\n  x = 1\n  ~~~\n- 下一项\n\n---",
+            "说明\n~~~~md\n~~\n~~~\n~~~~文字\n~~\n~~~~\n\n    缩进\n    代码\n\n末行",
+            "说明\n```swift\nlet s = \"👩‍💻\"\n```x\n```\n尾部",
+        ]
+        for item in cases {
+            var prefix = ""
+            try check(prefix)
+            for scalar in item.unicodeScalars {
+                prefix.unicodeScalars.append(scalar)
+                try check(prefix)
+            }
+        }
+
+        let history = String(repeating: "## 内容\n\n说明\n\n", count: 64)
+        let body = history + "~~~swift\n" + String(repeating: "value()\n", count: 128)
+        try check(body + "pri")
+        guard stream.retainedByteCount == body.utf8.count else {
+            throw Failure(message: "An open fence should only revisit its last line")
+        }
+        try check(body + "print(42)\n~~")
+        let closed = body + "print(42)\n~~~\n"
+        try check(closed + "第")
+        guard stream.retainedByteCount == closed.utf8.count else {
+            throw Failure(message: "A terminated fence should not be reparsed while the next line grows")
+        }
+        try check(body + "print(42)\n~~~\n\n结尾\n\n下一段")
+        guard stream.retainedByteCount >= history.utf8.count else {
+            throw Failure(message: "Streaming prose should reuse completed blocks")
+        }
+        try check("内容改写\n\n~~~\n\u{E9}")
+        let decomposed = "内容改写\n\n~~~\ne\u{301}"
+        guard stream.current(decomposed) == nil else {
+            throw Failure(message: "An offset-changing correction reused the original bytes")
+        }
+        try check(decomposed)
+        guard case .code(_, let exact) = stream.current(decomposed)?.last,
+            exact.utf8.elementsEqual("e\u{301}".utf8),
+            MDParser.parse(decomposed) != MDParser.parse("内容改写\n\n~~~\n\u{e9}"),
+            MessageMarkdown(text: decomposed) != MessageMarkdown(text: "内容改写\n\n~~~\n\u{e9}")
+        else { throw Failure(message: "A canonical-equivalent rewrite changed the code bytes") }
+        stream.reset()
+        guard stream.current(decomposed) == nil, stream.retainedByteCount == 0 else {
+            throw Failure(message: "The completed reply retained the rolling prefix")
+        }
+    }
+
+    private static func checkInlineLinks() throws {
+        // Skip occupied runs without shifting later links past emoji or prose delimiters.
+        let text = MDInline.parse(
+            "🙂 (HTTPS://example.org/Foo_(bar)). `https://code.test` "
+                + "[https://label.test](https://target.test) 👩‍💻 [http://[::1]]。"
+        )
+        let links = text.runs.compactMap { run -> String? in
+            guard run.link != nil else { return nil }
+            return String(text[run.range].characters)
+        }
+        guard links == ["HTTPS://example.org/Foo_(bar)", "https://label.test", "http://[::1]"],
+            text.runs.contains(where: { $0.link?.host == "target.test" })
+        else { throw Failure(message: "Link boundaries or explicit destination changed: \(links)") }
+    }
+
     private static func run() async throws {
+        try checkStreamingParser()
+        try checkInlineLinks()
         let wrapped = String(repeating: "文字自动折行", count: 8)
         let message = """
             ## 示例标题
@@ -47,7 +125,7 @@ private enum MarkdownSelectionTests {
             """
         func replies(_ text: String, streaming: Bool) -> some View {
             VStack(alignment: .leading) {
-                MessageMarkdown(text: text, streaming: streaming)
+                MessageMarkdown(text: text, streaming: streaming).equatable()
                 MessageMarkdown(text: "下一条回复")
             }.frame(width: 470)
         }
@@ -139,11 +217,109 @@ private enum MarkdownSelectionTests {
             all.hasSuffix("结束。追加内容"), !all.contains("下一条回复")
         else { throw Failure(message: "Select all \(all)") }
 
+        // Moving the caret must release peer ranges before a new local copy.
+        guard
+            let arrow = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.function],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "\u{F703}",
+                charactersIgnoringModifiers: "\u{F703}", isARepeat: false, keyCode: 124
+            )
+        else { throw Failure(message: "Missing right arrow event") }
+        view.keyDown(with: arrow)
+        view.setSelectedRange((view.string as NSString).range(of: "结束"))
+        try checkCopy(try copied(view), "结束")
+
         // Start at the end of a block. Only the *next* block contains selected characters.
         let (title, _) = try point("示例标题")
         let afterTitle = try drag("示例标题", "开始", startOffset: title.bounds.width - 2)
         try checkCopy(afterTitle, "从这里")
         try checkCopy(try drag("示例标题", "结束。", endOffset: 360), all)
 
+        let table = MDTable(
+            alignments: [.leading, .center, .trailing],
+            rows: [["**名称**", "数量", "备注"], ["样本🙂", "", "甲<br>乙"], ["\"B\"", "12", ""]])
+        let tabular = "名称\t数量\t备注\n样本🙂\t\t\"甲\n乙\"\n\"\"\"B\"\"\"\t12\t"
+        guard MDClipboard.copy(table.tabSeparatedText, table: true, to: board),
+            board.string(forType: .string) == tabular, board.string(forType: .tabularText) == tabular
+        else { throw Failure(message: "Table copy lost formatting or shifted columns") }
+
+        let code = "\tlet name = \"🙂\"\n\n" + String(repeating: "x", count: 140)
+        guard MDClipboard.copy(code, to: board), board.string(forType: .string) == code,
+            board.types?.contains(.tabularText) != true
+        else { throw Failure(message: "Code copy changed the original text") }
+
+        let prose = "保留这段选区😺"
+        window.makeFirstResponder(nil)
+        host.rootView = replies(prose, streaming: true)
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        guard let paragraph = views(host).compactMap({ $0 as? NSTextView }).first(where: { $0.string == prose }),
+            window.makeFirstResponder(paragraph)
+        else { throw Failure(message: "Missing streaming paragraph") }
+        paragraph.setSelectedRange(NSRange(location: 0, length: prose.utf16.count))
+        host.rootView = replies(prose + "后续内容", streaming: true)
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        try checkCopy(paragraph.string, prose + "后续内容")
+        try checkCopy(try copied(paragraph), prose)
+        host.rootView = replies("[保留这段选区😺后续内容](https://example.org)", streaming: true)
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        guard paragraph.textStorage?.attribute(.link, at: 0, effectiveRange: nil) != nil else {
+            throw Failure(message: "A link rewrite must replace plain-text attributes")
+        }
+
+        // Selecting up to the end of a streaming code block must not capture later tokens.
+        window.makeFirstResponder(nil)
+        let fence = "~~~swift\n"
+        let prefix = "let emoji = \"🙂\""
+        host.rootView = replies(fence + prefix, streaming: true)
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        let codeViews = views(host).compactMap { $0 as? NSTextView }
+        guard let snippet = codeViews.first(where: { $0.string == prefix && !$0.isHiddenOrHasHiddenAncestor }),
+            window.makeFirstResponder(snippet)
+        else { throw Failure(message: "Missing streaming code") }
+        snippet.setSelectedRange((prefix as NSString).range(of: "\"🙂\""))
+        let suffix = "\nprint(emoji)"
+        host.rootView = replies(fence + prefix + suffix, streaming: true)
+        try await Task.sleep(for: .milliseconds(100))
+        host.layoutSubtreeIfNeeded()
+        try checkCopy(snippet.string, prefix + suffix)
+        try checkCopy(try copied(snippet), "\"🙂\"")
+        // Inspect the full-block command without touching the user's general pasteboard.
+        guard
+            let click = NSEvent.mouseEvent(
+                with: .rightMouseDown, location: snippet.convert(NSPoint.zero, to: nil), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+            ), let command = snippet.menu(for: click)?.item(withTitle: "复制整段代码"),
+            command.target === snippet, snippet.validateMenuItem(command)
+        else { throw Failure(message: "Full-block copy missing for streaming code") }
+
+        // Swift String equality considers each pair equal. Include a pair with
+        // equal byte counts but different combining-mark order as well.
+        for literal in ["\u{e9}", "e\u{301}", "a\u{323}\u{301}", "a\u{301}\u{323}"] {
+            let expected = "let label = \"\(literal)\""
+            host.rootView = replies(fence + expected, streaming: true)
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let visible = views(host).compactMap { $0 as? NSTextView }
+            let exact = visible.first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.string.utf8.elementsEqual(expected.utf8)
+            }
+            guard let current = exact else {
+                let rendered = visible.filter { !$0.isHiddenOrHasHiddenAncestor }.map { Array($0.string.utf8) }
+                throw Failure(message: "Expected code bytes \(Array(expected.utf8)), rendered \(rendered)")
+            }
+            guard window.makeFirstResponder(current) else {
+                throw Failure(message: "Cannot focus the updated code block")
+            }
+            current.setSelectedRange(NSRange(location: 0, length: expected.utf16.count))
+            guard try copied(current).utf8.elementsEqual(expected.utf8) else {
+                throw Failure(message: "Selection copied old code bytes")
+            }
+        }
     }
 }

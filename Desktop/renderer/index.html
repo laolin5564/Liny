@@ -9,48 +9,57 @@
   <script defer src="ui.js"></script>
 </head>
 <body>
-  <aside class="rail">
-    <header><div class="brand"><img src="liny.png" alt="">Liny</div><button data-icon="square-pen" id="new" title="新对话  Ctrl+N"></button></header>
-    <button id="folder" class="nav" data-icon="folder-plus">打开项目<span class="shortcut">Ctrl O</span></button>
-    <div class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索对话" aria-label="搜索对话"></div>
+  <div id="drawer-mask" aria-hidden="true"></div>
+  <aside class="rail" id="rail" aria-label="侧栏">
+    <header><div class="brand"><img src="liny.png" width="32" height="32" alt="">Liny</div></header>
+    <button id="new" class="nav" data-icon="square-pen" title="新对话  Ctrl+N" aria-keyshortcuts="Control+n">新对话<span class="shortcut" aria-hidden="true">Ctrl N</span></button>
+    <button id="folder" class="nav" data-icon="folder-plus" aria-keyshortcuts="Control+o">打开项目<span class="shortcut" aria-hidden="true">Ctrl O</span></button>
+    <div class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索对话" aria-label="搜索对话、回答和文件" title="搜索项目、对话、提问、回答和文件" aria-keyshortcuts="Control+f"><span class="shortcut" aria-hidden="true">Ctrl F</span></div>
     <nav id="sessions" aria-label="项目与对话"></nav>
     <footer>
-      <button class="nav" id="phones" data-icon="smartphone">手机连接<span id="phone-status"></span></button>
-      <button class="nav" id="settings" data-icon="settings-2">模型与设置<span class="shortcut">Ctrl ,</span></button>
+      <button class="nav" id="phones" data-icon="smartphone" aria-keyshortcuts="Control+Shift+m">手机连接<span id="phone-status"></span></button>
+      <button class="nav" id="settings" data-icon="settings-2" aria-keyshortcuts="Control+,">模型与设置<span class="shortcut" aria-hidden="true">Ctrl ,</span></button>
     </footer>
   </aside>
   <main>
     <header id="top">
-      <button id="collapse" title="切换侧栏  Ctrl+B" data-icon="panel-left"></button>
+      <button id="collapse" title="切换侧栏  Ctrl+B" aria-label="切换侧栏" aria-keyshortcuts="Control+b" aria-controls="rail" data-icon="panel-left"></button>
       <div class="breadcrumb"><button id="location" title="在文件管理器中打开项目"></button><span id="title"></span></div>
       <button id="changes" data-icon="files" hidden>文件变更</button>
-      <button id="model-settings" title="管理模型" data-icon="sliders-horizontal"></button>
+      <button id="model-settings" title="管理模型" aria-label="管理模型" aria-haspopup="dialog" data-icon="sliders-horizontal"></button>
     </header>
-    <section id="feed">
+    <section id="feed" aria-label="对话内容">
       <div id="blank" class="inner">
-        <div class="hero"><img src="liny.png" alt=""><h1>今天想做什么？</h1><p id="caption"></p></div>
-        <div id="shortcuts">
-          <button data-icon="folder-open" id="choose-folder"><strong>打开项目</strong><small>查看代码，编辑文件和运行测试</small></button>
-          <button data-icon="blocks" id="choose-model"><strong>连接模型</strong><small>使用官方客户端或自定义 API</small></button>
-        </div>
+        <div class="hero"><img src="liny.png" width="46" height="46" alt=""><h1>今天想做什么？</h1><p id="caption"></p></div>
       </div>
+      <button class="history-page" id="earlier" hidden></button>
       <div class="inner" id="messages"></div>
+      <button class="history-page" id="later" hidden></button>
     </section>
     <div class="bottom inner">
+      <button id="latest" aria-label="回到最新消息" title="回到最新消息" data-icon="arrow-down" hidden>回到最新</button>
       <div id="composer">
         <div id="participants" hidden></div>
-        <textarea id="prompt" rows="2" placeholder="输入消息…  Shift + Enter 换行" aria-label="输入消息"></textarea>
+        <button id="other-draft" type="button" hidden>
+          <span class="ellipsis grow" id="draft-preview"></span><strong>切换草稿</strong>
+        </button>
+        <textarea id="prompt" rows="2" placeholder="输入消息…  Shift + Enter 换行" aria-label="输入消息" aria-describedby="hint"></textarea>
         <div class="toolbar">
-          <button class="target" id="target" data-icon="box" title="选择智能体和模型"><span id="target-name"></span><i data-icon="chevron-down"></i></button>
+          <button class="target" id="target" data-icon="box" title="选择智能体和模型" aria-haspopup="dialog"><span id="target-name"></span><i data-icon="chevron-down"></i></button>
+          <button class="icon" id="codex-fast" data-icon="zap" aria-label="ChatGPT 快速模式" aria-pressed="false" hidden></button>
           <select id="mode" title="工作模式" aria-label="工作模式"></select>
           <label class="check" id="auto-holder" title="有冲突时保留原项目"><input id="auto" type="checkbox">自动合并</label>
           <div class="spacer"></div>
-          <button id="team" title="并行对话" data-icon="users-round"></button>
-          <button id="stop" title="停止当前任务" data-icon="square" hidden></button>
-          <button id="send" title="发送  Enter" class="primary" data-icon="arrow-up"></button>
+          <button id="team" title="并行对话" aria-label="并行对话" aria-haspopup="dialog" data-icon="users-round"></button>
+          <button id="stop" title="停止当前任务" aria-label="停止当前任务" data-icon="square" hidden></button>
+          <button id="send" title="发送  Enter" aria-label="发送" class="primary" data-icon="arrow-up"></button>
         </div>
       </div>
       <div class="subline"><span id="hint"></span><span id="indicator"></span></div>
+    </div>
+    <div id="shortcuts" class="inner">
+      <button data-icon="folder-open" id="choose-folder"><strong>打开项目</strong><small>查看代码、编辑文件和运行测试</small></button>
+      <button data-icon="blocks" id="choose-model" aria-haspopup="dialog"><strong>连接模型</strong><small>使用官方客户端或自定义 API</small></button>
     </div>
   </main>
   <dialog id="dialog" aria-label="设置">

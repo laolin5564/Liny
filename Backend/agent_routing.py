@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from functools import lru_cache
 
 import provider_registry
@@ -44,10 +45,14 @@ _DIVIDE = re.compile(
 _LEADPREFIX = re.compile(
     r"(?:(?>请|这次|这轮|本轮|就|还是|仍然|仍|继续)\s*)*(?:由|让|请|以|叫)?\s*"
 )
-_LEADROLE = re.compile(
-    r"(?:来|去)?\s*(?:作为|做|当|担任|充当|为|是)?\s*(?:本轮|这次|这轮)?的?\s*"
+_ROLE = (
     r"(?:主力(?:人|军|模型|开发)?|主导者?|牵头人?|主持人?|负责人|总负责人?|主负责人?|主控|主程|主笔|"
     r"队长|组长|领队|总指挥|总协调|主|lead(?:er)?|host|owner)"
+)
+_HAS_ROLE = re.compile(_ROLE, re.I)
+_LEADROLE = re.compile(
+    r"(?:来|去)?\s*(?:作为|做|当|担任|充当|为|是)?\s*(?:本轮|这次|这轮)?的?\s*"
+    rf"{_ROLE}"
     r"(?:来?(?:做|干|带队?|统筹|主持|负责))?",
     re.I,
 )
@@ -105,37 +110,137 @@ _TEAMCALL = re.compile(
 _SEPARATORS = re.compile(r"[ ._-]+")
 _BOUNDARY = r"(?![a-z0-9_/-]|\.[a-z0-9])"
 
+# Only an explicit launch asks for repeated seats. "选几个模型" still means
+# selecting from distinct providers. Never multiply a quoted example or question.
+_LAUNCH = re.compile(
+    r"(?:(?>请|麻烦|帮我|给我|这次|这轮|本轮|现在|先|再|直接|要求|你|同时|并行)\s*)*"
+    r"(?:开启|开|启动|派出|召集)\s*([1-9][0-9]{0,2})\s*[个位名]?\s*"
+    r"(?:子\s*agents?|sub[- ]?agents?|子智能体)\s*"
+    r"(?:(?:来|去|一起|全面|同时|并行|分头|协同|共同|帮我)\s*)*"
+    r"(?:(?:执行|开工|工作|分工|协作|审查|审核|检查|复核|开发|优化|修复|测试|排查|处理|完成|干活)"
+    r"(?:这个|本次|全部)?(?:任务|项目|代码|问题|需求)?)?(?:吧|一下)?", re.I,
+)
+_REVIEW = re.compile(
+    r"(?:最后|(?:每一?轮|本轮|这一轮|任务|全部)?(?:结束|完成)(?:以|之)?后)\s*"
+    r"(?:由|请|让)\s*@?(.+?)\s*(?:来|负责)?((?:复核|评审|复盘).*|(?:调整|确定|规划|制定).+方向)"
+)
+
+
+def _launch_count(stripped):
+    for clause in _CLAUSE.finditer(stripped):
+        match = _LAUNCH.fullmatch(clause[0].strip())
+        if match and stripped[clause.end():clause.end() + 1] not in ("?", "？"):
+            count = int(match[1])
+            if count <= 128:
+                return count
+    return None
+
+
+def _numbered_team(pool, count, stripped, resolve):
+    """Fill a requested headcount from eligible presets, keeping each role independent."""
+    review = None
+    for clause in _CLAUSE.finditer(stripped):
+        match = _REVIEW.fullmatch(clause[0].strip())
+        if not match or _NEGATIVE.search(clause[0]):
+            continue
+        target = resolve(match[1].strip())
+        preset = next((row for row in pool if target and row["provider"] == target[0]), None)
+        if preset and count > 1:
+            review = dict(preset, model=target[1] or preset["model"], assignment="只读：" + match[2])
+            break
+    if not review and count <= len(pool):
+        return pool  # The planner selects the requested number from the candidates.
+    if review:
+        pool = [row for row in pool if row["provider"] != review["provider"]] or pool
+    rows = [dict(pool[i % len(pool)]) for i in range(count - int(review is not None))]
+    if review:
+        for row in rows:
+            row["memberID"] = uuid.uuid4().hex
+        review["dependencies"] = [row["memberID"] for row in rows]
+        rows.append(review)
+    return rows
+
 
 def _key(name):
     return _SEPARATORS.sub("", name.casefold())
 
 
-def _targets(presets, catalog):
+def _targets(presets, catalog, text):
     """Use exact provider-owned IDs. A spoken model name is never passed to a CLI."""
-    aliases = {}
+    # Snapshot only names and defaults. A catalog may be edited in place
+    # between turns, so object identity is not a valid cache key.
+    groups = []
     for provider, names in provider_registry.aliases().items():
-        for name in names:
-            aliases.setdefault(name.casefold(), (provider, ""))
         preferred = presets.get(provider, {}).get("model")
-        for model in [preferred, *catalog.get(provider, [])]:
-            if not model or not isinstance(model, str):
+        models = tuple(m for m in catalog.get(provider, ()) if isinstance(m, str) and m)
+        groups.append((provider, tuple(names), preferred if isinstance(preferred, str) else "", models))
+    ordered, resolve = _catalog_matcher(tuple(groups))
+    # Thousands of model IDs otherwise create a very large regexp before the
+    # first mention can be resolved. Only discard literals that cannot occur.
+    # Keep the complete indexes for ambiguity checks and never cache messages.
+    if len(ordered) >= 128 and len(text) < 4096:
+        # re.I treats dotless and dotted I as i. casefold handles ſ and K.
+        key = _key(text.replace("İ", "i").replace("ı", "i"))
+        names = tuple(name for name, literal in ordered if not literal or literal in key)
+    else:
+        names = tuple(name for name, _ in ordered)
+    return _alias_pattern(names), resolve
+
+
+@lru_cache(2)
+def _catalog_matcher(groups):
+    aliases = {}
+    defaults = {}
+    for provider, names, preferred, models in groups:
+        defaults[provider] = preferred
+        for name in names:
+            aliases.setdefault(name, (provider, ""))
+        for model in (preferred, *models):
+            if not model:
                 continue
-            name = model.casefold()
-            aliases.setdefault(name, (provider, model))
+            aliases.setdefault(model, (provider, model))
             if provider == "claude":
-                short = name.removeprefix("claude-")
+                short = model.casefold().removeprefix("claude-")
                 family = short.split("-")[0]
                 if family in _FAMILIES:
                     for alias in (short, family, "claude-" + family):
                         aliases.setdefault(alias, (provider, model))
-    lookup = {}
-    patterns = []
+
+    def effective(target):
+        # A provider alias and its preset can denote the same model (Grok Build).
+        provider, model = target
+        return provider, model or defaults[provider]
+
+    # Two IDs can differ only by case or punctuation. Only use a looser
+    # spelling when it identifies a single target, regardless of catalog order.
+    folded = {}
+    spoken = {}
+    ordered = []
     for name in sorted(aliases, key=len, reverse=True):
-        lookup.setdefault(_key(name), aliases[name])
-        # gpt-5.4, GPT 5.4 and GPT5.4 refer to the same catalog entry.
-        words = [re.escape(w) for w in _SEPARATORS.split(name)]
-        patterns.append(r"[ ._-]?".join(words))
-    return _matcher("|".join(patterns)), lookup
+        target = aliases[name]
+        literal = _key(name)
+        for index, key in ((folded, name.casefold()), (spoken, literal)):
+            prior = index.setdefault(key, target)
+            if prior and prior != target and effective(prior) != effective(target):
+                index[key] = None
+        ordered.append((name, literal if target[1] and name.isascii() and name.isprintable() else ""))
+
+    def resolve(name):
+        return aliases.get(name) or folded.get(name.casefold()) or spoken.get(_key(name))
+
+    return tuple(ordered), resolve
+
+
+@lru_cache(8)
+def _alias_pattern(aliases):
+    # gpt-5.4, GPT 5.4 and GPT5.4 refer to the same catalog entry.
+    names = "|".join(r"[ ._-]?".join(map(re.escape, _SEPARATORS.split(name))) for name in aliases)
+    # Most prose cannot start a model ID. Reject those positions once, not
+    # once per alias. Preserve names starting with an optional separator.
+    if aliases and all(name and not _SEPARATORS.match(name) for name in aliases):
+        initial = re.escape("".join(sorted({name[0] for name in aliases})))
+        names = rf"(?=[{initial}])(?:{names})"
+    return _matcher(names)
 
 
 def _matcher(names):
@@ -293,6 +398,8 @@ def _team_call(request):
 def wants_plan(text: str) -> bool:
     """Only an explicit request to choose participants or divide the work."""
     stripped = _QUOTED.sub(" ", text)
+    if _launch_count(stripped):
+        return True
     for clause in _CLAUSE.finditer(stripped):
         request = clause[0].strip()
         if (
@@ -314,7 +421,10 @@ def wants_plan(text: str) -> bool:
 
 def requested_count(text: str) -> int | None:
     """A number in an invitation applies only to that invitation."""
-    for clause in _CLAUSE.finditer(_QUOTED.sub(" ", text)):
+    stripped = _QUOTED.sub(" ", text)
+    if count := _launch_count(stripped):
+        return count
+    for clause in _CLAUSE.finditer(stripped):
         request = clause[0].strip()
         match = _PLAN.match(request)
         if match and match["count"] and not _NEGATIVE.search(request):
@@ -337,12 +447,22 @@ def has_intent(text: str) -> bool:
     return wants_plan(text) or _named_request(text)
 
 
+def codex_speed(provider, source):
+    """Preserve an explicit standard speed separately from pre-speed snapshots."""
+    if provider != "codex" or "codexFast" not in source:
+        return {}
+    if not isinstance(source["codexFast"], bool):
+        raise ValueError("请检查 ChatGPT 快速模式设置。")
+    return {"codexFast": source["codexFast"]}
+
+
 def _member(provider, preset, model="", assignment=""):
     member = dict(
         provider=provider,
         model=model or preset.get("model", ""),
         effort=preset.get("effort", ""),
         assignment=assignment,
+        **codex_speed(provider, preset),
     )
     if provider == "codex" and preset.get("codexAccess"):
         member["codexAccess"] = preset["codexAccess"]
@@ -365,7 +485,7 @@ def plan(
     ):
         return []
     defaults = {p["provider"]: p for p in presets if p.get("provider") in provider_registry.ids()}
-    matcher, lookup = _targets(defaults, catalog)
+    matcher, resolve = _targets(defaults, catalog, text)
     order = list(dict.fromkeys([*defaults, *provider_registry.ids()]))
     current = model or defaults.get(host, {}).get("model", "")
     members = {}
@@ -374,8 +494,6 @@ def plan(
     requested = False
     for group, task, kind in _requests(text, matcher, planning):
         for name in group:
-            if task is None and name["at"]:
-                excluded_mentions += 1
             # Naming the leader alone still lets "你来分工" invite everyone else.
             if (task is not None or name["all"]) and kind != "lead":
                 requested = True
@@ -386,8 +504,13 @@ def plan(
                     continue
                 targets = [(p.get("provider"), p.get("model", ""), p) for p in previous]
             else:
-                provider, selected = lookup[_key(name["name"])]
+                resolved = resolve(name["name"])
+                if not resolved:
+                    continue
+                provider, selected = resolved
                 targets = [(provider, selected, defaults.get(provider, {}))]
+            if task is None and name["at"]:
+                excluded_mentions += 1
             for ordinal, (provider, selected, preset) in enumerate(targets):
                 if provider not in provider_registry.ids():
                     continue
@@ -395,9 +518,7 @@ def plan(
                     if not name["all"]:
                         excluded.add((provider, selected))
                     continue
-                if not name["prev"] and provider == host and (
-                    not selected or _key(selected) == _key(current)
-                ):
+                if not name["prev"] and provider == host and (not selected or selected == current):
                     continue
                 target = selected or preset.get("model", "")
                 # A participant can share both provider and model with another
@@ -423,25 +544,35 @@ def plan(
             if p in enabled and p != host:
                 target = _member(p, defaults.get(p, {}))
                 members[p, target["model"], ""] = target
-    return [
+    roster = [
         m
         for (p, key, _), m in members.items()
         if (p, "") not in excluded and (p, key) not in excluded
     ]
+    if planning and roster and not requested:
+        stripped = _QUOTED.sub(" ", text)
+        if count := _launch_count(stripped):
+            return _numbered_team(roster, count, stripped, resolve)
+    return roster
 
 
 def lead(
     text: str, host: str, model: str, presets: list[dict], catalog: dict[str, list[str]]
 ) -> dict | None:
     """The leader the message appoints, when it is not already the host."""
+    if not _HAS_ROLE.search(text):
+        return None
     defaults = {p["provider"]: p for p in presets if p.get("provider") in provider_registry.ids()}
-    matcher, lookup = _targets(defaults, catalog)
+    matcher, resolve = _targets(defaults, catalog, text)
     current = model or defaults.get(host, {}).get("model", "")
     for group, _, kind in _requests(text, matcher):
         if kind != "lead":
             continue
-        provider, selected = lookup[_key(group[0]["name"])]
-        if provider == host and (not selected or _key(selected) == _key(current)):
+        target = resolve(group[0]["name"])
+        if not target:
+            continue
+        provider, selected = target
+        if provider == host and (not selected or selected == current):
             return None
         return _member(provider, defaults.get(provider, {}), selected)
     return None

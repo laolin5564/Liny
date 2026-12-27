@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -91,6 +93,41 @@ class InboxFlowTests(unittest.TestCase):
             part["text"] for part in runner.jobs[jid]["message"]["message"]["content"]
         )
 
+    def test_duplicate_questions_across_blocks_are_not_an_implementation(self):
+        hidden = ask("这是内部内容")
+        blocks = [
+            dict(kind="text", body=ask("纸张？", ["哑光"])),
+            dict(kind="text", body=hidden, hidden=True),
+            dict(kind="text", body=ask("纸张？", ["哑光", "亮面"])),
+        ]
+        turn = dict(jid=uid(), blocks=blocks)
+        engine.answer_queue.capture(turn)
+        self.assertTrue(turn["questionOnly"])
+        self.assertTrue(turn["_explicitQuestion"])
+        self.assertEqual(len(turn["questions"]), 1)
+        self.assertEqual(turn["questions"][0]["options"], ["哑光", "亮面"])
+        self.assertEqual(blocks[1]["body"], hidden)
+
+    def test_skipping_questions_refreshes_journal_without_another_turn(self):
+        self.client.restore()
+        turn = self.wait(self.task(ask("纸张？") + "\n" + ask("份数？")))
+        self.client.idle()
+
+        def summary():
+            return next(
+                e["journal"]["summary"]
+                for e in reversed(self.client.history)
+                if e["kind"] == "journal" and e["sid"] == turn["sid"]
+            )
+
+        self.assertIn("仍待用户回答：纸张？", summary())
+        self.reply(turn, dismiss=True)
+        self.assertNotIn("仍待用户回答：纸张？", summary())
+        self.assertIn("仍待用户回答：份数？", summary())
+        self.reply(turn, 1, dismiss=True)
+        self.assertNotIn("仍待用户回答", summary())
+        self.assertNotIn("responseJID", turn)
+
     def test_two_members_two_questions_one_reply_isolated_retry_and_restart(self):
         marker = ask("需要哪种纸张？", ["哑光", "亮面"])
         one = self.wait(self.task(marker + "\n" + ask("份数？")))
@@ -123,6 +160,14 @@ class InboxFlowTests(unittest.TestCase):
         two = self.client.turns[two["jid"]]
         self.reply(two, dismiss=True)
         self.assertNotIn("responseJID", two)
+
+    def test_codex_answer_reuses_the_questions_saved_speed(self):
+        for fast in (True, False):
+            source = self.wait(self.task(ask("要用哪种纸？"), provider="codex", codexFast=fast))
+            self.reply(source, answer="哑光")
+            self.client.idle()
+            resumed = source["responseJID"]
+            self.assertIs(self.local.jobs[resumed]["options"]["codexFast"], fast)
 
     def test_explicit_question_holds_downstream_until_answer(self):
         group = uid()
@@ -275,6 +320,70 @@ class InboxFlowTests(unittest.TestCase):
         self.reply(recovered, request=ticket, answer="草稿")
         self.assertEqual(self.remote.attempts.count(turn["responseJID"]), 1)
 
+    def test_restore_rechecks_disabled_team_provider_before_queueing_reply(self):
+        source = self.wait(
+            self.task(ask("纸张？"), groupID=uid(), teamFlow="relay", teamInputs=[])
+        )
+        ticket = uid()
+        with patch.object(self.client, "enqueue", return_value=None):
+            self.reply(source, request=ticket, answer="哑光")
+        self.client.stop()
+        self.start()
+        self.client.enabled = frozenset(["codex"])
+        self.client.restore()
+        self.client.idle(allow_problem=True)
+        recovered = self.client.turns[source["jid"]]
+        self.assertNotIn(source["responseJID"], self.client.turns)
+        self.assertNotIn("answer", recovered["questions"][0])
+        self.client.enabled = frozenset(["claude"])
+        self.reply(recovered, request=ticket, answer="哑光")
+        self.client.idle(allow_problem=True)
+        self.assertEqual(self.remote.attempts.count(recovered["responseJID"]), 1)
+
+    def test_restore_does_not_reopen_an_already_queued_reply(self):
+        source = self.wait(self.task(ask("纸张？")))
+        ticket = uid()
+        with patch.object(self.client, "enqueue", return_value=None):
+            self.reply(source, request=ticket, answer="哑光")
+        self.client.stop()
+        self.start()
+        enqueue = self.client.enqueue
+
+        def fail_after_save(*args, **kwargs):
+            enqueue(*args, **kwargs)
+            raise OSError("模拟入队后的状态写入失败")
+
+        with patch.object(self.client, "enqueue", fail_after_save):
+            self.client.restore()
+        self.client.idle(allow_problem=True)
+        recovered = self.client.turns[source["jid"]]
+        self.assertEqual(recovered["responseJID"], source["responseJID"])
+        self.assertEqual(recovered["questions"][0]["answer"], "哑光")
+        self.reply(recovered, request=ticket, answer="哑光")
+        self.assertEqual(self.remote.attempts.count(source["responseJID"]), 1)
+
+    def test_live_reply_publishes_answer_after_late_checkpoint_failure(self):
+        source = self.wait(self.task(ask("纸张？")))
+        ticket = uid()
+        enqueue = self.client.enqueue
+
+        def fail_after_save(*args, **kwargs):
+            enqueue(*args, **kwargs)
+            raise OSError("模拟入队后的状态写入失败")
+
+        with patch.object(self.client, "enqueue", fail_after_save):
+            self.reply(source, request=ticket, answer="哑光")
+        self.client.idle(allow_problem=True)
+        visible = next(
+            event["turn"]
+            for event in reversed(self.client.history)
+            if event["kind"] == "turn" and event["turn"]["jid"] == source["jid"]
+        )
+        self.assertEqual(visible["questions"][0]["answer"], "哑光")
+        self.assertEqual(visible["responseJID"], source["responseJID"])
+        self.reply(source, request=ticket, answer="哑光")
+        self.assertEqual(self.remote.attempts.count(source["responseJID"]), 1)
+
     def test_answer_bound_to_original_session_and_latest_memory(self):
         note = dict(
             id=uid(),
@@ -303,6 +412,48 @@ class InboxFlowTests(unittest.TestCase):
         self.assertNotIn("使用旧间距", self.prompt(new["jid"]))
         self.assertNotIn(note["sourceJID"], self.prompt(new["jid"]))
         self.assertIn("指定照片纸", self.prompt(new["jid"]))
+
+    def test_image_belongs_to_the_original_message_not_its_answers(self):
+        image = self.root / "sample.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        photo = dict(kind="image", id=uid(), name=image.name, path=str(image))
+        ref = dict(kind="reference", id=uid(), name="source", path=str(self.project / "source"))
+        source = self.wait(self.task(ask("选哪张？"), attachments=[photo, ref]))
+        self.client.idle()
+
+        def image_count(jid):
+            parts = self.remote.jobs[jid]["message"]["message"]["content"]
+            return sum(part["type"] == "image" for part in parts)
+
+        self.assertEqual(image_count(source["jid"]), 1)
+        self.reply(source, answer="第一张")
+        self.client.idle()
+        child = source["responseJID"]
+        self.assertEqual(self.client.turns[child]["attachments"], [ref])
+        self.assertEqual(image_count(child), 0)
+        self.assertIn("第一张", self.prompt(child))
+        self.assertEqual(source["attachments"], [photo, ref])
+
+        # An explicit resend in the same session can even reuse the original attachment ID.
+        manual = self.wait(self.task("收到", sid=source["sid"], attachments=[photo]))
+        self.client.idle()
+        self.assertEqual(image_count(manual["jid"]), 1)
+
+        # Simulate a pre-fix reply on disk. Loading history must leave the original intact.
+        self.client.stop()
+        saved = self.store / "Runs" / child / "turn.json"
+        data = json.loads(saved.read_bytes())
+        data["attachments"] = [photo, ref]
+        saved.write_text(json.dumps(data))
+        self.start()
+        self.client.restore()
+        self.client.idle()
+        visible = {e["turn"]["jid"]: e["turn"]["attachments"]
+                   for e in self.client.history if e["kind"] == "turn"}
+        self.assertEqual(visible[source["jid"]], [photo, ref])
+        self.assertEqual(visible[child], [ref])
+        self.assertEqual(visible[manual["jid"]], [photo])
+        self.assertEqual(json.loads(saved.read_bytes())["attachments"], [photo, ref])
 
     def test_reply_never_treats_a_concurrent_edit_as_the_original(self):
         first = uid()
@@ -381,3 +532,82 @@ class InboxFlowTests(unittest.TestCase):
         ]
         self.assertEqual(messages[:2], ["", ""])
         self.assertTrue(messages[-1])
+
+    def test_mac_and_phone_race_one_continuation_and_retry_after_restart(self):
+        marker = ask("封面用什么颜色？")
+        source = self.wait(self.task(marker))
+        qid = source["questions"][0]["id"]
+        stamp = uid()
+        # Mac requests use a bare ID. PhoneLink scopes the same ID to the device.
+        requests = [
+            dict(op="answerQuestion", jid=source["jid"], id=qid, ticket=uid(),
+                 requestID=key, answer=text)
+            for key, text in [(stamp, "雾蓝色"), (uid() + "/" + stamp, "栗红色")]
+        ]
+        gate = Barrier(2, timeout=8)
+
+        def send(message):
+            gate.wait()
+            self.client.command(message)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(send, requests))
+        self.client.idle()
+        receipts = [e for e in self.client.history if e["kind"] == "answerReceipt"]
+        self.assertCountEqual([e["ticket"] for e in receipts], [r["ticket"] for r in requests])
+        successes = [e["ticket"] for e in receipts if not e["message"]]
+        self.assertEqual(len(successes), 1)
+        winner, loser = sorted(requests, key=lambda r: r["ticket"] != successes[0])
+        continuation = source["responseJID"]
+        self.assertEqual(source["questions"][0]["answer"], winner["answer"])
+        self.assertEqual(self.remote.attempts, [source["jid"], continuation])
+        self.assertIn(winner["answer"], self.prompt(continuation))
+        self.assertNotIn(loser["answer"], self.prompt(continuation))
+
+        self.client.stop()
+        self.start()
+        self.client.restore()
+        self.client.idle()
+        original = self.client.turns[source["jid"]]
+        newer = self.wait(self.task(marker, sid=source["sid"]))
+        self.assertNotEqual(newer["questions"][0]["id"], qid)
+        self.reply(original, request=winner["requestID"], answer=winner["answer"])
+        self.reply(original, request=loser["requestID"], answer=loser["answer"], expect_error=True)
+        self.reply(newer, id=qid, request=winner["requestID"], answer=winner["answer"], expect_error=True)
+        self.client.idle()
+        self.assertEqual(original["responseJID"], continuation)
+        self.assertNotIn("answer", newer["questions"][0])
+        self.assertNotIn("responseJID", newer)
+        self.assertEqual(self.remote.attempts, [source["jid"], continuation, newer["jid"]])
+
+    def test_phone_approval_after_mac_cancel_while_stopping_and_after_completion(self):
+        jid, sid = uid(), uid()
+        card = dict(id=uid(), title="选择", detail="合成请求",
+                    choices=[dict(id="once", label="本次")])
+        self.local.frames[jid].append(
+            ("running", 1, [init(sid), dict(type="codexApproval", card=card)])
+        )
+        self.local.hold_from[jid] = 1
+        self.client.command(dict(op="send", jid=jid, sid=sid, project=str(self.project),
+                                 provider="codex", mode="ask", prompt="排版"))
+        self.client.event(jid, "run", lambda t: t.get("codexApproval") == card)
+        late = dict(op="answerQuestion", jid=jid, requestID=uid() + "/" + uid(),
+                    id=card["id"], choice="once")
+        tickets = [uid(), uid()]
+        with patch.object(self.local, "answer", create=True) as send:
+            # Hold the lock so the first delivery lands after stop is recorded
+            # but before the polling worker can retire the live approval card.
+            with self.client.stateLock:
+                self.client.command(dict(op="cancel", jid=jid))
+                self.assertFalse(self.client.can_stop(self.client.turns[jid]))
+                self.client.command(dict(late, ticket=tickets[0]))
+            self.client.event(jid, "cancelled")
+            self.client.command(dict(late, ticket=tickets[1]))
+            self.client.idle()
+            send.assert_not_called()
+        receipts = [e for e in self.client.history if e["kind"] == "answerReceipt"]
+        self.assertEqual([e["ticket"] for e in receipts], tickets)
+        self.assertTrue(all(e["message"] for e in receipts))
+        self.assertEqual(self.local.attempts, [jid])
+        self.assertNotIn("responseJID", self.client.turns[jid])
+        self.assertNotIn("codexApproval", self.client.turns[jid])

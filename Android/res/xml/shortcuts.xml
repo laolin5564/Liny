@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="inbox" android:icon="@drawable/shortcut_inbox"
+        android:shortcutShortLabel="@string/shortcut_inbox">
+        <intent android:action="org.liny.phone.OPEN_INBOX"
+            android:targetPackage="org.liny.phone" android:targetClass="org.liny.phone.ShortcutActivity"/>
+    </shortcut>
+    <shortcut android:shortcutId="compose" android:icon="@drawable/shortcut_compose"
+        android:shortcutShortLabel="@string/shortcut_compose">
+        <intent android:action="org.liny.phone.COMPOSE"
+            android:targetPackage="org.liny.phone" android:targetClass="org.liny.phone.ShortcutActivity"/>
+    </shortcut>
+</shortcuts>

@@ -94,6 +94,16 @@ open my $fh,'>>',"$ENV{HOME}/calls" or die;
 my $msg=<STDIN>;
 print {$fh} encode_json({cwd=>getcwd(),argv=>\@ARGV,message=>decode_json($msg)}),"\n";
 close $fh;
+if ($ENV{MOCK_CONFLICT} && grep { $_ eq '--session-id' } @ARGV) {
+    my $case=$ENV{MOCK_CONFLICT};
+    print STDERR "ECONNRESET\n" if $case eq 'network';
+    print STDERR "ECONNRESET " if $case eq 'same_line';
+    print '{"type":"system"' if $case eq 'partial';
+    print encode_json({type=>'user',isReplay=>JSON::PP::true,uuid=>$session}),"\n"
+        if $case eq 'replay';
+    print STDERR "Session ID $session is already in use.\n";
+    exit 1;
+}
 if ($ENV{MOCK_ERROR}) {
     print STDERR "FAKE_AUTH_MARKER $ENV{MOCK_ERROR}\n";
     exit 1;
@@ -474,6 +484,21 @@ class WorkerTest(unittest.TestCase):
                 self.assertEqual(self.state(), "session_exists")
                 self.assertFalse((self.home / "calls").exists())
 
+    def test_ambiguous_session_refusal_never_reissues_prompt(self):
+        for case in ("network", "same_line", "partial", "replay"):
+            with self.subTest(case=case):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.make_job(steer=True)
+                (self.session / "attempted").write_text(uuid.uuid4().hex)
+                self.env["MOCK_CONFLICT"] = case
+                (self.home / "calls").unlink(missing_ok=True)
+                self.assertNotEqual(self.work().returncode, 0)
+                expected = "network_error" if case in ("network", "same_line") else "session_exists"
+                self.assertEqual(self.state(), expected)
+                [call] = self.calls()
+                self.assertIn("--session-id", call["argv"])
+                self.assertFalse((self.job / "result").exists())
+
     def test_network_failure_does_not_reissue(self):
         self.make_job()
         (self.session / "attempted").write_text(uuid.uuid4().hex)
@@ -582,4 +607,117 @@ class WorkerTest(unittest.TestCase):
         (self.session / "current").write_text(uuid.uuid4().hex + "\n")
         self.assertEqual(self.control("cleanup", self.jid), b"removed\n")
         self.assertTrue((self.session / "workspace").exists())
+        self.assertFalse(self.job.exists())
+
+    def test_reopen_after_lost_start_ack_and_truncated_last_frame(self):
+        """One detached job, three engine instances, no in-memory resume state."""
+        import shutil
+
+        if __package__:
+            from .test_engine import Probe
+        else:
+            from test_engine import Probe
+
+        class DisconnectingClient(Probe):
+            def pause(self, jid, duration):
+                # Close at the durable offline checkpoint, before any retry.
+                if self.turns[jid]["phase"] == "offline":
+                    self.shutdown()
+                else:
+                    super().pause(jid, duration)
+
+        project = self.home / "合成项目"
+        project.mkdir()
+        (project / "input.txt").write_text("第一行\n")
+        store = self.home / "客户端"
+        record = store / "Runs" / self.jid / "turn.json"
+        operations, polls = [], []
+
+        def call(op, jid, *args, payload=b""):
+            self.assertEqual(jid, self.jid)
+            operations.append(op)
+            if op == "start":
+                # Replace launchd with the fixture worker. Count every start,
+                # including attempts that the worker's own lock would reject.
+                sid, attempt, key, digest = args
+                self.assertEqual(sid, self.sid)
+                upload = self.root / "uploads" / f"{jid}-{attempt}"
+                self.assertEqual(t._tree_digest(upload / "base"), digest)
+                options, message = payload.splitlines(keepends=True)
+                (upload / "options").write_bytes(options)
+                (upload / "message").write_bytes(message)
+                (upload / "key").write_text(key + "\n")
+                upload.rename(self.job)
+                process = self.work()
+                self.assertEqual(process.returncode, 0, process.stderr)
+                raise t.Offline("启动回执丢失")
+
+            raw = self.control(op, jid, *args, payload=payload)
+            if op == "poll":
+                polls.append(int(args[0]))
+                # Replay the worker's real journal in stages. Expose init, then
+                # an empty poll, then lose the last byte of the terminal reply.
+                if len(polls) == 1:
+                    first = raw.partition(b"\n")[2].splitlines(keepends=True)[0]
+                    return f"running {len(first)}\n".encode() + first
+                if len(polls) == 2:
+                    return f"running {args[0]}\n".encode()
+                if len(polls) == 3:
+                    return raw[:-1]
+            return raw
+
+        def sync(src, dst):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+
+        def open_client(send=False):
+            remote = t.for_target("offline.invalid")
+            remote._root = str(self.root)
+            with (
+                patch.object(remote, "_ssh", side_effect=AssertionError("offline only")),
+                patch.object(remote, "_sync", sync),
+                patch.object(remote, "_call", call),
+            ):
+                client = DisconnectingClient(store, remote)
+                try:
+                    client.restore()
+                    if send:
+                        client.command(
+                            dict(
+                                op="send", sid=self.sid, jid=self.jid,
+                                project=str(project), prompt="只执行一次",
+                                mode="edit", auto=False,
+                            )
+                        )
+                    client.idle()
+                    return json.loads(record.read_bytes())
+                finally:
+                    client.shutdown()
+
+        lost = open_client(send=True)
+        self.assertEqual(lost["phase"], "offline", lost["error"])
+        self.assertTrue(lost["_attempted"])
+        [invocation] = self.calls()
+        content = invocation["message"]["message"]["content"]
+        self.assertEqual(content[-1]["text"], "只执行一次")
+        journal = (self.job / "stream").read_bytes()
+        offset = len(journal.splitlines(keepends=True)[0])
+
+        partial = open_client()
+        self.assertEqual(partial["phase"], "offline", partial["error"])
+        self.assertTrue(partial["_initialized"])
+        self.assertFalse(partial["_result"])
+        self.assertEqual(partial["_offset"], offset)
+        self.assertNotIn("check", operations)
+        self.assertNotIn("cleanup", operations)
+
+        done = open_client()
+        self.assertEqual(done["phase"], "done", done["error"])
+        self.assertEqual(done["native"], str(uuid.UUID(hex=self.sid)))
+        self.assertEqual(done["_offset"], len(journal))
+        self.assertEqual([b["body"] for b in done["blocks"]], ["OK"])
+        self.assertEqual([f["path"] for f in done["files"]], ["added.txt"])
+        self.assertEqual(polls, [0, offset, offset, offset])
+        self.assertEqual(operations.count("start"), 1)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(operations.count("cleanup"), 1)
         self.assertFalse(self.job.exists())

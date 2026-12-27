@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes, webcrypto } from "node:crypto";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { code, code2, startFixture } from "./fixture.mjs";
+import { code, code2, startFixture, workspace } from "./fixture.mjs";
 
 // Verify the simulated host with the existing WebCrypto client over a real relay.
 async function phone(t) {
@@ -462,4 +462,91 @@ test("2.0 source preview preserves unread and work freezes the selected reply", 
   await call("/send", { sid: original.id, pid: original.pid, targets: request.targets,
     prompt: "Newer note", requestID: freshID() });
   assert.deepEqual((await read()).turns.at(-1).sessionRefs, sessionRefs);
+});
+
+// The UI test uses the same sequence through a freshly paired simulator. Here the
+// in-memory peer also exposes IDs, unread flags and delivery counts between taps.
+test("away on iPhone: answer, continue and review the original file after 30 minutes", t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const host = workspace(true);
+  const get = path => host({ method: "GET", path });
+  const post = (path, body) => host({ method: "POST", path, body });
+  const before = get("/state");
+  const edit = before.sessions.find(s => s.title === "调整搜索栏间距");
+  const { id: sid, pid, provider, mode, model, attentionID: original } = edit;
+  const read = () => get("/session?id=" + sid + "&details=1");
+  const request = { sid, pid, auto: false, targets: [{ provider, mode, model }] };
+  const otherUnread = state => state.sessions.filter(s => s.id !== sid && s.unread).map(s => s.id).sort();
+  assert.equal(read().turns[0].id, original);
+
+  now += 10 * 60_000;
+  const ask = post("/send", { ...request, requestID: freshID(), prompt: "Request clarification" });
+  now += 20 * 60_000;
+  const home = get("/state");
+  const [question] = home.questions;
+  assert.equal(home.revision - before.revision, 30 * 60_000);
+  assert.deepEqual([question.pid, question.sid, question.jid], [pid, sid, ask.jids[0]]);
+  assert.equal(home.sessions.find(s => s.id === sid).unread, true);
+  assert.equal(home.sessions.find(s => s.id === sid).attentionID, question.jid);
+  const answer = { jid: question.jid, id: question.id, answer: "PDF", requestID: freshID() };
+  assert.throws(() => post("/answer", { ...answer, jid: original }), /问题已处理/);
+  post("/answer", answer);
+  post("/answer", answer);
+  assert.deepEqual(get("/state").questions, []);
+  assert.equal(read().turns.at(-1).answer, "已选导出格式 PDF");
+
+  const follow = { ...request, requestID: freshID(), prompt: "Keep 16 pt" };
+  const receipt = post("/send", follow);
+  assert.deepEqual(post("/send", follow), receipt);
+  assert.deepEqual(receipt.sids, [sid]);
+  const { session, turns } = read();
+  assert.deepEqual(turns.slice(1).map(r => r.prompt), ["Request clarification", "PDF", follow.prompt]);
+  assert.deepEqual([session.id, session.pid, session.provider, session.model], [sid, pid, provider, model]);
+  assert.ok(turns.every(r => r.provider === provider && r.model === model));
+  assert.equal(turns.at(-1).id, receipt.jids[0]);
+  assert.equal(session.attentionID, original);
+  assert.equal(session.attentionReason, "待合并");
+  const diff = id => get("/diff?id=" + id + "&path=SearchBar.swift").text;
+  assert.throws(() => diff(receipt.jids[0]), /本轮变更/);
+  assert.match(diff(original), /^- +\.padding\(\.horizontal, 8\)\n\+ +\.padding\(\.horizontal, 16\)/m);
+  post("/action", { action: "apply", id: original });
+  const merged = read();
+  assert.equal(merged.turns[0].status, "已合并到 Mac");
+  assert.equal(merged.turns[0].canUndo, true);
+  assert.equal(merged.session.attentionID, "");
+  assert.deepEqual(merged.turns.slice(1), turns.slice(1));
+  assert.deepEqual(otherUnread(get("/state")), otherUnread(before));
+});
+
+
+test("reading peer grows only the same last job and keeps each pairing isolated", async () => {
+  const { createReadingPeer, readingCode } = await import("./fixture.mjs");
+  assert.equal(readingCode, "PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0");
+  const peer = createReadingPeer();
+  const get = path => peer({ method: "GET", path });
+  const [session] = get("/state").sessions;
+  const path = "/session?id=" + session.id + "&details=1";
+  const initial = get(path);
+  assert.equal(initial.turns.length, 5000);
+  assert.equal(new Set(initial.turns.map(t => t.id)).size, 5000);
+  assert.equal(initial.turns.at(-1).id, session.activeID);
+  const query = "&knownTurns=" + initial.turnsTag + "&knownPrefix=";
+  const delta = get(path + query + initial.prefixTag);
+  assert.equal(delta.turns, undefined);
+  assert.equal(delta.turnCount, initial.turns.length);
+  assert.notEqual(delta.turnsTag, initial.turnsTag);
+  assert.equal(delta.lastTurn.id, initial.turns.at(-1).id);
+  assert.equal(delta.lastTurn.activity, "校对进度 2");
+  assert.equal(delta.lastTurn.answer, initial.turns.at(-1).answer + "\n\n新增段落 2");
+  const preview = get("/sources?id=" + session.id);
+  assert.deepEqual(preview.turns.at(-1), delta.lastTurn);
+  assert.deepEqual(preview.turns.slice(0, -1), initial.turns.slice(0, -1));
+  const resumed = get(path + query + "0".repeat(32));
+  assert.equal(resumed.turns.length, 5000);
+  assert.equal(resumed.turns.at(-1).answer, delta.lastTurn.answer + "\n\n新增段落 3");
+  const independent = createReadingPeer()({ method: "GET", path });
+  assert.equal(independent.turns.at(-1).answer, "新增段落 1");
+  assert.notEqual(independent.prefixTag, initial.prefixTag);
+  assert.throws(() => peer({ method: "POST", path: "/send" }), /只读/);
 });

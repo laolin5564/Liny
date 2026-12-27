@@ -358,6 +358,26 @@ class DesktopBridgeTests(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
 
+    def test_repeated_disconnects_do_not_replay_or_mix_command_receipts(self):
+        listener = self.listen()
+        child = self.start_bridge()
+        for ident in (0, "0", "保存"):
+            with listener.accept()[0] as peer:
+                # The very next frame must be new, even after a partial reply.
+                call = self.request(child, ident, "tools/call")
+                self.assertEqual(self.frame(peer), call)
+                if ident == "0":
+                    peer.sendall(b'{"jsonrpc":"2.0","id":"0","result":')
+            lost = self.frame(child.stdout)
+            self.assertEqual(lost["id"], ident)
+            self.assertIn("结果未知", lost["error"]["message"])
+
+        with listener.accept()[0] as peer:
+            fresh = self.request(child, 4, "tools/call")
+            self.respond(
+                peer, child, fresh, {"content": [{"type": "text", "text": "新回执"}]}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

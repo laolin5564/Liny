@@ -25,13 +25,22 @@ struct InboxQuestion: Equatable, Identifiable {
 extension Turn {
     var needsReply: Bool { phase == "done" && questions?.contains(where: \.pending) == true }
 
+    private var approvalMemberName: String {
+        guard let approvalMemberJID,
+            let member = blocks.first(where: {
+                $0.id == approvalMemberJID && $0.kind == "subagent" && $0.provider == "codex"
+            })
+        else { return agent == "codex" ? person : "Codex · " + person }
+        return memberTitle(member, name: "Codex") + " · 主持人 " + person
+    }
+
     func inboxQuestions(pid: String) -> [InboxQuestion] {
         let name = (project as NSString).lastPathComponent
         if let card = pendingApproval, canCancel, !card.choices.isEmpty {
             return [
                 InboxQuestion(
                     id: card.id, jid: id, sid: sid, pid: pid, title: card.title, detail: card.detail,
-                    member: agent == "codex" ? person : "Codex · " + person, project: name, groupID: groupID ?? "",
+                    member: approvalMemberName, project: name, groupID: groupID ?? "",
                     kind: "approval", choices: card.choices, acceptsText: false)
             ]
         }
@@ -127,10 +136,13 @@ struct QuestionReply: Encodable {
             pendingAnswers[reply.ticket] = continuation
             bridge.post(reply)
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                self?.pendingAnswers.removeValue(forKey: reply.ticket)?.resume(
-                    throwing: DispatchFailure("暂未收到处理回执。刷新后可用原请求重试。"))
+                self?.expireAnswer(reply.ticket)
             }
         }
+    }
+
+    func expireAnswer(_ ticket: String) {
+        pendingAnswers.removeValue(forKey: ticket)?.resume(throwing: PendingDispatch.receipt)
     }
 
     func finishAnswer(_ event: Event) {
@@ -146,7 +158,7 @@ struct QuestionReply: Encodable {
         let pending = pendingAnswers
         pendingAnswers.removeAll()
         for continuation in pending.values {
-            continuation.resume(throwing: DispatchFailure("连接已断开，重新连接后请刷新问题。"))
+            continuation.resume(throwing: PendingDispatch.disconnected)
         }
     }
 }

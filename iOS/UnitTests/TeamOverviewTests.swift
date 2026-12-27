@@ -61,3 +61,30 @@ final class TeamOverviewTests: XCTestCase {
         XCTAssertEqual(team.members.map(team.label), ["并行 · 甲 1", "并行 · 甲 2"])
     }
 }
+
+extension TeamOverviewTests {
+    func testAnEmptyLegacySummaryAndAnInternalMergeAreNotProjectSuccess() throws {
+        let data = Data("""
+            {"id":"sample","flow":"synthesis","members":[
+              {"sid":"source","id":"second","stage":"并行","name":"甲","status":"已完成","running":false,"delivered":true},
+              {"sid":"summary","id":"older","stage":"汇总","name":"乙","status":"已汇总 · 有 1 位成员未交付结果",
+               "running":false,"delivered":false,"missingSIDs":["source"],"retry":"重试此步"}
+            ]}
+            """.utf8)
+        let team = try JSONDecoder().decode(TeamOverview.self, from: data)
+        XCTAssertEqual(team.delivered, 1)
+        XCTAssertEqual(team.members[1].progressLabel, "已结束 · 未交付 · 有 1 位成员未交付结果")
+        XCTAssertEqual(team.dependencyNote(for: team.members[1]), "本次缺少「并行 · 甲」的结果")
+        var step = ConversationStep(id: "s", kind: "subagent", body: "完成样例")
+        step.state = "ok"
+        step.checkState = "failed"
+        step.mergeState = "merged"
+        step.changedPaths = ["sample.txt"]
+        XCTAssertEqual(step.executionState, "ok")
+        XCTAssertEqual(step.mergeLabel, "已并入主持人副本")
+        step.mergeState = "unchanged"
+        XCTAssertEqual(step.mergeLabel, "主持人副本中已包含相同内容")
+        step.changedPaths = []
+        XCTAssertEqual(step.mergeLabel, "没有改动")
+    }
+}

@@ -27,10 +27,11 @@ enum ConversationTitle {
         // Codex keeps the first line. Antigravity joins the lines. Both normalize whitespace.
         func header(_ text: Substring) -> String {
             let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return flat.count > 120 ? String(flat.prefix(119)) + "…" : flat
+            return flat.prefix(121).count > 120 ? String(flat.prefix(119)) + "…" : flat
         }
         let line = first.prefix(while: { !$0.isNewline })
-        return label == header(line) || label == header(first[...]) || label == first.shortened
+        return label == header(line) || (line.endIndex != first.endIndex && label == header(first[...]))
+            || label == first.shortened
     }
 
     static func topic(_ prompt: String, attachments: [Attachment]) -> (text: String, source: TitleSource) {
@@ -45,7 +46,8 @@ enum ConversationTitle {
             .titleReplacing(identifier, " ")
         var fallback = ""
         var first = ""
-        for raw in text.split(whereSeparator: { "，,。；;?!！？\n\r".contains($0) }).prefix(32) {
+        // Discard the unsplit tail after the first 32 candidates.
+        for raw in text.split(maxSplits: 32, whereSeparator: { "，,。；;?!！？\n\r".contains($0) }).prefix(32) {
             let line = String(raw).titleReplacing(#"\s+"#, " ").titleReplacing(#"(?<=\p{Han}) (?=\p{Han})"#, "")
                 .trimmingCharacters(in: .whitespaces.union(.punctuationCharacters))
             if line.isEmpty || placeholders.contains(line) { continue }
@@ -88,7 +90,7 @@ enum ConversationTitle {
             if !direct && subject != phrase {
                 return (compact(subject + (phrase.contains("怎么") ? "问题" : "原因")), .automatic)
             }
-            if direct && phrase.count > 2 {
+            if direct && phrase.prefix(3).count > 2 {
                 return (compact(subject), .automatic)
             }
             if first.isEmpty { first = phrase }
@@ -179,12 +181,16 @@ extension Workspace {
         let pending = Dictionary(grouping: library.pending, by: \.sid)
         var changed = false
         for i in sessions.indices {
-            let entry = sessions[i]
-            guard entry.titleSource != .manual, entry.titleSource != .automatic,
-                turns[entry.id] != nil || pending[entry.id] != nil
-            else { continue }
-            sessions[i].restoreTitle(from: turns[entry.id] ?? [], pending: pending[entry.id] ?? [])
-            if sessions[i].label != entry.label || sessions[i].titleSource != entry.titleSource { changed = true }
+            var entry = sessions[i]
+            guard entry.titleSource != .manual, entry.titleSource != .automatic else { continue }
+            let rows = turns[entry.id]
+            let requests = pending[entry.id]
+            guard rows != nil || requests != nil else { continue }
+            entry.restoreTitle(from: rows ?? [], pending: requests ?? [])
+            if sessions[i].label != entry.label || sessions[i].titleSource != entry.titleSource {
+                sessions[i] = entry
+                changed = true
+            }
         }
         if changed { library.sessions = sessions }
         refineImportedTitles(sessions)

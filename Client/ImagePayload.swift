@@ -58,18 +58,18 @@ enum ImagePayload {
             }
             var size = 0
             if preferLossless, let png = encode(image, .png) {
-                if png.count <= maxBytes { return (png, "png") }
+                if let data = png.data { return (data, "png") }
                 size = png.count
             }
             if let opaque = opaqueImage(image) {
                 for quality in [0.95, 0.9, 0.82] {
                     guard let jpg = encode(opaque, .jpeg, quality: quality) else { break }
-                    if jpg.count <= maxBytes { return (jpg, "jpg") }
+                    if let data = jpg.data { return (data, "jpg") }
                     size = jpg.count
                 }
             }
             if size == 0, let png = encode(image, .png) {
-                if png.count <= maxBytes { return (png, "png") }
+                if let data = png.data { return (data, "png") }
                 size = png.count
             }
             guard size > 0 else { throw Failure.conversion }
@@ -81,16 +81,23 @@ enum ImagePayload {
         throw Failure.conversion
     }
 
-    private static func encode(_ image: CGImage, _ type: UTType, quality: Double? = nil) -> Data? {
-        let bytes = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(bytes, type.identifier as CFString, 1, nil) else {
-            return nil
+    private static func encode(
+        _ image: CGImage, _ type: UTType, quality: Double? = nil
+    ) -> (count: Int, data: Data?)? {
+        autoreleasepool {
+            let bytes = NSMutableData()
+            guard let destination = CGImageDestinationCreateWithData(bytes, type.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            var options: [CFString: Any] = [kCGImageDestinationEmbedThumbnail: false]
+            if let quality { options[kCGImageDestinationLossyCompressionQuality] = quality }
+            CGImageDestinationAddImage(destination, image, options as CFDictionary)
+            guard CGImageDestinationFinalize(destination) else { return nil }
+            // Only the byte count is needed to retry. Avoid copying a rejected
+            // NSMutableData into Data and drain ImageIO temporaries between attempts.
+            let count = bytes.length
+            return (count, count <= maxBytes ? bytes as Data : nil)
         }
-        var options: [CFString: Any] = [kCGImageDestinationEmbedThumbnail: false]
-        if let quality { options[kCGImageDestinationLossyCompressionQuality] = quality }
-        CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return bytes as Data
     }
 
     /// macOS may supply screen captures with an unused alpha channel. Only

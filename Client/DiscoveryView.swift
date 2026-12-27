@@ -12,6 +12,26 @@ struct DiscoveryView: View {
 
     init(initialQuery: String) { _query = State(initialValue: initialQuery) }
 
+    private var visibleSources: [String] {
+        DiscoveryIndex.sources.filter { (source.isEmpty || source == $0) && ws.isEnabled($0) }
+    }
+
+    private var loading: Bool { !ws.discovery.loading.isDisjoint(with: visibleSources) }
+
+    private var errors: [String] {
+        visibleSources.compactMap { ws.discovery.loading.contains($0) ? nil : ws.discovery.issues[$0] }
+    }
+
+    private func clearSearch() {
+        query = ""
+        searching = true
+    }
+
+    private func refresh() {
+        ws.importReport = nil
+        ws.scanHistory()
+    }
+
     var body: some View {
         let result = ws.discovery.results(source: source, query: query, folder: folder)
         VStack(spacing: 0) {
@@ -51,7 +71,7 @@ struct DiscoveryView: View {
                 TextField("搜索标题、路径或会话编号", text: $query)
                     .textFieldStyle(.plain).focused($searching)
                 if !query.isEmpty {
-                    IconAction("xmark.circle.fill", "清空搜索", size: 12, length: 18) { query = "" }
+                    IconAction("xmark.circle.fill", "清空搜索", size: 12, length: 18, action: clearSearch)
                 }
             }
             .padding(.horizontal, 10).frame(height: 31)
@@ -63,10 +83,7 @@ struct DiscoveryView: View {
                 if ws.isEnabled("agy") { Text("Antigravity").tag("agy") }
                 if ws.isEnabled("claude") { Text("Claude Code").tag("claude") }
             }.pickerStyle(.segmented).labelsHidden().fixedSize()
-            Button {
-                ws.importReport = nil
-                ws.scanHistory()
-            } label: {
+            Button(action: refresh) {
                 if ws.discovery.loading.isEmpty {
                     Image(systemName: "arrow.clockwise").frame(width: 27, height: 28)
                 } else {
@@ -111,19 +128,24 @@ struct DiscoveryView: View {
                 Text(String(count)).font(.system(size: 11)).foregroundStyle(Ink.muted).monospacedDigit()
             }.padding(.horizontal, 9).frame(height: 33)
         }.buttonStyle(HoverStyle(chosen: folder == key))
+            .accessibilityAddTraits(folder == key ? .isSelected : [])
     }
 
     private func sessions(_ result: DiscoveryResults) -> some View {
         VStack(spacing: 0) {
             if let key = folder {
                 let ref = result.folders.first { $0.id == key }
+                let unassigned = key == DiscoveryIndex.unassigned
+                let path =
+                    ref?.path
+                    ?? (unassigned ? "可指定本机项目或导入自由对话" : String(key.drop(while: { $0 != ":" }).dropFirst()))
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: ref?.name ?? (key == DiscoveryIndex.unassigned ? "未关联项目" : "当前项目"))
+                        Text(verbatim: ref?.name ?? (unassigned ? "未关联项目" : "已筛选项目"))
                             .fontWeight(.medium).lineLimit(1)
-                        Text(verbatim: ref?.path ?? "可指定本机项目或导入自由对话")
+                        Text(verbatim: path)
                             .font(.system(size: 11)).foregroundStyle(Ink.muted)
-                            .lineLimit(1).truncationMode(.middle).help(ref?.path ?? "")
+                            .lineLimit(1).truncationMode(.middle).help(path)
                     }
                     Spacer()
                     if let ref, ref.canOpen {
@@ -138,12 +160,7 @@ struct DiscoveryView: View {
                 DividerLine()
             }
             if result.sessions.isEmpty {
-                ContentUnavailableView(
-                    ws.discovery.loading.isEmpty ? "没有匹配的会话" : "正在读取会话",
-                    systemImage: "text.bubble",
-                    description: Text(folder == nil ? "试试其他关键词或切换来源。" : "可以切换项目或清除搜索条件。")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptySessions(result)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 1) {
@@ -154,8 +171,44 @@ struct DiscoveryView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func emptySessions(_ result: DiscoveryResults) -> some View {
+        let unavailable = !visibleSources.isEmpty && errors.count == visibleSources.count
+        return ContentUnavailableView {
+            if visibleSources.isEmpty {
+                Label("尚未启用会话来源", systemImage: "text.bubble")
+            } else if !ws.ready || loading {
+                Label(ws.ready ? "正在读取会话" : "正在连接本地服务", systemImage: "clock")
+            } else if unavailable {
+                Label("暂时无法读取会话", systemImage: "exclamationmark.triangle")
+            } else {
+                Label("没有匹配的会话", systemImage: "text.bubble")
+            }
+        } description: {
+            if visibleSources.isEmpty {
+                Text("启用 Codex、Antigravity 或 Claude Code 后即可导入历史会话。")
+            } else if ws.ready && !loading {
+                if unavailable {
+                    Text("检查连接后刷新，或尝试其他来源。")
+                } else if folder != nil && result.total > 0 {
+                    Text("清除项目筛选可查看 \(result.total) 条匹配的会话。")
+                } else {
+                    Text("试试其他关键词或切换来源。")
+                }
+            }
+        } actions: {
+            if folder != nil && result.total > 0 { Button("查看全部匹配") { folder = nil } }
+            if !query.isEmpty { Button("清空搜索", action: clearSearch) }
+            if !source.isEmpty { Button("查看全部来源") { source = "" } }
+            if ws.ready && ws.discovery.loading.isEmpty && !errors.isEmpty {
+                Button("重新读取", action: refresh)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private func row(_ item: DiscoveredSession) -> some View {
         let active = expanded == item.id
+        let ref = target(for: item)
+        let location = item.folders.first(where: { $0.id == folder }) ?? ref
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
                 Button {
@@ -173,7 +226,8 @@ struct DiscoveryView: View {
                                 Text(item.agent).foregroundStyle(Ink.accent)
                                 Text(item.origin)
                                 Text("·")
-                                Text(verbatim: item.location).lineLimit(1).truncationMode(.middle)
+                                Text(verbatim: location?.name ?? item.location).lineLimit(1).truncationMode(.middle)
+                                    .help(location?.path ?? item.location)
                             }.font(.system(size: 11.5)).foregroundStyle(Ink.muted)
                         }
                         Spacer(minLength: 5)
@@ -183,7 +237,7 @@ struct DiscoveryView: View {
                         }
                     }.padding(.horizontal, 11).padding(.vertical, 10).contentShape(Rectangle())
                 }.buttonStyle(HoverStyle(chosen: active))
-                let ref = target(for: item)
+                    .accessibilityValue(active ? "已展开" : "已折叠")
                 let copy = ws.historyCopy(item, in: ref?.path ?? Identity.chat.path)
                 if let sid = copy {
                     Button("回到对话") {
@@ -229,7 +283,8 @@ struct DiscoveryView: View {
     }
 
     private func target(for item: DiscoveredSession) -> DiscoveredFolder? {
-        if let folder, let ref = item.folders.first(where: { $0.id == folder && $0.canOpen }) { return ref }
+        // A multi-folder session must never silently switch to a different project.
+        if let folder { return item.folders.first(where: { $0.id == folder && $0.canOpen }) }
         return item.folders.first(where: \.canOpen)
     }
 
@@ -277,7 +332,7 @@ struct DiscoveryView: View {
     }
 
     private var status: some View {
-        let errors = DiscoveryIndex.sources.compactMap { ws.discovery.issues[$0] }
+        let errors = self.errors
         return HStack(spacing: 8) {
             if let batch = ws.historyImport {
                 Waiting()
@@ -293,8 +348,8 @@ struct DiscoveryView: View {
                 Text("正在连接 Liny 本地服务…")
             } else if let problem = errors.first {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.amber)
-                Text(problem).help(errors.joined(separator: "\n"))
-            } else if !ws.discovery.loading.isEmpty {
+                Text(problem).lineLimit(1).help(errors.joined(separator: "\n"))
+            } else if loading {
                 Text("正在读取会话…")
             } else {
                 Text("选左侧项目可批量导入。续聊保存在 Liny，原会话不变。")

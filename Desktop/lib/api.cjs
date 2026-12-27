@@ -1,17 +1,20 @@
 "use strict";
 
-const { APIError, check, failure, object, redact } = require("./api-common.cjs");
+const { APIError, check, failure, object, redact, modelID } = require("./api-common.cjs");
 const { packets } = require("./api-http.cjs");
 
 const printable = value => typeof value === "string" && value.trim() && !/[\p{C}\p{Zl}\p{Zp}]/u.test(value);
-const modelID = value => typeof value === "string" &&
-  /^[A-Za-z0-9_][A-Za-z0-9_.+:/@~\[\]-]*$/u.test(value) &&
-  value.split("/").every(part => part && part !== "." && part !== "..");
 
 function validateModel(value) {
   const id = typeof value === "string" ? value.trim() : "";
   if (!modelID(id)) throw new APIError("模型 ID 无效，请检查名称、路径和版本标签。");
   return id;
+}
+
+function modelTitle(titles, id, key = "") {
+  if (!object(titles) || id === "__proto__" || id === "constructor" || id === "prototype") return id;
+  const label = Object.getOwnPropertyDescriptor(titles, id)?.value;
+  return printable(label) && !(key && label.includes(key)) ? label.trim() : id;
 }
 
 function address(value) {
@@ -53,6 +56,15 @@ function validate(profile, { requireModels = true } = {}) {
     id, title, baseURL: address(profile.baseURL), protocol, apiKey: apiKey.trim(),
     models: [...new Set(Array.from(models, validateModel))], stream, tools,
   };
+  const titles = Object.getOwnPropertyDescriptor(profile, "modelTitles")?.value;
+  if (object(titles)) {
+    const selected = {};
+    for (const model of result.models) {
+      const label = modelTitle(titles, model, result.apiKey);
+      if (label !== model) selected[model] = label;
+    }
+    if (Object.keys(selected).length) result.modelTitles = selected;
+  }
   if (protocol === "anthropic") {
     if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) throw new APIError("最大输出 token 数应为正整数。");
     result.maxTokens = maxTokens;
@@ -147,4 +159,4 @@ async function run({
   }
 }
 
-module.exports = { validate, directory, run };
+module.exports = { validate, directory, run, modelTitle };

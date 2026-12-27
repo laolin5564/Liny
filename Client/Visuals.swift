@@ -21,16 +21,18 @@ enum Ink {
     static let input = paint(0xFFFFFF, 0x252629)
     static let selection = paint(0xE5E5E1, 0x313236)
     static let text = paint(0x242524, 0xF2F1EF)
-    static let muted = paint(0x646560, 0xB4B5B5)
-    static let hint = paint(0x71726D, 0xA9AAA9)
+    // Small labels also appear on the darker, selected sidebar rows.
+    static let muted = paint(0x5A5B57, 0xB4B5B5)
+    static let hint = paint(0x656661, 0xA9AAA9)
     static let line = paint(0xE5E5E2, 0x353638)
     static let rim = paint(0xD6D6D2, 0x46474B)
-    static let accent = paint(0xBE522E, 0xFF956C)
-    static let button = paint(0xC6542F, 0xBF502A)
+    static let accent = paint(0xAB4626, 0xFF956C)
+    static let button = paint(0xBF502A, 0xBF502A)
     static let hover = Color.primary.opacity(0.055)
-    static let green = paint(0x20764F, 0x76D3A2)
-    static let red = paint(0xBE3C3C, 0xFF8A84)
-    static let amber = paint(0xA25C09, 0xEBBF73)
+    static let green = paint(0x1F724D, 0x76D3A2)
+    static let red = paint(0xB53838, 0xFF8A84)
+    static let fast = paint(0x7837CC, 0xBD96FF)
+    static let amber = paint(0x955408, 0xEBBF73)
 }
 
 struct CodeMark: Shape {
@@ -77,14 +79,18 @@ struct HoverStyle: ButtonStyle {
         let chosen: Bool
         let radius: CGFloat
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.colorSchemeContrast) private var contrast
         @State private var over = false
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: radius)
             config.label
-                .contentShape(RoundedRectangle(cornerRadius: radius))
-                .background(
-                    chosen ? Ink.selection : over && enabled ? Ink.hover : Color.clear,
-                    in: RoundedRectangle(cornerRadius: radius)
-                )
+                .contentShape([.interaction, .focusEffect], shape)
+                .background(chosen ? Ink.selection : over && enabled ? Ink.hover : Color.clear, in: shape)
+                .overlay {
+                    if chosen && contrast == .increased {
+                        shape.strokeBorder(Ink.muted).allowsHitTesting(false)
+                    }
+                }
                 .opacity(enabled ? (config.isPressed ? 0.65 : 1) : 0.44)
                 .onHover { over = $0 }
         }
@@ -115,6 +121,7 @@ struct IconAction: View {
                 .foregroundStyle(active ? Ink.accent : Ink.muted).frame(width: length, height: length)
         }
         .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? .isSelected : [])
         .help(label)
         .buttonStyle(HoverStyle(chosen: active))
     }
@@ -122,20 +129,47 @@ struct IconAction: View {
 
 struct SolidStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 14).padding(.vertical, 8).foregroundStyle(.white)
-            .background(Ink.button, in: RoundedRectangle(cornerRadius: 9))
-            .opacity(configuration.isPressed ? 0.78 : 1)
+        ActionLabel(config: configuration, solid: true)
     }
 }
 
 struct SoftStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 10).padding(.vertical, 6).foregroundStyle(Ink.text)
-            .background(Ink.flat, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Ink.line))
-            .opacity(configuration.isPressed ? 0.65 : 1)
+        ActionLabel(config: configuration, solid: false)
+    }
+}
+
+private struct ActionLabel: View {
+    let config: ButtonStyle.Configuration
+    let solid: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var over = false
+
+    private var fill: Color {
+        // Some call sites already dim the whole button. Keep its label legible.
+        guard enabled else { return solid ? Ink.selection : .clear }
+        if solid { return Ink.button }
+        return config.isPressed ? Ink.selection : Ink.flat
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: solid ? 9 : 7)
+        let foreground = solid ? Color.white : Ink.text
+        config.label.font(.system(size: solid ? 13 : 12, weight: .medium))
+            .padding(.horizontal, solid ? 14 : 10).padding(.vertical, solid ? 8 : 6)
+            .foregroundStyle(enabled ? foreground : Ink.muted)
+            .contentShape([.interaction, .focusEffect], shape)
+            .background {
+                shape.fill(fill)
+                if solid && enabled {
+                    shape.fill(.black.opacity(config.isPressed ? 0.18 : over ? 0.07 : 0))
+                } else {
+                    let edge = contrast == .increased || (enabled && over) ? Ink.muted : Ink.rim
+                    shape.strokeBorder(edge)
+                }
+            }
+            .onHover { over = $0 }
     }
 }
 

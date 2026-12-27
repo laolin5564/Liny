@@ -95,6 +95,7 @@ class ConsultationTests(unittest.TestCase):
             self.assertTrue(rpc.thread["ephemeral"])
             self.assertEqual(rpc.thread["sandbox"], "read-only")
             self.assertNotIn("threadId", rpc.thread)
+            rpc.response(dict(id=1, result={}))
             rpc.response(
                 dict(
                     id=2,
@@ -118,32 +119,22 @@ class ConsultationTests(unittest.TestCase):
                 )
 
             event("item/agentMessage/delta", itemId="status", delta="过程说明")
-            event(
-                "item/completed",
-                item=dict(
-                    type="agentMessage",
-                    id="status",
-                    phase="commentary",
-                    text="过程说明",
-                ),
+            status = dict(type="agentMessage", id="status", phase="commentary", text="过程说明")
+            event("item/completed", item=status)
+            answer = dict(
+                type="agentMessage", id="reply", phase="final_answer", text="最终答案"
             )
-            if include_final:
-                event(
-                    "item/completed",
-                    item=dict(
-                        type="agentMessage",
-                        id="reply",
-                        phase="final_answer",
-                        text="最终答案",
-                    ),
-                )
-            event("turn/completed", turn=dict(id="turn", status="completed"))
+            if final_source == "item":
+                event("item/completed", item=answer)
+            items = [answer, status] if final_source == "turn" else [status]
+            event("turn/completed", turn=dict(id="turn", status="completed", items=items))
             stream.finish(0)
 
         self.enterContext(patch.object(cli, "_codex", side_effect=simulate))
-        include_final = True
-        self.assertEqual(self.ask(), ("gpt-actual", "最终答案"))
-        include_final = False
+        for final_source in ("item", "turn"):
+            with self.subTest(final_source=final_source):
+                self.assertEqual(self.ask(), ("gpt-actual", "最终答案"))
+        final_source = None
         with self.assertRaises(PublicError):
             self.ask()
 

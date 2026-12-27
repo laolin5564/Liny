@@ -3,38 +3,46 @@ import SwiftUI
 
 /// Present in a sheet. Changes reach the draft only after “完成”.
 struct SessionReferencePicker: View {
-    private struct SearchKey: Equatable {
-        var text: String
-        var kind: SessionReferenceKind?
-        var project: String
-        var version: Int
-    }
+    @ObservedObject var ws: Workspace
+    @Binding var selection: [SessionReference]
 
-    @ObservedObject private var ws: Workspace
-    @Binding private var selection: [SessionReference]
+    var body: some View {
+        // Recompute the workspace revision on workspace changes, not on every keypress.
+        ReferenceBrowserView(ws: ws, selection: $selection, revision: ws.sessionReferenceRevision)
+    }
+}
+
+private struct ReferenceBrowserView: View {
+    private typealias Request = SessionReferenceBrowser.Request
+    let ws: Workspace
+    @Binding var selection: [SessionReference]
+    let revision: Int
     @Environment(\.dismiss) private var dismiss
-    @State private var chosen: [SessionReference]
+    @State private var origin: String?
+    @State private var browser: SessionReferenceBrowser
     @State private var index: SessionReferenceIndex?
-    @State private var version = 0
+    @State private var loadedRevision: Int?
     @State private var input = ""
     @State private var kind: SessionReferenceKind?
     @State private var project = ""
-    @State private var results: [SessionReferenceCandidate] = []
-    @State private var searched: SearchKey?
-    @State private var focused: String?
-    @State private var visible = 100
-    @State private var pendingEnter = false
+    @State private var focusRequest = 0
+    @State private var managing = false
+    @State private var closing = false
+    @State private var locateRequest = 0
 
-    init(ws: Workspace, selection: Binding<[SessionReference]>) {
-        _ws = ObservedObject(wrappedValue: ws)
+    init(ws: Workspace, selection: Binding<[SessionReference]>, revision: Int) {
+        self.ws = ws
         _selection = selection
-        _chosen = State(initialValue: selection.wrappedValue.uniqueSources)
+        self.revision = revision
+        _origin = State(initialValue: ws.library.selected)
+        _browser = State(initialValue: SessionReferenceBrowser(selection.wrappedValue))
     }
 
-    private var key: SearchKey { SearchKey(text: input.trimmed, kind: kind, project: project, version: version) }
-    private var current: SessionReferenceCandidate? { results.first { $0.id == focused } }
+    private var key: Request { Request(text: input.trimmed, kind: kind, project: project, version: revision) }
+    private var chosen: [SessionReference] { browser.chosen }
 
     var body: some View {
+        let request = key
         VStack(spacing: 0) {
             searchBar
             filters
@@ -48,24 +56,77 @@ struct SessionReferencePicker: View {
             footer
         }
         .frame(width: 740, height: 504).background(Ink.canvas).foregroundStyle(Ink.text).tint(Ink.accent)
-        .task(id: ws.sessionReferenceRevision) {
-            index = ws.sessionReferenceIndex()
-            version += 1
+        .task(id: revision) {
+            guard !closing, !Task.isCancelled else { return }
+            guard
+                let snapshot = await SessionReferenceIndex.prepare(
+                    library: ws.library, turns: ws.turns, current: origin),
+                !closing, !Task.isCancelled, ws.sessionReferenceRevision == revision
+            else { return }
+            index = snapshot
+            if !project.isEmpty && !snapshot.projects.contains(where: { $0.id == project }) {
+                update(project: "")
+            }
+            loadedRevision = revision
         }
-        .task(id: key) { await search(key) }
-        .onChange(of: input) { _, _ in pendingEnter = false }
+        .task(id: loadedRevision == revision ? request : nil) {
+            guard loadedRevision == revision, browser.searched != request else { return }
+            await search(request)
+        }
+        .onDisappear {
+            closing = true
+            browser.clearPending()
+        }
+    }
+
+    private func update(project next: String) {
+        guard project != next else { return }
+        browser.clearPending()
+        project = next
+        focusRequest += 1
+    }
+
+    private var searchText: Binding<String> {
+        Binding(
+            get: { input },
+            set: { next in
+                if next.trimmed != input.trimmed {
+                    browser.clearPending()
+                }
+                input = next
+            })
     }
 
     private var searchBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").font(.system(size: 16)).foregroundStyle(Ink.muted)
-                .accessibilityHidden(true)
-            ReferenceSearchField(text: $input, move: move, enter: enter, cancel: { dismiss() })
+        HStack(spacing: 12) {
+            HStack(spacing: 7) {
+                Button {
+                    focusRequest += 1
+                } label: {
+                    Image(systemName: "magnifyingglass").font(.system(size: 14)).foregroundStyle(Ink.muted)
+                }
+                .buttonStyle(.plain).keyboardShortcut("f")
+                .accessibilityLabel("搜索引用来源").help("聚焦搜索框  ⌘F")
+                FileSearchField(
+                    text: searchText, move: { press($0 < 0 ? .up : .down) },
+                    enter: { press(.toggle) }, cancel: cancel,
+                    placeholder: "搜索会话、回答、成员答复、变更或验收", label: "搜索可引用的内容",
+                    focusRequest: focusRequest
+                )
                 .frame(maxWidth: .infinity).frame(height: 22)
-            if !input.isEmpty {
-                IconAction("xmark.circle.fill", "清空搜索", size: 13, length: 22) { input = "" }
+                .accessibilityIdentifier("reference.search")
+                if !input.isEmpty {
+                    IconAction("xmark.circle.fill", "清空搜索", size: 13, length: 22) {
+                        searchText.wrappedValue = ""
+                        focusRequest += 1
+                    }
+                } else {
+                    Text("⌘F").font(.system(size: 11)).foregroundStyle(Ink.hint).accessibilityHidden(true)
+                }
             }
-            Picker("项目", selection: $project) {
+            .padding(.horizontal, 10).frame(height: 33)
+            .background(Ink.flat, in: RoundedRectangle(cornerRadius: 8))
+            Picker("项目", selection: Binding(get: { project }, set: { update(project: $0) })) {
                 Text("全部项目").tag("")
                 ForEach(index?.projects ?? []) { Text(verbatim: $0.name).tag($0.id) }
             }.labelsHidden().pickerStyle(.menu).frame(width: 176).help("限定来源所在的项目")
@@ -86,7 +147,11 @@ struct SessionReferencePicker: View {
 
     private func filter(_ value: SessionReferenceKind?, _ title: String, number: Int) -> some View {
         Button {
-            kind = value
+            if kind != value {
+                browser.clearPending()
+                kind = value
+            }
+            focusRequest += 1
         } label: {
             Text(title).font(.system(size: 12, weight: kind == value ? .semibold : .regular))
                 .foregroundStyle(kind == value ? Ink.text : Ink.muted)
@@ -100,23 +165,31 @@ struct SessionReferencePicker: View {
     }
 
     @ViewBuilder private var list: some View {
-        if searched == nil {
+        if browser.searched != key {
             HStack(spacing: 9) {
                 Waiting()
-                Text("正在整理会话…").foregroundStyle(Ink.muted)
+                Text(index == nil ? "正在整理会话…" : "正在查找来源…").foregroundStyle(Ink.muted)
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if results.isEmpty {
-            ContentUnavailableView(
-                index?.candidates.isEmpty == false ? "没有匹配的来源" : "还没有可引用的内容",
-                systemImage: "text.magnifyingglass",
-                description: Text(
-                    index?.candidates.isEmpty == false ? "换个关键词，或查看全部类型和项目。" : "其他对话有结果后，就可以在这里选择。"))
+        } else if browser.results.isEmpty {
+            if index?.candidates.isEmpty == false {
+                ContentUnavailableView {
+                    Label("没有匹配的来源", systemImage: "text.magnifyingglass")
+                } description: {
+                    Text("可更换搜索词，或在全部项目中查找。")
+                } actions: {
+                    Button("清除所有筛选") { reset() }.buttonStyle(SoftStyle())
+                }
+            } else {
+                ContentUnavailableView(
+                    "还没有可引用的内容", systemImage: "text.quote",
+                    description: Text("对话有结果后，就可以在这里选择。"))
+            }
         } else {
             VStack(spacing: 0) {
                 HStack {
-                    Text("\(results.count) 个来源").monospacedDigit()
+                    Text("\(browser.results.count) 个来源").monospacedDigit()
                     Spacer()
-                    Text("↑↓ 预览   ↩ 选择   ⌘↩ 完成")
+                    Text("↑↓ 预览   ↩ 勾选或取消   ⌘↩ 完成")
                 }.font(.system(size: 11)).foregroundStyle(Ink.muted).padding(.horizontal, 14).frame(height: 30)
                 rows
             }
@@ -125,122 +198,222 @@ struct SessionReferencePicker: View {
 
     private var rows: some View {
         let selected = Set(chosen.map(\.id))
-        let shown = Array(results.prefix(visible))
+        let shown = browser.results.prefix(browser.visible)
+        let loadAfter = shown.count < browser.results.count ? shown.last?.id : nil
+        let focused = browser.current?.id
+        let request = key
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(shown) { item in
-                        ReferenceRow(item: item, selected: selected.contains(item.id), focused: item.id == focused) {
-                            focused = item.id
-                            chosen.toggleSource(item.reference)
+                        let id = item.id
+                        ReferenceRow(item: item, selected: selected.contains(id), focused: id == focused) {
+                            guard !closing, request == key, browser.searched == request, browser.reveal(id)
+                            else { return }
+                            press(.toggle)
                         }
-                        .onAppear {
-                            if item.id == shown.last?.id, visible < results.count { visible += 100 }
-                        }
+                        .id(id)
+                        .onAppear { if id == loadAfter { browser.loadMore(after: id) } }
                     }
                 }.padding(.horizontal, 6).padding(.bottom, 6)
             }
-            .onChange(of: focused) { _, next in
+            .onChange(of: focused, initial: true) { _, next in
                 if let next { reader.scrollTo(next) }
+            }
+            .onChange(of: locateRequest) { _, _ in
+                // The user may have scrolled away without changing the focused row.
+                if let focused { reader.scrollTo(focused) }
             }
         }
     }
 
     @ViewBuilder private var preview: some View {
-        if let current {
-            ReferencePreview(ws: ws, item: current) {
-                // The binding may follow the active conversation. Save it before navigation.
-                selection = chosen
-                dismiss()
-                ws.showSessionReference(current.reference)
-            }.id(current.id)
-        } else {
+        if browser.searched == key, let current = browser.current {
+            ReferencePreview(
+                ws: ws, item: current, selected: chosen.contains { $0.id == current.id },
+                toggle: {
+                    guard browser.searched == key, current.id == browser.current?.id else { return }
+                    press(.toggle)
+                },
+                open: {
+                    guard browser.searched == key, current.id == browser.current?.id else { return }
+                    if save() { ws.showSessionReference(current.reference) }
+                }
+            ).id(current.id)
+        } else if browser.searched == key {
             Text("选择左侧来源查看内容").font(.system(size: 12)).foregroundStyle(Ink.hint)
+        } else {
+            Color.clear
         }
     }
 
     private var footer: some View {
         HStack(spacing: 10) {
             if chosen.isEmpty {
-                Text("可多选。引用内容会在发送时保存，之后不随原对话改变。")
+                Text("可多选。发送时保存引用内容，之后不随原对话改变。")
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
                 Spacer(minLength: 0)
             } else {
-                Text("已选 \(chosen.count)").font(.system(size: 12, weight: .medium)).monospacedDigit().fixedSize()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(chosen) { chip($0) }
-                    }.padding(.vertical, 2)
-                }.frame(maxWidth: .infinity)
-                Button("清空") { chosen = [] }.buttonStyle(.plain).foregroundStyle(Ink.muted)
-                    .font(.system(size: 12)).fixedSize()
+                Button {
+                    managing.toggle()
+                } label: {
+                    Label("已选 \(chosen.count)", systemImage: "checklist").monospacedDigit()
+                }
+                .buttonStyle(SoftStyle()).fixedSize().help("查看和移除已选引用")
+                .accessibilityIdentifier("reference.manage")
+                .popover(isPresented: $managing) { chosenList }
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(spacing: 6) {
+                            ForEach(chosen) { item in chip(item).id(item.id) }
+                        }.padding(.vertical, 2)
+                    }.frame(maxWidth: .infinity)
+                        .onChange(of: chosen.last?.id) { _, id in if let id { reader.scrollTo(id) } }
+                }
+                Button("清空") {
+                    browser.clearPending()
+                    browser.chosen.removeAll()
+                }.buttonStyle(.plain).foregroundStyle(Ink.muted).font(.system(size: 12)).fixedSize()
             }
-            Button("关闭") { dismiss() }.buttonStyle(SoftStyle()).keyboardShortcut(.cancelAction)
+            Button("取消", action: cancel).buttonStyle(SoftStyle()).keyboardShortcut(.cancelAction)
                 .fixedSize().help("关闭并放弃本次更改").accessibilityIdentifier("reference.close")
             Button("完成", action: finish).buttonStyle(SolidStyle())
-                .keyboardShortcut(.return, modifiers: .command).fixedSize().help("使用已选引用  ⌘↩")
+                .keyboardShortcut(.return, modifiers: .command).fixedSize().help("将已选引用放入草稿  ⌘↩")
                 .accessibilityIdentifier("reference.done")
         }.padding(.horizontal, 16).frame(height: 56)
     }
 
-    private func chip(_ item: SessionReference) -> some View {
-        let available = ws.hasReferenceSource(item)
-        return HStack(spacing: 5) {
-            Image(systemName: available ? item.source?.icon ?? "quote.opening" : "exclamationmark.triangle")
-                .font(.system(size: 11)).foregroundStyle(available ? Ink.muted : Ink.amber)
-            // A horizontal scroll view gives the text no width at which to truncate.
-            Text(verbatim: item.title.count <= 26 ? item.title : "\(item.title.prefix(12))…\(item.title.suffix(13))")
-                .font(.system(size: 12)).lineLimit(1).fixedSize()
-            IconAction("xmark", "移除引用 \(item.title)", size: 9, length: 18) {
-                chosen.removeAll { $0.id == item.id }
-            }
-        }
-        .padding(.leading, 8).padding(.trailing, 3).frame(height: 26)
-        .background(Ink.flat, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Ink.line))
-        .help(available ? item.title : "来源已不可用，请移除：" + item.title)
+    private var chosenList: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("已选引用 · \(chosen.count)").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("点击定位来源").font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+            }.padding(.horizontal, 14).frame(height: 38)
+            DividerLine()
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(chosen) { item in
+                        HStack(spacing: 5) {
+                            sourceButton(item, compact: false)
+                            removeButton(item)
+                        }
+                    }
+                }.padding(8)
+            }.frame(height: min(250, CGFloat(chosen.count) * 52 + 16))
+        }.frame(width: 390).foregroundStyle(Ink.text).background(Ink.canvas)
     }
 
-    private func search(_ request: SearchKey) async {
-        guard let index else { return }
-        if !request.text.isEmpty {
-            do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+    private func chip(_ item: SessionReference) -> some View {
+        HStack(spacing: 3) {
+            sourceButton(item, compact: true)
+            removeButton(item)
+        }
+        .padding(.leading, 4).padding(.trailing, 3).frame(height: 26)
+        .background(Ink.flat, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Ink.line))
+    }
+
+    private func sourceButton(_ item: SessionReference, compact: Bool) -> some View {
+        let loading = loadedRevision != revision
+        let missing = !loading && index?.sourceIDs.contains(item.id) != true
+        let symbol = missing ? "exclamationmark.triangle" : (item.source?.icon ?? "quote.opening")
+        let hint = loading ? "正在整理会话" : (missing ? "当前列表中没有此来源" : "定位来源")
+        return Button {
+            guard !closing, loadedRevision == revision, let index, index.sourceIDs.contains(item.id) else { return }
+            managing = false
+            let alreadyFocused = browser.current?.id == item.id
+            if browser.searched != key || !browser.reveal(item.id) {
+                reset()
+                // With all filters cleared the index is already in result order. Locate
+                // before the next Return can toggle an unrelated first search result.
+                browser.replace(index.candidates, for: key)
+                _ = browser.reveal(item.id)
+            }
+            if alreadyFocused { locateRequest += 1 }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11)).foregroundStyle(missing ? Ink.amber : Ink.muted)
+                Text(verbatim: item.title).font(.system(size: 12)).lineLimit(compact ? 1 : 2)
+                    .truncationMode(.middle).multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: compact ? 175 : .infinity, minHeight: compact ? 22 : 42, alignment: .leading)
+            .padding(.horizontal, 4)
+        }
+        .buttonStyle(HoverStyle(radius: 5)).disabled(loading || missing)
+        .help(hint + " · " + item.title)
+    }
+
+    private func removeButton(_ item: SessionReference) -> some View {
+        IconAction("xmark", "移除引用 \(item.title)", size: 10, length: 20) {
+            browser.chosen.removeAll { $0.id == item.id }
+            if chosen.isEmpty { managing = false }
+        }
+    }
+
+    private func reset() {
+        browser.clearPending()
+        kind = nil
+        project = ""
+        input = ""
+        focusRequest += 1
+    }
+
+    private func search(_ request: Request) async {
+        guard !closing, let index, key == request, browser.searched != request, !Task.isCancelled else { return }
+        // Coalesce typing across multiple pages. Clearing and switching filters stay immediate.
+        if index.candidates.count > 100, !request.text.isEmpty, let previous = browser.searched,
+            previous.text != request.text, previous.kind == request.kind, previous.project == request.project,
+            !browser.hasPendingSelection
+        {
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            guard !closing, key == request, !Task.isCancelled else { return }
         }
         let found = await index.search(
             request.text, kind: request.kind, projectID: request.project.isEmpty ? nil : request.project)
-        guard !Task.isCancelled else { return }
-        let refreshed = searched.map {
-            $0.text == request.text && $0.kind == request.kind && $0.project == request.project
-        } == true
-        results = found
-        searched = request
-        if refreshed, let position = found.firstIndex(where: { $0.id == focused }) {
-            visible = max(visible, position + 1)
-        } else {
-            focused = found.first?.id
-            visible = 100
-        }
-        if pendingEnter { enter() }
+        guard !closing, !Task.isCancelled, loadedRevision == request.version, key == request else { return }
+        // A workspace update can arrive before SwiftUI cancels this search. Recheck only
+        // when a queued Return would change a selection, not for ordinary typing.
+        if browser.hasPendingSelection && ws.sessionReferenceRevision != request.version { return }
+        if browser.replace(found, for: request) { save() }
     }
 
-    private func move(_ step: Int) {
-        guard !results.isEmpty else { return }
-        let old = results.firstIndex { $0.id == focused } ?? (step > 0 ? -1 : results.count)
-        let next = max(0, min(results.count - 1, old + step))
-        if next >= visible { visible = next + 100 }
-        focused = results[next].id
-    }
-
-    /// A quick Return applies to the text just typed, not to an earlier result list.
-    private func enter() {
-        pendingEnter = searched != key
-        guard !pendingEnter, let current else { return }
-        chosen.toggleSource(current.reference)
+    private func press(_ command: SessionReferenceBrowser.Key) {
+        guard !closing else { return }
+        browser.press(command, for: key)
     }
 
     private func finish() {
-        selection = chosen
+        guard !closing, browser.canFinish(for: key) else { return }
+        save()
+    }
+
+    // Closing the sheet starts an animation. Don't wait for SwiftUI to cancel a pending search.
+    private func cancel() {
+        guard !closing else { return }
+        closing = true
+        browser.clearPending()
         dismiss()
+    }
+
+    @discardableResult
+    private func save() -> Bool {
+        guard !closing else { return false }
+        closing = true
+        browser.clearPending()
+        if ws.library.selected == origin {
+            selection = chosen
+        } else if var draft = origin == nil ? ws.library.startDraft : ws.conversation(origin)?.draft {
+            // A notification can select a different conversation while this sheet is open.
+            draft.sessionRefs = chosen.isEmpty ? nil : chosen
+            ws.setDraft(draft, for: origin)
+            ws.tell("引用已保存到原对话草稿。")
+        } else {
+            ws.tell("原对话已删除，无法保存本次引用。")
+        }
+        dismiss()
+        return true
     }
 }
 
@@ -289,9 +462,12 @@ private struct ReferenceRow: View {
 private struct ReferencePreview: View {
     let ws: Workspace
     let item: SessionReferenceCandidate
+    let selected: Bool
+    let toggle: () -> Void
     let open: () -> Void
     @State private var text: String?
     @State private var loaded = false
+    @State private var retry = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -302,8 +478,14 @@ private struct ReferencePreview: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
-                Button("打开原对话", action: open).buttonStyle(SoftStyle()).fixedSize()
-                    .help("保留已选引用，打开原对话").accessibilityIdentifier("reference.open")
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button(action: toggle) {
+                        Label(selected ? "移除引用" : "加入引用", systemImage: selected ? "minus" : "plus")
+                    }
+                    .buttonStyle(SoftStyle()).fixedSize().accessibilityIdentifier("reference.toggle")
+                    Button("打开原对话", action: open).buttonStyle(.link).font(.system(size: 12)).fixedSize()
+                        .help("保留已选引用，打开原对话").accessibilityIdentifier("reference.open")
+                }
             }.padding(14)
             DividerLine()
             if !loaded {
@@ -313,14 +495,21 @@ private struct ReferencePreview: View {
                     ReferenceText(text: text, kind: item.kind).padding(14)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ContentUnavailableView(
-                    "暂时无法预览", systemImage: "doc.questionmark",
-                    description: Text(item.kind == .change ? "补丁可能已清理，或本地服务正在恢复。" : "请检查原对话是否仍保留。"))
+                ContentUnavailableView {
+                    Label("暂时无法预览", systemImage: "doc.questionmark")
+                } description: {
+                    Text(item.kind == .change ? "补丁可能已清理，或本地服务正在恢复。" : "请检查原对话是否仍保留。")
+                } actions: {
+                    Button("重新读取") { retry += 1 }.buttonStyle(SoftStyle())
+                }
             }
         }
-        .task {
-            // Holding an arrow key shouldn't request every patch along the way.
-            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+        .task(id: retry) {
+            loaded = false
+            // Only delay external reads while holding down an arrow key.
+            if item.kind == .change || item.kind == .imported {
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            }
             let value = await ws.referencePreview(item.reference)
             guard !Task.isCancelled else { return }
             text = value
@@ -457,60 +646,6 @@ struct SessionReferenceList: View {
                     }
                 }.font(.system(size: 12))
             }.padding(.leading, 32).padding(.trailing, 8).padding(.bottom, 12)
-        }
-    }
-}
-
-/// AppKit leaves arrows and Return to the input method while it has marked text.
-private struct ReferenceSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let move: (Int) -> Void
-    let enter: () -> Void
-    let cancel: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
-        field.font = .systemFont(ofSize: 15)
-        field.isBordered = false
-        field.drawsBackground = false
-        field.focusRingType = .none
-        field.lineBreakMode = .byTruncatingHead
-        field.placeholderString = "搜索会话、回答、成员答复、变更或验收"
-        field.setAccessibilityLabel("搜索可引用的内容")
-        field.setAccessibilityIdentifier("reference.search")
-        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        field.delegate = context.coordinator
-        DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
-        return field
-    }
-
-    func updateNSView(_ field: NSTextField, context: Context) {
-        context.coordinator.owner = self
-        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
-            field.stringValue = text
-        }
-    }
-
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var owner: ReferenceSearchField
-        init(_ owner: ReferenceSearchField) { self.owner = owner }
-
-        func controlTextDidChange(_ notification: Notification) {
-            if let field = notification.object as? NSTextField { owner.text = field.stringValue }
-        }
-
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-            guard !textView.hasMarkedText() else { return false }
-            switch command {
-            case #selector(NSResponder.moveDown(_:)): owner.move(1)
-            case #selector(NSResponder.moveUp(_:)): owner.move(-1)
-            case #selector(NSResponder.insertNewline(_:)): owner.enter()
-            case #selector(NSResponder.cancelOperation(_:)): owner.cancel()
-            default: return false
-            }
-            return true
         }
     }
 }

@@ -222,8 +222,18 @@ const parsers = { openai, anthropic, gemini };
 
 async function parse(profile, events, signal, onText) {
   const shown = output(profile.apiKey, onText, signal);
-  const { calls, extra, usage } = await parsers[profile.protocol](events, shown.write);
+  let result;
+  try {
+    result = await parsers[profile.protocol](events, shown.write);
+  } catch (error) {
+    // A truncated stream can still end in ordinary text matching a key prefix.
+    if (!signal?.aborted && error?.name !== "AbortError") {
+      try { shown.finish(); } catch { /* Preserve the original stream error. */ }
+    }
+    throw error;
+  }
   check(signal);
+  const { calls, extra, usage } = result;
   const content = shown.finish();
   if (!calls.length && !content.trim()) throw new APIError("模型没有返回可显示的回复。");
   // Validate the entire batch before executing even its first operation.

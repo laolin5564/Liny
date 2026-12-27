@@ -1,66 +1,7 @@
 import SwiftUI
 
-struct NewTaskDraft {
-    private(set) var pid: String
-    var prompt = ""
-    // Keep the preview and its revision together while the Mac refreshes the catalog.
-    var teamPreset: TeamPreset?
-    var targets: [Target]
-    var flow = ManualTaskFlow.parallel
-    var collaborators: [Target] = []
-    // nil means an ordinary task. An empty command is an unfinished goal, never a silent downgrade.
-    var goalCommand: String?
-    var sessionRefs: [SessionReference] = []
-    var auto: Bool
-    var explicitModes: Set<String> = []
-    private var inherited: (targets: [Target], auto: Bool)
-
-    init(catalog: Catalog, projectID: String? = nil) {
-        let current = catalog.sessions.first { $0.id == catalog.selected }
-        let project = projectID ?? catalog.projects.first { $0.id == current?.pid }?.id ?? "scratch"
-        let selected: Session?
-        if let projectID, current?.pid != projectID {
-            // Mac may put an older pinned conversation first.
-            selected = catalog.sessions.lazy.filter { $0.pid == projectID }.max { $0.updated < $1.updated }
-        } else {
-            selected = current?.pid == project ? current : nil
-        }
-        pid = project
-        auto = selected?.auto ?? true
-        if let session = selected, session.botID.isEmpty,
-            catalog.providers.contains(where: { $0.id == session.provider })
-        {
-            targets = [session.target]
-            explicitModes.insert(session.target.id)
-        } else if let bot = catalog.bots.first(where: { $0.id == selected?.botID }) {
-            targets = [bot.target]
-        } else if let first = catalog.providers.first(where: \.available) ?? catalog.providers.first {
-            targets = [Target(provider: first.id, mode: first.mode(preferring: project == "scratch" ? "ask" : "agent"))]
-        } else {
-            targets = []
-        }
-        inherited = (targets, auto)
-    }
-
-    mutating func chooseProject(_ id: String, in catalog: Catalog) {
-        guard id != pid else { return }
-        let next = NewTaskDraft(catalog: catalog, projectID: id)
-        // Replace defaults from the previous project, preserving the user's edits and parallel team.
-        if auto == inherited.auto { auto = next.auto }
-        if targets == inherited.targets && collaborators.isEmpty {
-            targets = next.targets
-            explicitModes = next.explicitModes
-        } else {
-            for index in targets.indices
-            where targets[index].botID.isEmpty && !explicitModes.contains(targets[index].id) {
-                targets[index].mode = id == "scratch" ? "ask" : "agent"
-            }
-        }
-        pid = id
-        inherited = next.inherited
-    }
-
-    mutating func chooseTargets(_ choices: [Target]) {
+extension NewTaskDraft {
+    mutating func chooseTargets(_ choices: [Target], in catalog: Catalog? = nil) {
         explicitModes.formIntersection(choices.map(\.id))
         let previous = targets
         targets = choices
@@ -68,6 +9,9 @@ struct NewTaskDraft {
         for index in targets.indices {
             let choice = targets[index]
             if choice.botID.isEmpty && !previous.contains(where: { $0.id == choice.id }) {
+                // RecipientPicker already chose a supported mode for this provider.
+                let provider = catalog?.providers.first { $0.id == choice.provider }
+                guard provider?.supports(mode: first.mode) != false else { continue }
                 targets[index].mode = first.mode
                 explicitModes.insert(choice.id)
             }
@@ -116,7 +60,9 @@ struct NewTaskDraft {
     mutating func clearWork() {
         goalCommand = nil
         sessionRefs.removeAll()
-        collaborators = Target.crew(collaborators, detailed: false)
+        if teamPreset == nil, targets.count == 1 {
+            collaborators = Target.crew(collaborators, detailed: false)
+        }
     }
 
     mutating func clearOrchestration() {
@@ -129,6 +75,7 @@ struct NewTaskDraft {
         if pid != "scratch", !catalog.projects.contains(where: { $0.id == pid }) {
             return "项目已移除，请重新选择。"
         }
+        if !imageDraft.items.isEmpty, let problem = submission().imageProblem(in: catalog) { return problem }
         if let teamPreset {
             if goalCommand != nil || !sessionRefs.isEmpty {
                 return "分工模板不能与目标模式或引用同用。请改为手选成员，或清除目标和引用。"
@@ -152,7 +99,7 @@ struct NewTaskDraft {
         {
             return "协作助手已停用，请在「本轮协作」中移除或更换。"
         }
-        if let issue = submission().workProblem(in: catalog) { return issue }
+        if usesWork, let issue = submission().workProblem(in: catalog) { return issue }
         for target in targets {
             if let issue = catalog.modeIssue(target) { return issue }
             if !target.botID.isEmpty {
@@ -171,17 +118,30 @@ struct NewTaskDraft {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if let teamPreset {
             return Submission(
-                pid: pid, sid: "", prompt: text, auto: false, targets: [], teamPreset: teamPreset.reference)
+                pid: pid, sid: "", prompt: text, auto: false, targets: [],
+                teamPreset: teamPreset.reference, images: imageDraft.attachments)
         }
         let merge = targets.count == 1 ? targets.first?.auto ?? auto : auto
         // Only the visible mode is submitted. Keep the other draft when switching back.
         let recipients = targets.count == 1 ? targets.map(\.configuration) : targets.map(\.assigned)
         var request = Submission(pid: pid, sid: "", prompt: text, auto: merge, targets: recipients)
+        request.images = imageDraft.attachments
         request.teamFlow = submittedFlow
         request.collaborators = invites
         request.goalCommand = goalCommand.map(GoalCommand.clean)
         request.sessionRefs = sessionRefs.isEmpty ? nil : sessionRefs.map(\.selection)
         return request
+    }
+}
+
+// Keep the trigger with this sheet so cancelling also discards its snapshot.
+struct ReferencePickerRequest: Identifiable {
+    let id = UUID()
+    var mentionPrompt: String?
+
+    func shouldRemoveTrigger(from prompt: String, hasSelection: Bool) -> Bool {
+        guard hasSelection, let mentionPrompt, prompt.last == "@" else { return false }
+        return prompt.utf8.elementsEqual(mentionPrompt.utf8)
     }
 }
 
@@ -197,7 +157,10 @@ struct NewTaskView: View {
     var body: some View {
         Group {
             if let catalog = store.catalog {
-                TaskForm(catalog: catalog, projectID: projectID)
+                TaskDraftHost(
+                    catalog: catalog, projectID: projectID ?? store.newTaskProjects.first,
+                    pairing: store.draftSession)
+                    .id(store.draftSession)
             } else if store.issue.isEmpty {
                 ProgressView("正在获取项目和智能体…")
             } else {
@@ -214,45 +177,117 @@ struct NewTaskView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(store.sending || store.pending != nil ? "关闭" : "取消") { dismiss() }
+                Button("关闭") { dismiss() }
+                    .accessibilityHint("保留未发送的草稿")
+                    .accessibilityIdentifier("newTask.close")
             }
         }
+    }
+}
+
+// The sheet owns the selected project, while the store owns every edit.
+// Binding writes are synchronous even when a keyboard edit and dismissal coincide.
+private struct TaskDraftHost: View {
+    @EnvironmentObject private var store: PhoneStore
+    let catalog: Catalog
+    let pairing: UUID
+    @State private var seed: NewTaskDraft
+    // Replacing a draft invalidates its bindings. The keyboard and editor
+    // size follow the person switching projects, independent of that draft.
+    @State private var writing = false
+    @State private var expanded = false
+    @State private var editor = UUID()
+
+    init(catalog: Catalog, projectID: String?, pairing: UUID) {
+        self.catalog = catalog
+        self.pairing = pairing
+        _seed = State(initialValue: NewTaskDraft(catalog: catalog, projectID: projectID))
+    }
+
+    var body: some View {
+        let project = seed.pid
+        let generation = editor
+        let draft = Binding<NewTaskDraft>(
+            get: { store.newTaskDrafts[project] ?? seed },
+            set: { value in
+                guard pairing == store.draftSession, generation == editor, value.pid == project else { return }
+                store.saveNewTaskDraft(value)
+            })
+        TaskForm(catalog: catalog, draft: draft, selectProject: selectProject, discard: discard,
+            writing: $writing, expanded: $expanded)
+            .id(editor)
+    }
+
+    private func selectProject(_ pid: String) {
+        guard pairing == store.draftSession, pid != seed.pid else { return }
+        let old = seed.pid
+        if store.newTaskDrafts[pid] == nil, var current = store.newTaskDrafts[old],
+            !store.awaitingDraftReceipt(.task(old))
+        {
+            current.chooseProject(pid, in: store.catalog ?? catalog)
+            store.moveNewTaskDraft(current, from: old)
+        }
+        seed = NewTaskDraft(catalog: store.catalog ?? catalog, projectID: pid)
+        // End editing before switching, so a late UITextView or picker callback
+        // cannot replace the new project's content with the old project's text.
+        editor = UUID()
+    }
+
+    private func discard() {
+        guard pairing == store.draftSession else { return }
+        store.clearNewTaskDraft(seed.pid)
+        seed = NewTaskDraft(catalog: store.catalog ?? catalog, projectID: seed.pid)
+        editor = UUID()
     }
 }
 
 private struct TaskForm: View {
     @EnvironmentObject private var store: PhoneStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.dynamicTypeSize) private var typeSize
     let catalog: Catalog
-    @State private var draft: NewTaskDraft
+    @Binding var draft: NewTaskDraft
+    let selectProject: (String) -> Void
+    let discard: () -> Void
+    @Binding var writing: Bool
+    @Binding var expanded: Bool
+    @State private var visible = false
     @State private var requestID: String?
     @State private var failure = ""
     @State private var submitting = false
+    @State private var imageInput = PhoneImageInput()
     @State private var editingCollaboration = false
-    @State private var pickingReference = false
-    @FocusState private var writing: Bool
-
-    init(catalog: Catalog, projectID: String?) {
-        self.catalog = catalog
-        _draft = State(initialValue: NewTaskDraft(catalog: catalog, projectID: projectID))
-    }
+    @State private var pickingReference: ReferencePickerRequest?
+    @State private var resumeWriting = false
+    @State private var composing = false
+    @State private var switchingProject = false
+    @State private var resumeAfterProject = false
+    @State private var chosenProject: String?
 
     private var retry: Submission? {
         guard let pending = store.pending, pending.requestID == requestID else { return nil }
         return pending
     }
 
+    private var canReference: Bool {
+        catalog.supportsLiny2 && draft.teamPreset == nil && draft.targets.count == 1
+    }
+
     private var canSend: Bool {
-        if submitting || store.sending { return false }
+        if submitting || store.sending || composing { return false }
         if store.pending != nil { return retry != nil }
-        return draft.problem(in: catalog) == nil
-            && !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !imageInput.unfinished && draft.imageDraft.pendingImport == nil && draft.problem(in: catalog) == nil
+            && (!draft.imageDraft.items.isEmpty || !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private var notice: String {
         if submitting { return "" }
-        if retry != nil { return "尚未收到电脑的回执。重试会核对原任务，避免重复派发。" }
-        if store.pending != nil { return "另有任务等待回执，请关闭此页后重试。" }
+        if retry != nil {
+            let reason = store.pendingIssue.isEmpty ? failure : store.pendingIssue
+            return "等待电脑确认。" + (reason.isEmpty ? "" : reason + "。") + "重试会重新提交原请求，电脑未受理才会执行。"
+        }
+        if store.pending != nil { return "正在等待上一条任务的回执。" }
         if !failure.isEmpty { return failure }
         if draft.teamPreset != nil || !draft.targets.isEmpty, let problem = draft.problem(in: catalog) {
             return problem
@@ -260,20 +295,24 @@ private struct TaskForm: View {
         return store.issue
     }
 
-    var body: some View {
+    private func fields(height: CGFloat) -> some View {
         Form {
             Group {
                 Section {
                     projectPicker
-                    TextField("希望完成什么任务？", text: $draft.prompt, axis: .vertical)
-                        .lineLimit(5...10)
-                        .focused($writing)
-                        .accessibilityLabel("任务内容")
-                        .accessibilityIdentifier("newTask.prompt")
-                    if catalog.supportsLiny2 || !draft.sessionRefs.isEmpty {
-                        ReferenceRows(references: $draft.sessionRefs, canAdd: catalog.supportsLiny2) {
+                        .id("task.project")
+                    TaskPromptEditor(
+                        text: $draft.prompt, selection: $draft.selection, focused: $writing,
+                        placeholder: "希望完成什么任务？", identifier: "newTask.prompt", label: "任务内容",
+                        composing: $composing, lineLimit: verticalSize == .compact ? 2...4 : 5...10,
+                        expandedHeight: expanded ? height - 24 : nil, codeInput: true
+                    )
+                    .id("task.prompt")
+                    PhoneImageTray(draft: $draft.imageDraft, input: $imageInput, showActions: true)
+                    if canReference || !draft.sessionRefs.isEmpty {
+                        ReferenceRows(references: $draft.sessionRefs, canAdd: canReference) {
                             writing = false
-                            pickingReference = true
+                            pickingReference = ReferencePickerRequest()
                         }
                     }
                 }
@@ -287,12 +326,19 @@ private struct TaskForm: View {
                     ? draft.usesWork && !catalog.supportsLiny2
                     : draft.goalCommand != nil || !draft.sessionRefs.isEmpty
                 {
-                    Section { Button("清除目标、引用和成员依赖") { draft.clearWork() } }
+                    Section {
+                        Button(draft.teamPreset == nil && draft.targets.count == 1 ? "清除目标、引用和成员依赖" : "清除目标和引用") {
+                            draft.clearWork()
+                        }
+                    }
                 }
                 assignments
                 if draft.teamPreset == nil {
-                    ForEach($draft.targets) { $target in
-                        TargetOptions(catalog: catalog, target: $target, stage: draft.stage(for: target)) {
+                    ForEach(draft.targets) { target in
+                        TargetOptions(
+                            catalog: catalog, target: $draft.targets.member(target), stage: draft.stage(for: target)
+                        ) {
+                            guard draft.targets.contains(where: { $0.id == target.id }) else { return }
                             draft.explicitModes.insert(target.id)
                         }
                     }
@@ -304,6 +350,38 @@ private struct TaskForm: View {
             .disabled(submitting || retry != nil)
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { scroll in
+                fields(height: geometry.size.height - geometry.safeAreaInsets.bottom)
+                    .onChange(of: expanded) {
+                        scroll.scrollTo(expanded ? "task.prompt" : "task.project", anchor: .top)
+                    }
+            }
+        }
+        .sheet(
+            isPresented: $switchingProject,
+            onDismiss: {
+                let resume = resumeAfterProject && !submitting && retry == nil
+                if let chosenProject {
+                    self.chosenProject = nil
+                    selectProject(chosenProject)
+                }
+                if resume { writing = true }
+                resumeAfterProject = false
+            }
+        ) {
+            NavigationStack {
+                TaskProjectPicker(selection: draft.pid) { chosenProject = $0 }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { switchingProject = false }
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $editingCollaboration) {
             if let host = draft.targets.first {
                 NavigationStack {
@@ -311,19 +389,31 @@ private struct TaskForm: View {
                 }
             }
         }
-        .sheet(isPresented: $pickingReference) {
+        .sheet(
+            item: $pickingReference,
+            onDismiss: {
+                if resumeWriting && !submitting && retry == nil { writing = true }
+                resumeWriting = false
+            }
+        ) { request in
             SessionReferencePicker(catalog: catalog, selection: draft.sessionRefs) { choices in
                 draft.sessionRefs = choices
-                if !choices.isEmpty, draft.prompt.hasSuffix("@") { draft.prompt.removeLast() }
+                if request.shouldRemoveTrigger(from: draft.prompt, hasSelection: !choices.isEmpty) {
+                    draft.prompt.removeLast()
+                }
             }
         }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
         .onChange(of: draft.prompt) { old, new in
             failure = ""
-            if catalog.supportsLiny2, writing, opensMention(from: old, to: new) {
+            if canReference, writing, !composing, opensMention(from: old, to: new) {
+                resumeWriting = true
                 writing = false
-                pickingReference = true
+                pickingReference = ReferencePickerRequest(mentionPrompt: new)
             }
         }
+        .onChange(of: draft.imageDraft) { failure = "" }
         .onChange(of: draft.goalCommand) { failure = "" }
         .onChange(of: draft.sessionRefs) { failure = "" }
         .onChange(of: draft.targets) { failure = "" }
@@ -331,30 +421,173 @@ private struct TaskForm: View {
         .onChange(of: draft.collaborators) { failure = "" }
         .onChange(of: draft.teamPreset) { failure = "" }
         .onChange(of: draft.pid) { failure = "" }
-        .safeAreaInset(edge: .bottom) {
-            if !notice.isEmpty {
-                Label(notice, systemImage: "exclamationmark.circle")
-                    .font(.footnote)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-                    .background(.bar)
+        .onChange(of: draft.auto) { failure = "" }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                DraftStorageNotice()
+                statusBar
+                if (writing || expanded) && !submitting && retry == nil { writingBar }
             }
         }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if !store.newTaskDrafts.isEmpty { draftMenu }
+            }
             ToolbarItem(placement: .confirmationAction) {
                 Button(action: submit) {
                     if submitting {
                         ProgressView().accessibilityLabel("正在发送")
-                    } else if retry != nil {
-                        Text("重试")
-                    } else if draft.teamPreset == nil && draft.targets.count > 1 {
-                        Text(draft.flow == .parallel ? "并行发送" : "开始协作")
                     } else {
-                        Text("发送")
+                        Text(sendTitle)
                     }
                 }
                 .accessibilityIdentifier("newTask.send")
                 .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
+            }
+        }
+    }
+
+    private var sendTitle: String {
+        if retry != nil { return "按原编号重试" }
+        if draft.teamPreset == nil && draft.targets.count > 1 {
+            return draft.flow == .parallel ? "并行发送" : "开始协作"
+        }
+        return "发送"
+    }
+
+    private var recipientPicker: some View {
+        RecipientPicker(
+            catalog: catalog,
+            selection: Binding(get: { draft.targets }, set: { draft.chooseTargets($0, in: catalog) }),
+            defaultMode: draft.pid == "scratch" ? "ask" : "agent")
+    }
+
+    private var writingBar: some View {
+        let recipient = draft.teamPreset?.name ?? recipients
+        return HStack(spacing: 4) {
+            Button(action: openProjects) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(verbatim: projectTitle).font(.subheadline.weight(.medium))
+                        if !typeSize.isAccessibilitySize && verticalSize != .compact {
+                            Text(verbatim: recipient).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "chevron.down").font(.caption2.bold())
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("切换项目，当前项目\(projectTitle)，\(recipient)")
+            .accessibilityIdentifier("newTask.switchProject")
+            if draft.teamPreset == nil {
+                NavigationLink {
+                    recipientPicker
+                } label: {
+                    Image(systemName: "person.2")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("选择成员，当前为\(recipient)")
+                .accessibilityIdentifier("newTask.quickRecipients")
+            }
+            Button { expanded.toggle() } label: {
+                Image(systemName: expanded
+                    ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(expanded ? "收起输入框" : "展开输入框")
+            .accessibilityIdentifier("newTask.expand")
+            if writing {
+                Button { writing = false } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("收起键盘")
+                .accessibilityIdentifier("newTask.dismissKeyboard")
+            }
+            Divider().frame(height: 22)
+            Button(action: submit) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 31))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(sendTitle)，\(projectTitle)，\(recipient)")
+            .accessibilityIdentifier("newTask.quickSend")
+            .disabled(!canSend)
+        }
+        .padding(.leading, 16).padding(.trailing, 8)
+        .background(.bar)
+    }
+
+    private var draftMenu: some View {
+        Menu {
+            ForEach(store.newTaskProjects, id: \.self) { pid in
+                if let saved = store.newTaskDrafts[pid] {
+                    Button {
+                        chooseProject(pid)
+                    } label: {
+                        Label(catalog.projectLabel(pid), systemImage: pid == draft.pid ? "checkmark" : "doc.text")
+                        if saved.imageDraft.items.isEmpty {
+                            Text(saved.prompt.isEmpty ? "已保存任务设置" : String(saved.prompt.prefix(50)))
+                        } else {
+                            Text("\(saved.imageDraft.items.count) 张图片 " + String(saved.prompt.prefix(50)))
+                        }
+                    }
+                }
+            }
+            if store.newTaskDrafts[draft.pid] != nil {
+                Button("清空当前草稿", systemImage: "trash", role: .destructive, action: discard)
+                    .accessibilityIdentifier("newTask.discard")
+            }
+        } label: {
+            Image(systemName: "doc.on.doc")
+        }
+        .disabled(submitting || retry != nil)
+        .accessibilityLabel("新任务草稿，共 \(store.newTaskDrafts.count) 份")
+        .accessibilityIdentifier("newTask.drafts")
+    }
+
+    @ViewBuilder private var statusBar: some View {
+        if let previous = store.pending, retry == nil {
+            // Resolve an earlier request without closing this draft.
+            PendingBar(value: previous) {
+                failure = "上一条任务已受理，可在首页的发送记录中查看。"
+            } onRejected: {
+                failure = "上一条任务未受理，关闭此页可取回原文。"
+            }
+            .id(previous.requestID)
+        } else {
+            let message = notice
+            if !message.isEmpty {
+                HStack(spacing: 12) {
+                    Label(message, systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    if let retry {
+                        Menu {
+                            Button("复制内容") { UIPasteboard.general.string = retry.prompt }
+                            Button("复制请求编号") { UIPasteboard.general.string = retry.requestID }
+                            Button("放弃核对，保留草稿", role: .destructive) {
+                                guard !store.sending, store.pending == retry else { return }
+                                do {
+                                    try store.discardPending()
+                                    requestID = nil
+                                    failure = "电脑可能已收到原任务。再次发送会新建任务。"
+                                } catch {
+                                    failure = error.localizedDescription
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("待确认任务操作")
+                        .disabled(store.sending)
+                    }
+                }
+                .padding(.horizontal).padding(.vertical, 8)
+                .background(.bar)
             }
         }
     }
@@ -393,10 +626,7 @@ private struct TaskForm: View {
                 }
             } else {
                 NavigationLink {
-                    RecipientPicker(
-                        catalog: catalog,
-                        selection: Binding(get: { draft.targets }, set: { draft.chooseTargets($0) }),
-                        defaultMode: draft.pid == "scratch" ? "ask" : "agent")
+                    recipientPicker
                 } label: {
                     LabeledContent {
                         Text(recipients).lineLimit(2).multilineTextAlignment(.trailing)
@@ -472,34 +702,48 @@ private struct TaskForm: View {
         .accessibilityIdentifier("newTask.collaboration")
     }
 
+    private var projectTitle: String {
+        draft.pid == "scratch" || catalog.projects.contains(where: { $0.id == draft.pid })
+            ? catalog.projectLabel(draft.pid) : "已移除"
+    }
+
+    private func openProjects() {
+        chosenProject = nil
+        resumeAfterProject = writing
+        writing = false
+        switchingProject = true
+    }
+
+    private func chooseProject(_ id: String) {
+        writing = false
+        selectProject(id)
+    }
+
     private var projectPicker: some View {
-        NavigationLink {
-            TaskProjectPicker(selection: draft.pid) { id in
-                draft.chooseProject(id, in: store.catalog ?? catalog)
-            }
-        } label: {
+        Button(action: openProjects) {
             LabeledContent {
-                Text(
-                    draft.pid == "scratch" || catalog.projects.contains(where: { $0.id == draft.pid })
-                        ? catalog.projectLabel(draft.pid) : "已移除"
-                )
-                .foregroundStyle(.tint).lineLimit(2).truncationMode(.middle)
+                Text(verbatim: projectTitle).foregroundStyle(.tint).lineLimit(2).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.caption.bold())
             } label: {
-                Label("项目", systemImage: draft.pid == "scratch" ? "bubble.left" : "folder")
+                Label("项目", systemImage: draft.pid == "scratch" ? "bubble.left" : "folder").foregroundStyle(.primary)
             }
         }
+        .accessibilityLabel("项目，\(projectTitle)")
         .accessibilityIdentifier("newTask.project")
     }
 
     private var recipients: String {
         if draft.targets.isEmpty { return "选择成员" }
         if draft.targets.count > 2 { return "\(draft.targets.count) 位成员" }
-        return draft.targets.map(catalog.name).joined(separator: "、")
+        return catalog.compositionLabels(draft.targets).joined(separator: "、")
     }
 
     private func submit() {
         guard canSend else { return }
+        let checking = retry != nil
         let value = retry ?? draft.submission()
+        let version = store.draftRevision(.task(draft.pid))
+        let pairing = store.draftSession
         requestID = value.requestID
         writing = false
         failure = ""
@@ -507,8 +751,14 @@ private struct TaskForm: View {
         Task {
             defer { submitting = false }
             do {
-                try await store.send(value)
-                dismiss()
+                if checking && store.pending != value { return }
+                guard pairing == store.draftSession else { return }
+                try await store.send(value, draftRevision: version)
+                if visible && pairing == store.draftSession { dismiss() }
+            } catch LinkFailure.rejected(let reason) {
+                failure = "未受理 · " + reason
+            } catch LinkFailure.storage where !checking {
+                failure = "未发出 · " + LinkFailure.storage.localizedDescription
             } catch {
                 failure = error.localizedDescription
             }
@@ -559,6 +809,19 @@ private struct TeamPresetPicker: View {
     }
 }
 
+extension ProjectIndex {
+    // Only use titles already present in the index. Looking up conversation details would mark them read.
+    func taskProjects(query: String, pinned: Set<String>, order: ProjectOrder) -> [ProjectGroup] {
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return results(scope: .all, query: "", pinned: pinned, order: order).rows.map(\.project).filter { project in
+            project.canCompose && words.allSatisfy {
+                project.name.localizedStandardContains($0)
+                    || project.latest?.displayTitle.localizedStandardContains($0) == true
+            }
+        }
+    }
+}
+
 private struct TaskProjectPicker: View {
     let selection: String
     let choose: (String) -> Void
@@ -569,14 +832,10 @@ private struct TaskProjectPicker: View {
 
     var body: some View {
         List {
-            ListSearch(query: $query, prompt: "搜索项目").listRowSeparator(.hidden)
+            ListSearch(query: $query, prompt: "搜索项目或最近对话").listRowSeparator(.hidden)
             if store.catalog != nil {
-                let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
-                let rows = store.projectIndex.results(
-                    scope: .all, query: "", pinned: store.pinnedProjects, order: order
-                ).rows.map(\.project).filter { project in
-                    project.canCompose && words.allSatisfy { project.name.localizedStandardContains($0) }
-                }
+                let rows = store.projectIndex.taskProjects(
+                    query: query, pinned: store.pinnedProjects, order: order)
                 if rows.isEmpty {
                     ContentUnavailableView.search(text: query).listRowSeparator(.hidden)
                 }
@@ -587,7 +846,16 @@ private struct TaskProjectPicker: View {
                     } label: {
                         HStack(spacing: 12) {
                             ProjectSymbol(project: project)
-                            Text(project.name).foregroundStyle(.primary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(verbatim: project.name).foregroundStyle(.primary)
+                                if let latest = project.latest {
+                                    Text(verbatim: latest.displayTitle).font(.footnote)
+                                        .lineLimit(1).foregroundStyle(.secondary)
+                                }
+                            }
+                            if store.newTaskDrafts[project.id] != nil {
+                                Text("草稿").font(.caption).foregroundStyle(.tint)
+                            }
                             if store.pinnedProjects.contains(project.id) {
                                 Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary)
                                     .accessibilityLabel("已置顶")

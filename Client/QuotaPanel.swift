@@ -29,16 +29,17 @@ struct QuotaPanel: View {
                 Spacer(minLength: 8)
                 Button(action: refresh) {
                     HStack(spacing: 6) {
-                        if busy {
+                        if allBusy {
                             Waiting(size: 10)
                         } else {
                             Image(systemName: "arrow.clockwise").accessibilityHidden(true)
                         }
-                        Text(busy ? "正在刷新" : "全部刷新")
+                        Text(allBusy ? "正在刷新" : (busy ? "刷新其他额度" : "全部刷新"))
                     }
                 }
                 .buttonStyle(SoftStyle()).disabled(allBusy).opacity(allBusy ? 0.6 : 1)
-                .help("重新查询已启用智能体的剩余额度")
+                .fixedSize()
+                .help(busy ? "正在刷新 \(refreshing.count) 项，查询中的额度不会重复请求" : "重新查询已启用智能体的剩余额度")
             }
             .padding(.horizontal, 22).padding(.vertical, 10)
             DividerLine()
@@ -72,18 +73,21 @@ private struct QuotaPanelProvider: View {
 
     private var stale: Bool { snapshot?.stale(at: now) ?? false }
 
-    /// Whether any earlier measurement is still on screen and needs the old-data notice.
-    private var showsOldValues: Bool {
-        guard stale, let snapshot else { return false }
-        return snapshot.windows.contains {
-            !$0.expired(at: now) && ($0.percent != nil || (id == "deepseek" && $0.detail != nil))
-        }
+    private var showsValues: Bool {
+        snapshot?.windows.contains {
+            (!$0.expired(at: now) && $0.percent != nil) || $0.balanceText(for: id, at: now) != nil
+        } == true
     }
 
     private var status: (title: String, color: Color) {
         guard let snapshot else { return ("未提供", Ink.hint) }
         switch snapshot.status {
-        case "ok": return stale ? ("数据较旧", Ink.amber) : ("已更新", Ink.green)
+        case "ok":
+            if !snapshot.windows.isEmpty && snapshot.windows.allSatisfy({ $0.expired(at: now) }) {
+                return ("待刷新", Ink.amber)
+            }
+            if !showsValues { return ("未提供额度", Ink.muted) }
+            return stale ? ("数据较旧", Ink.amber) : ("已更新", Ink.green)
         case "login": return (id == "deepseek" ? "检查密钥" : "登录失效", Ink.red)
         case "missing": return ("未就绪", Ink.amber)
         case "unsupported": return ("暂不支持", Ink.hint)
@@ -94,7 +98,7 @@ private struct QuotaPanelProvider: View {
     }
 
     private var message: String? {
-        guard let snapshot else { return refreshing ? nil : "尚未取得额度信息，可点“全部刷新”重试。" }
+        guard let snapshot else { return refreshing ? nil : "尚未取得额度信息，可刷新重试。" }
         if let text = snapshot.message?.trimmed, !text.isEmpty { return text }
         switch snapshot.status {
         case "ok": return nil
@@ -109,13 +113,16 @@ private struct QuotaPanelProvider: View {
     private var origin: String? {
         guard let snapshot else { return nil }
         let source = snapshot.source?.trimmed ?? ""
+        // On a failed refresh the center keeps the timestamp of the last valid data.
+        let label = snapshot.isLive ? "更新于 " : (snapshot.windows.isEmpty ? "检查于 " : "上次更新于 ")
         let time =
             QuotaPanelTime.valid(snapshot.checkedAt)
-            ? (snapshot.isLive ? "更新于 " : "检查于 ") + QuotaPanelTime.stamp(snapshot.checkedAt) : "更新时间未提供"
+            ? label + QuotaPanelTime.stamp(snapshot.checkedAt) : "更新时间未提供"
         return time + "  ·  " + (source.isEmpty ? "来源未提供" : "来源 " + source)
     }
 
     var body: some View {
+        let status = self.status
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 AgentGlyph(id: id, size: 19)
@@ -142,37 +149,32 @@ private struct QuotaPanelProvider: View {
                     .foregroundStyle(snapshot == nil || snapshot?.isLive == true ? Ink.muted : status.color)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            if showsOldValues {
+            if stale && showsValues {
                 Label(
                     snapshot?.isLive == true ? "以下是上次数据，已超过 10 分钟未更新。" : "以下是上次数据，不代表当前余额。",
                     systemImage: "clock.arrow.circlepath"
                 )
                 .font(.system(size: 12)).foregroundStyle(Ink.amber)
             }
-            if let snapshot {
-                if snapshot.windows.isEmpty {
-                    if snapshot.isLive {
-                        Text("剩余额度未提供").font(.system(size: 12)).foregroundStyle(Ink.muted)
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 13) {
-                        // Labels come from providers and are not guaranteed to be unique.
-                        ForEach(Array(snapshot.windows.enumerated()), id: \.offset) { item in
-                            if id == "deepseek" {
-                                HStack {
-                                    Text(item.element.label + "余额").font(.system(size: 12.5, weight: .medium))
-                                    Spacer()
-                                    Text(item.element.detail ?? "未提供").monospacedDigit()
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(stale ? Ink.muted : Ink.text)
-                                }.accessibilityElement(children: .combine)
-                            } else {
-                                QuotaPanelRow(window: item.element, stale: stale, now: now)
-                            }
+            if let snapshot, !snapshot.windows.isEmpty {
+                VStack(alignment: .leading, spacing: 13) {
+                    // Labels come from providers and are not guaranteed to be unique.
+                    ForEach(Array(snapshot.windows.enumerated()), id: \.offset) { item in
+                        if id == "deepseek" {
+                            HStack {
+                                Text(item.element.label + "余额").font(.system(size: 12.5, weight: .medium))
+                                Spacer()
+                                let fallback = item.element.expired(at: now) ? "待刷新" : "未提供"
+                                Text(item.element.balanceText(for: id, at: now) ?? fallback).monospacedDigit()
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(stale ? Ink.muted : Ink.text)
+                            }.accessibilityElement(children: .combine)
+                        } else {
+                            QuotaPanelRow(window: item.element, provider: id, stale: stale, now: now)
                         }
                     }
-                    .padding(.top, 2)
                 }
+                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -181,6 +183,7 @@ private struct QuotaPanelProvider: View {
 
 private struct QuotaPanelRow: View {
     let window: QuotaWindow
+    let provider: String
     let stale: Bool
     let now: Date
 
@@ -211,27 +214,30 @@ private struct QuotaPanelRow: View {
     }
 
     var body: some View {
+        let count = percent == nil ? window.balanceText(for: provider, at: now) : nil
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.system(size: 12.5, weight: .medium))
-                if let detail {
+                if count == nil, let detail {
                     Text(detail).font(.system(size: 11.5)).lineSpacing(2).foregroundStyle(Ink.muted)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            QuotaPanelBar(remaining: remaining, color: color)
-                .frame(width: 140, height: 7).padding(.top, 5)
+            if remaining != nil {
+                QuotaPanelBar(remaining: remaining, color: color)
+                    .frame(width: 140, height: 7).padding(.top, 5)
+            }
             VStack(alignment: .trailing, spacing: 4) {
-                if let percent {
-                    Text("剩余 " + percent).font(.system(size: 13, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(stale ? Ink.muted : color)
+                if let amount = percent.map({ "剩余 " + $0 }) ?? count {
+                    Text(amount).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(stale ? Ink.muted : (count == nil ? color : Ink.text))
                     if stale { Text("上次数据").font(.system(size: 11.5)).foregroundStyle(Ink.amber) }
                 } else {
                     Text(expired ? "待刷新" : "剩余未提供").font(.system(size: 12.5)).foregroundStyle(Ink.muted)
                 }
             }
-            .lineLimit(1).frame(width: 92, alignment: .trailing)
+            .lineLimit(1).fixedSize().frame(minWidth: 92, alignment: .trailing)
             reset.font(.system(size: 12)).monospacedDigit().lineLimit(1)
                 .frame(width: 164, alignment: .trailing)
         }

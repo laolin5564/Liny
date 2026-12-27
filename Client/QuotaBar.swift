@@ -4,46 +4,90 @@ struct QuotaBar: View {
     @ObservedObject var center: QuotaCenter
     let open: () -> Void
 
-    var body: some View {
-        if !center.providers.isEmpty { bar }
-    }
+    @AppStorage("quotaBarCompact") private var compact = false
 
-    private var bar: some View {
-        VStack(spacing: 0) {
-            DividerLine()
-            HStack(spacing: 4) {
-                TimelineView(.periodic(from: .now, by: 10)) { context in
-                    HStack(spacing: 4) {
-                        ForEach(center.providers, id: \.self) { id in
-                            if id != center.providers.first { DividerLine(vertical: true).frame(height: 23) }
-                            Button(action: open) {
-                                QuotaItem(
-                                    id: id, snapshot: center.snapshots[id], now: context.date,
-                                    busy: center.refreshing.contains(id))
-                            }.buttonStyle(HoverStyle())
+    var body: some View {
+        if !center.providers.isEmpty {
+            VStack(spacing: 0) {
+                DividerLine()
+                HStack(spacing: 4) {
+                    TimelineView(.periodic(from: .now, by: 10)) { context in
+                        ViewThatFits(in: .horizontal) {
+                            providers(at: context.date)
+                            ScrollView(.horizontal) { providers(at: context.date) }
                         }
                     }
+                    DividerLine(vertical: true).frame(height: 16)
+                    refresh
+                    IconAction(
+                        compact ? "chevron.up" : "chevron.down", compact ? "展开额度详情" : "将额度栏收为一行",
+                        size: 11, length: 26
+                    ) { compact.toggle() }
+                }.padding(.horizontal, 8).frame(height: compact ? 32 : 46)
+            }.background(Ink.side)
+        }
+    }
+
+    private func providers(at now: Date) -> some View {
+        // Only a day change, an expiry or a stale reading changes time-dependent text.
+        let day = Calendar(identifier: .gregorian).startOfDay(for: now)
+        return HStack(spacing: 3) {
+            ForEach(center.providers, id: \.self) { id in
+                let snapshot = center.snapshots[id]
+                if id != center.providers.first { DividerLine(vertical: true).frame(height: compact ? 14 : 22) }
+                Button(action: open) {
+                    QuotaItem(
+                        id: id, snapshot: snapshot, day: day,
+                        active: snapshot?.windows.filter { !$0.expired(at: now) } ?? [],
+                        stale: snapshot?.stale(at: now) == true,
+                        busy: center.refreshing.contains(id), compact: compact
+                    ).equatable()
                 }
-                if center.refreshing.isEmpty {
-                    IconAction("arrow.clockwise", "刷新所有额度", size: 12, length: 25) { center.refresh() }
-                } else {
-                    Waiting(size: 12).frame(width: 25).help("正在刷新额度")
-                }
-            }.padding(.horizontal, 8).frame(height: 52)
-        }.background(Ink.side)
+                .buttonStyle(HoverStyle())
+                .frame(minWidth: 112, idealWidth: 112, maxWidth: .infinity)
+            }
+        }
+    }
+
+    @ViewBuilder private var refresh: some View {
+        let pending = center.refreshing
+        if center.providers.allSatisfy(pending.contains) {
+            Waiting(size: 12).frame(width: 26, height: 26)
+                .help("正在刷新全部额度").accessibilityLabel("正在刷新全部额度")
+        } else {
+            // The center already skips in-flight queries. One slow provider needn't block the rest.
+            let title = pending.isEmpty ? "刷新所有额度" : "刷新其他额度，另有 \(pending.count) 项查询中"
+            IconAction("arrow.clockwise", title, size: 12, length: 26) { center.refresh() }
+        }
     }
 }
 
-private struct QuotaItem: View {
+private struct QuotaItem: View, Equatable {
     let id: String
     let snapshot: QuotaSnapshot?
-    let now: Date
+    let day: Date
+    let active: [QuotaWindow]
+    let stale: Bool
     let busy: Bool
+    let compact: Bool
 
-    private var current: QuotaWindow? {
-        snapshot?.windows.first { !$0.expired(at: now) && $0.remaining != nil }
-            ?? snapshot?.windows.first { !$0.expired(at: now) }
+    private struct Reading {
+        let label: String
+        let amount: String?
+        let remaining: Double?
+        let reset: String
     }
+
+    // Format each active window once for both the bar and its detailed tooltip.
+    private func reading(_ window: QuotaWindow) -> Reading {
+        let percent = window.percent
+        // The parent has already removed every window expired at the current tick.
+        let amount = percent.map { "余 " + $0 } ?? window.balanceText(for: id, at: day)
+        return Reading(
+            label: window.label, amount: amount, remaining: percent == nil ? nil : window.remaining,
+            reset: timestamp(window.resetsAt).map { $0 + " 重置" } ?? "重置时间未提供")
+    }
+
     private var state: String {
         if busy { return "查询中" }
         switch snapshot?.status {
@@ -56,76 +100,110 @@ private struct QuotaItem: View {
         default: return "待查询"
         }
     }
-    private func reset(_ window: QuotaWindow) -> String {
-        guard let value = window.resetsAt else { return "未提供重置时间" }
+
+    private func timestamp(_ value: Double?) -> String? {
+        guard let value, value.isFinite, value > 0, value < 100_000_000_000 else { return nil }
         let date = Date(timeIntervalSince1970: value)
-        let parts = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
+        let calendar = Calendar(identifier: .gregorian)
+        let parts = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
         let time = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
-        let day = Calendar.current.isDate(date, inSameDayAs: now) ? "" : "\(parts.month ?? 0)/\(parts.day ?? 0) "
-        return day + time + " 重置"
+        let prefix = calendar.isDate(date, inSameDayAs: day) ? "" : "\(parts.month ?? 0)/\(parts.day ?? 0) "
+        return prefix + time
     }
-    private var help: String {
+
+    private func help(_ windows: [Reading], updated: String) -> String {
         var notes = [AgentInfo.name(id) + " · 查看所有额度  ⇧⌘U"]
-        if let text = snapshot?.message { notes.append(text) }
-        if snapshot?.stale(at: now) == true, snapshot?.windows.isEmpty == false { notes.append("上次数据") }
-        for row in snapshot?.windows ?? [] where !row.expired(at: now) {
-            let value = row.percent.map { "余 " + $0 } ?? row.detail ?? "未提供"
-            notes.append(row.label + "  " + value + (id == "deepseek" ? "" : "  " + reset(row)))
+        if busy || snapshot?.isLive != true || windows.isEmpty { notes.append(state) }
+        if let text = snapshot?.message?.trimmed, !text.isEmpty { notes.append(text) }
+        if !windows.isEmpty { notes.append(updated) }
+        for row in windows {
+            let value = row.amount ?? "未提供额度"
+            notes.append(row.label + "  " + value + (id == "deepseek" ? "" : "  " + row.reset))
         }
         return notes.joined(separator: "\n")
     }
-    private var balance: String {
-        guard let current else { return state }
-        if id == "deepseek", let amount = current.detail {
-            return (snapshot?.stale(at: now) == true ? "上次 " : "") + amount
-        }
-        guard let percent = current.percent else {
-            return current.detail?.hasPrefix("剩余 ") == true ? (current.detail ?? "") : "未提供"
-        }
-        return (snapshot?.stale(at: now) == true ? "上次 " : "余 ") + percent
-    }
-    private var detail: String {
+
+    private func detail(_ current: Reading?, windows: [Reading], updated: String) -> String {
+        if busy { return "正在更新额度" }
         if let current {
+            if stale {
+                return snapshot?.isLive == true ? updated : state + " · " + updated
+            }
             if id == "deepseek" {
-                if let other = snapshot?.windows.dropFirst().first, let amount = other.detail {
+                if let other = windows.first(where: { $0.label != current.label }), let amount = other.amount {
                     return other.label + " " + amount
                 }
                 return current.label + "余额"
             }
             let window = current.label.replacingOccurrences(of: "Gemini · ", with: "")
-            return window + " · " + reset(current)
+            return window + " · " + current.reset
         }
         switch snapshot?.status {
         case "login", "missing": return id == "deepseek" ? "检查 API Key" : "检查账号与 CLI"
-        case "unsupported": return "检查 CLI 版本"
-        case "ok": return "等待新额度"
-        default: return busy ? "正在更新额度" : "查看额度详情"
+        case "unsupported": return "平台未提供额度"
+        case "ok": return snapshot?.windows.isEmpty == false ? "已过重置时间" : "查看额度详情"
+        default: return "查看额度详情"
         }
     }
-    private var value: some View {
-        Text(balance).monospacedDigit().fontWeight(.semibold)
-            .foregroundStyle(
-                snapshot?.stale(at: now) != false
-                    ? Ink.muted : (current?.remaining ?? 100) <= 10 ? Ink.amber : Ink.green)
+
+    private func color(_ current: Reading?) -> Color {
+        guard !stale, let current else { return Ink.muted }
+        guard let remaining = current.remaining else { return current.amount == nil ? Ink.muted : Ink.text }
+        if remaining < 10 { return Ink.red }
+        return remaining < 25 ? Ink.amber : Ink.green
     }
+
     var body: some View {
-        let logo = AgentLogo(id: id, size: 18, gemini: current?.label.hasPrefix("Gemini · ") == true)
-        HStack(spacing: 7) {
-            logo
-            ViewThatFits(in: .horizontal) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(logo.name).fontWeight(.medium)
+        let windows = active.map(reading)
+        let current = windows.first { $0.amount != nil } ?? windows.first
+        let updated = timestamp(snapshot?.checkedAt).map { (stale ? "上次数据 " : "更新于 ") + $0 } ?? "更新时间未提供"
+        let amount = (current?.amount).map { (stale ? "上次 " : "") + $0 }
+        let balance = amount ?? (current == nil || busy || snapshot?.isLive != true ? state : "未提供")
+        let logo = AgentLogo(id: id, size: compact ? 15 : 17, gemini: current?.label.hasPrefix("Gemini · ") == true)
+        let information = help(windows, updated: updated)
+        let value = Text(balance).fontWeight(.semibold).foregroundStyle(color(current))
+        let name = Text(logo.name).fontWeight(.medium)
+
+        VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        logo
+                        name
                         value
                     }
-                    Text(detail).font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.muted)
+                    HStack(spacing: 4) {
+                        name
+                        value
+                    }
+                    HStack(spacing: 3) {
+                        logo
+                        value
+                    }
+                    HStack(spacing: 5) {
+                        logo
+                        Text("查看额度").foregroundStyle(Ink.muted)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(logo.name).fontWeight(.medium)
-                    value
+                if busy && amount != nil { Waiting(size: 10) }
+            }
+            if !compact {
+                ViewThatFits(in: .horizontal) {
+                    Text(detail(current, windows: windows, updated: updated))
+                    if let current, !busy && !stale && id != "deepseek" {
+                        Text(current.reset)
+                    } else {
+                        Text(stale ? updated : "查看额度详情")
+                    }
                 }
-            }.font(.system(size: 12)).lineLimit(1).minimumScaleFactor(0.86)
-        }.frame(maxWidth: .infinity, alignment: .center).padding(.horizontal, 3).frame(height: 44)
-            .contentShape(Rectangle()).help(help).accessibilityElement(children: .combine)
+                .font(.system(size: 11)).foregroundStyle(Ink.muted)
+            }
+        }
+        .font(.system(size: 12)).monospacedDigit().lineLimit(1)
+        .padding(.horizontal, 3).frame(maxWidth: .infinity).frame(height: compact ? 28 : 42)
+        .contentShape(Rectangle()).help(information)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: AgentInfo.name(id) + "，" + balance))
+        .accessibilityHint(Text(verbatim: information))
     }
 }

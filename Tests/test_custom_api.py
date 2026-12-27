@@ -399,6 +399,57 @@ class CustomAPITests(unittest.TestCase):
         self.assertFalse(list(self.workspace.iterdir()))
         self.assertFalse(list(self.workspace.parent.glob("*.json")))
 
+    def test_interrupted_reply_keeps_redacted_text_without_running_tools(self):
+        key = "sk-" + self.key
+        self.profile["apiKey"] = key
+        call = dict(id="unfinished", function=dict(name="write_file", arguments='{"path":"stale","content":"bad"}'))
+        for reason, end, error in (
+            ("length", "[DONE]", "输出上限"),
+            ("tool_calls", {"error": key}, "无法解析"),
+        ):
+            with self.subTest(reason=reason):
+                self.events.clear()
+                self.replies.append(sse(
+                    chunk({"content": "小船🛶" + key[:7]}),
+                    chunk({"content": key[7:] + "task", "tool_calls": [call]}, reason),
+                    end,
+                ))
+                with self.assertRaisesRegex(PublicError, error) as failure:
+                    self.send(mode="edit")
+                text = "".join(frame.get("event", {}).get("delta", {}).get("text", "") for frame in self.events)
+                self.assertEqual(text, "小船🛶〔密钥已隐藏〕task")
+                self.assertNotIn(key, str(failure.exception) + self.public())
+                self.assertFalse(any(frame["type"] == "result" for frame in self.events))
+                self.assertFalse(list(self.workspace.iterdir()))
+                self.assertFalse(list(self.workspace.parent.glob("*.json")))
+
+    def test_tail_write_failure_preserves_original_error(self):
+        self.profile["apiKey"] = "sk-" + self.key
+
+        def reject_tail(frame):
+            if frame.get("event", {}).get("delta", {}).get("text") == "sk":
+                raise RuntimeError("写入失败")
+
+        self.replies.extend(sse(chunk({"content": "task"}, reason)) for reason in ("length", "stop"))
+        with self.assertRaisesRegex(PublicError, "输出上限"):
+            self.send(on_frame=reject_tail)
+        with self.assertRaisesRegex(RuntimeError, "写入失败"):
+            self.send(on_frame=reject_tail)
+
+    def test_failed_delta_does_not_emit_an_orphaned_tail(self):
+        self.profile["apiKey"] = "sk-" + self.key
+        self.replies.append(sse(chunk({"content": "task"}, "stop")))
+        attempted = []
+
+        def reject_delta(frame):
+            if text := frame.get("event", {}).get("delta", {}).get("text"):
+                attempted.append(text)
+                raise RuntimeError("写入失败")
+
+        with self.assertRaisesRegex(RuntimeError, "写入失败"):
+            self.send(on_frame=reject_delta)
+        self.assertEqual(attempted, ["ta"])
+
     def test_duplicate_gemini_id_and_truncated_anthropic_call_never_run(self):
         self.profile["protocol"] = "gemini"
         fn = {"name": "write_file", "id": "duplicate", "args": {"path": "sample", "content": "unsafe"}}
@@ -590,6 +641,157 @@ class CustomAPITests(unittest.TestCase):
         self.assertEqual(len(server.records), 2)
         for _, path, headers, body in server.records:
             self.assertNotIn(str(cert), path + str(headers) + str(body))
+
+    def test_failed_read_and_success_keep_separate_diagnostics_and_usage(self):
+        import frames
+
+        self.profile["protocol"] = "anthropic"
+        (self.workspace / "present").write_text("可读内容")
+        self.replies.extend([
+            {"type": "message", "stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": name, "name": "read_file", "input": {"path": name}}
+                for name in ("missing", "present")
+            ], "usage": {"input_tokens": 11, "output_tokens": 5,
+                         "cache_read_input_tokens": 7, "cache_creation_input_tokens": 3}},
+            sse(
+                {"type": "message_start", "message": {"usage": {
+                    "input_tokens": 13, "output_tokens": 1, "cache_read_input_tokens": 8,
+                }}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "只读到一份"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}},
+                {"type": "message_stop"},
+            ),
+        ])
+        result = self.send()
+        self.assertEqual(len(self.records), 2)
+        replies = self.records[1][-1]["messages"][-1]["content"]
+        self.assertEqual([(r["tool_use_id"], r["is_error"]) for r in replies], [("missing", True), ("present", False)])
+        self.assertIn("找不到", replies[0]["content"])
+        self.assertEqual(replies[1]["content"], "可读内容")
+        self.assertFalse(result["is_error"])
+        self.assertEqual([f for f in self.events if f["type"] == "result"], [result])
+        turn = {"blocks": [], "_mid": "m0", "_seq": 0, "native": "", "_customAPI": True}
+        for frame in self.events:
+            frames.reduce_frame(turn, frame)
+        frames.finish_blocks(turn, True)
+        self.assertEqual([(b["body"], b["state"], b["detail"]) for b in turn["blocks"] if b["kind"] == "tool"], [
+            ("missing", "error", replies[0]["content"]), ("present", "ok", "可读内容"),
+        ])
+        # message_delta reports cumulative output for this request, not an increment.
+        self.assertEqual((turn["steps"], turn["inputTokens"], turn["outputTokens"],
+                          turn["cachedTokens"], turn["writeTokens"]), (2, 24, 9, 15, 3))
+        self.assertEqual(self.checkpoint()["answer"], "只读到一份")
+        self.assertNotIn(self.key, self.public())
+
+    def test_usage_trailer_is_counted_once_and_not_inherited_on_resume(self):
+        usage = {"choices": [], "usage": {
+            "prompt_tokens": 19, "completion_tokens": 6, "prompt_cache_hit_tokens": 12,
+        }}
+        self.replies.extend([
+            sse(chunk({"content": "第一轮"}, "stop"), usage, usage, "[DONE]"),
+            completion("本轮未报告"),
+        ])
+        first = self.send()
+        self.assertEqual(first["usage"], {
+            "input_tokens": 19, "output_tokens": 6, "cache_read_input_tokens": 12, "cache_creation_input_tokens": 0,
+        })
+        resumed = self.send("继续", native=first["session_id"])
+        self.assertEqual(resumed["usage"], {
+            "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+        })
+        self.assertEqual(self.checkpoint()["answer"], "本轮未报告")
+        self.assertEqual([f for f in self.events if f["type"] == "result"], [first, resumed])
+
+    def test_empty_and_quota_responses_have_distinct_public_errors_without_success(self):
+        hidden = "private-detail-" + self.key
+        cases = [
+            ("openai", sse(chunk({"reasoning_content": hidden}, "stop"),
+                           {"choices": [], "usage": {"completion_tokens": 5}}, "[DONE]"), "可显示"),
+            ("anthropic", {"type": "message", "content": [{"type": "thinking", "thinking": hidden}],
+                           "stop_reason": "end_turn"}, "可显示"),
+            ("gemini", {"candidates": [{"content": {"parts": [{"thought": True, "text": hidden}]},
+                                         "finishReason": "STOP"}]}, "可显示"),
+            ("openai", (429, {"error": {"code": "insufficient_quota", "message": hidden}}), "429.*额度"),
+        ]
+        for protocol, reply, diagnostic in cases:
+            with self.subTest(protocol=protocol, diagnostic=diagnostic):
+                self.profile["protocol"] = protocol
+                self.events.clear()
+                self.replies.append(reply)
+                before = len(self.records)
+                with self.assertRaisesRegex(PublicError, diagnostic) as error:
+                    self.send()
+                self.assertEqual(len(self.records), before + 1)
+                self.assertFalse(any(frame["type"] == "result" for frame in self.events))
+                self.assertFalse(list(self.workspace.parent.glob("*.json")))
+                self.assertNotIn(self.key, str(error.exception) + self.public())
+                self.assertNotIn("private-detail-", str(error.exception) + self.public())
+
+    def test_openai_optional_details_do_not_discard_text_or_valid_cache_alias(self):
+        self.profile["protocol"] = "openai"
+        for details in ("unknown", [5], {"cached_tokens": "?"}, {"cached_tokens": 3}):
+            with self.subTest(details=details):
+                self.replies.append(dict(completion("有效回复"), usage={
+                    "prompt_tokens_details": details, "prompt_cache_hit_tokens": 5,
+                    "completion_tokens": 2,
+                }))
+                usage = self.send()["usage"]
+                self.assertEqual(usage["output_tokens"], 2)
+                self.assertEqual(usage["cache_read_input_tokens"], 3 if details == {"cached_tokens": 3} else 5)
+                self.assertEqual(self.checkpoint()["answer"], "有效回复")
+
+    def test_invalid_optional_gemini_counter_preserves_reply_and_valid_sibling(self):
+        self.profile["protocol"] = "gemini"
+        for count in (None, True, -2, "unknown", 2**64):
+            with self.subTest(count=count):
+                self.replies.append({
+                    "candidates": [{"content": {"parts": [{"text": "正常回复"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"candidatesTokenCount": count, "thoughtsTokenCount": 4},
+                })
+                self.assertEqual(self.send()["usage"]["output_tokens"], 4)
+                self.assertEqual(self.checkpoint()["answer"], "正常回复")
+
+
+class CustomAPIWireEchoTests(unittest.TestCase):
+    def test_escaped_keys_never_reach_tool_handling(self):
+        from types import SimpleNamespace
+        from custom_api_wire import reply
+
+        def unexpected_ack():
+            self.fail("A rejected tool batch must not be acknowledged")
+
+        chat = SimpleNamespace(uid="t", texts={}, usage={}, acknowledge=unexpected_ack)
+        for key in ('sample"quote', r"sample\slash", "sample-plain"):
+            for field, identifier, name, arguments in (
+                ("pattern", "t", "search_files", {"pattern": "prefix-" + key}),
+                ("nested", "t", "search_files", {"items": [None, {"text": key}]}),
+                ("map key", "t", "search_files", {"items": [{key: False}]}),
+                ("id", "id-" + key, "search_files", {}),
+                ("name", "t", "fn-" + key, {}),
+            ):
+                call = dict(id=identifier, function=dict(name=name, arguments=json.dumps(arguments)))
+                block = dict(type="tool_use", id=identifier, name=name, input=arguments)
+                part = {"functionCall": dict(name=name, id=identifier, args=arguments)}
+                for protocol, packet in (
+                    ("openai", chunk({"tool_calls": [call]}, "tool_calls")),
+                    ("anthropic", dict(type="message", content=[block], stop_reason="tool_use")),
+                    ("gemini", {"candidates": [{"content": {"parts": [part]}, "finishReason": "STOP"}]}),
+                ):
+                    with self.subTest(protocol=protocol, field=field):
+                        with self.assertRaisesRegex(PublicError, "密钥") as failure:
+                            reply(dict(protocol=protocol, apiKey=key), chat, [packet])
+                        self.assertNotIn(key, str(failure.exception))
+
+    def test_json_delimiters_do_not_count_as_echoed_content(self):
+        from types import SimpleNamespace
+        from custom_api_wire import reply
+
+        chat = SimpleNamespace(uid="t", texts={}, usage={}, acknowledge=lambda: None)
+        call = dict(id="one", function=dict(name="search_files", arguments='{"pattern":"中文"}'))
+        packet = chunk({"tool_calls": [call]}, "tool_calls")
+        result = reply(dict(protocol="openai", apiKey='"'), chat, [packet])
+        self.assertEqual(json.loads(result["tool_calls"][0]["function"]["arguments"]), {"pattern": "中文"})
 
 
 if __name__ == "__main__":

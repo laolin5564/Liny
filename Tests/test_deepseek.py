@@ -350,6 +350,15 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(json.loads(prior.read_text()), row)
         self.assertNotIn("base64,", (prior.parent / (self.stage.name + ".json")).read_text())
 
+    def test_catalog_does_not_publish_a_reflected_key(self):
+        self.responses.append(Response({"data": [
+            {"id": "deepseek-flash", "name": "demo-" + self.key},
+            {"id": "deepseek-" + self.key, "name": "demo"},
+        ]}))
+        result = ds.probe(self.key)
+        self.assertNotIn(self.key, json.dumps(result))
+        self.assertEqual([model["title"] for model in result["models"]], ["deepseek-flash"])
+
     def test_catalog_prefers_flash_and_reads_per_model_efforts(self):
         self.responses.append(
             Response(
@@ -384,6 +393,25 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual((method, path, data), ("GET", "/models", None))
         self.assertEqual(headers["Authorization"], "Bearer " + self.key)
         self.assertNotIn(self.key, str(result))
+
+    def test_failed_output_is_clean_before_preview_log_and_followup(self):
+        for left, right in ((1, 10), (7_000, 7_000), (13_000, 0)):
+            with self.subTest(left=left):
+                self.outputs.clear()
+                self.stage = self.root / "Runs" / uuid.uuid4().hex
+                self.stage.mkdir(parents=True)
+                chat = ds.Chat("demo", self.outputs.append, self.stage)
+                chat.uid = "step"
+                tools = ds.Tools(self.workspace, self.stage, "ask", lambda: False)
+                call = tool(0, "read_file", path="example")
+                tag = chat._start(call)[0]
+                raw = "错误：" + "前" * left + " Authorization: Bearer " + self.key + "后" * right
+                messages = []
+                chat._result(tools, messages, call, raw, tag)
+                self.assertNotIn(self.key, json.dumps([self.outputs, messages]))
+                self.assertEqual(self.rendered()[0]["state"], "error")
+                for entry in (self.stage / "ToolOutput").glob("*.txt"):
+                    self.assertNotIn(self.key, entry.read_text())
 
     def test_currency_amounts_not_percentages(self):
         self.responses.append(

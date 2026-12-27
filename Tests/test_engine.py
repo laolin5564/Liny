@@ -6,6 +6,7 @@ Run with `python3 -m unittest discover -s Tests -p 'test_engine*.py'`.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import threading
 import unittest
@@ -295,6 +296,84 @@ class EngineTest(unittest.TestCase):
     def record(self, jid):
         return self.store / "Runs" / jid / "turn.json"
 
+    def test_waiting_lead_rechecks_review_after_author_clarifies(self):
+        group = uid()
+        author = self.make(groupID=group, teamFlow="review", teamInputs=[], phase="done")
+        reviewer = self.make(
+            sid=uid(), groupID=group, teamFlow="review", teamInputs=[author["jid"]],
+            phase="run", _teamBrief="复核初稿",
+        )
+        lead = self.make(
+            sid=uid(), groupID=group, teamFlow="review", phase="waiting",
+            teamInputs=[author["jid"], reviewer["jid"]],
+        )
+        self.client.turns.update({row["jid"]: row for row in (author, reviewer, lead)})
+
+        def finish_during_wait(settled):
+            self.assertFalse(settled())
+            reply = dict(author, jid=uid(), questionSource=author["jid"])
+            author["responseJID"] = reply["jid"]
+            self.client.turns[reply["jid"]] = reply
+            reviewer["phase"] = "done"
+            self.assertTrue(settled())
+            return True
+
+        with patch.object(self.client.team_changed, "wait_for", side_effect=finish_during_wait):
+            with self.assertRaisesRegex(ValueError, "接力顺序不匹配"):
+                self.client.prepare_team(lead)
+        self.assertNotIn("_teamBrief", lead)
+        self.assertEqual(reviewer["teamInputs"], [author["jid"]])
+
+    def test_receive_reuses_the_job_transport_after_default_target_changes(self):
+        t = engine.new_turn(self.make(mode="edit"), self.store)
+        t.update(_step="receive", phase="receive", _attempted=True, _claudeTarget="old")
+        job = self.record(t["jid"]).parent
+        job.mkdir()
+        receivers = []
+
+        def connect(target):
+            self.assertEqual(target, "old")
+            remote = FakeMini()
+
+            def receive(jid, dest):
+                self.assertEqual(jid, t["jid"])
+                receivers.append(remote)
+                if len(receivers) == 1:
+                    raise remote.Offline("传输中断")
+                (job / "stop").touch()
+
+            remote.download = receive
+            return remote
+
+        self.mini.for_target = connect
+        with patch.object(self.client, "discard_transient"):
+            self.client._run(t, None)
+        self.assertEqual(t["phase"], "cancelled")
+        self.assertEqual(len(receivers), 2)
+        self.assertIs(receivers[0], receivers[1])
+
+    def test_idle_poll_backoff_resets_after_init_without_restarting_the_job(self):
+        msg = self.make()
+        jid = msg["jid"]
+        self.mini.frames[jid].extend(
+            [("running", 0, [])] * 5
+            + [("running", 37, [init(self.sid)]), ("running", 37, [])]
+            + [("running", 91, [result(self.sid)]), ("ok", 91, [])]
+        )
+        waits = []
+        with patch.object(self.client, "pause", lambda target, delay: waits.append((target, delay))):
+            self.send(msg)
+            turn = self.finished(jid)
+        self.assertEqual(self.mini.attempts, [jid])
+        self.assertEqual(self.mini.polls[jid], [0] * 6 + [37, 37, 91])
+        self.assertEqual([key for key, _ in waits], [jid] * 8)
+        delays = [duration for _, duration in waits]
+        self.assertEqual(delays[:5], sorted(delays[:5]))
+        self.assertEqual(delays[3:5], [0.67, 0.67])
+        self.assertLess(max(delays[5:7]), 0.22)
+        self.assertEqual(delays[-1], 0.22)
+        self.assertEqual([b["body"] for b in turn["blocks"]], ["已完成"])
+
     def test_retry_upload_ack_and_poll_from_saved_offset_without_double_send(self):
         msg = self.make(model="opus[1m]", effort="high")
         jid = msg["jid"]
@@ -545,6 +624,51 @@ class EngineTest(unittest.TestCase):
         self.finished(second)
         self.assertTrue(self.mini.jobs[second]["options"]["resume"])
 
+    def test_stop_drains_failed_stream_across_disconnect_before_cleanup(self):
+        for state in ("network_error", "interrupted"):
+            with self.subTest(state=state):
+                sid = uid()
+                msg = self.make(sid=sid)
+                jid = msg["jid"]
+                self.mini.hold_from[jid] = 0
+                self.mini.cancel_result[jid] = state
+                self.send(msg)
+                self.client.event(jid, "run")
+                delta = stream("content_block_delta", index=0, delta=dict(type="text_delta", text="尾部正文"))
+                failed = dict(type="result", subtype="error", result="合成故障", usage=dict(output_tokens=37))
+                self.mini.frames[jid].extend([
+                    ("running", 81, [init(sid)]),
+                    self.mini.Offline("排空期间断线"),
+                    ("running", 129, [delta]),
+                    (state, 212, [failed]),
+                ])
+                self.command("cancel", jid)
+                self.finished(jid, "cancelled")
+                saved = json.loads(self.record(jid).read_text())
+                self.assertEqual(self.mini.polls[jid][-4:], [0, 81, 81, 129])
+                self.assertEqual(self.mini.cancellations.count(jid), 1)
+                self.assertEqual(self.mini.attempts.count(jid), 1)
+                self.assertEqual(self.mini.cleanups.count(jid), 1)
+                self.assertEqual(saved["_offset"], 212)
+                self.assertEqual(saved["native"], str(uuid.UUID(hex=sid)))
+                self.assertEqual(saved["outputTokens"], 37)
+                self.assertEqual([item["body"] for item in saved["blocks"]], ["尾部正文"])
+
+    def test_stop_does_not_poll_a_missing_or_unstarted_job(self):
+        for state in ("missing", "prepared"):
+            with self.subTest(state=state):
+                t = engine.new_turn(self.make(sid=uid()), self.store)
+                jid = t["jid"]
+                self.mini.cancel_result[jid] = state
+                t.update(_step="upload", phase="upload", _attempted=True)
+                self.record(jid).parent.mkdir()
+                (self.record(jid).parent / "stop").touch()
+                self.client._run(t, None)
+                self.client.idle()
+                self.assertEqual(json.loads(self.record(jid).read_text())["phase"], "cancelled")
+                self.assertEqual(self.mini.polls[jid], [])
+                self.assertNotIn(jid, self.mini.attempts)
+
     def test_remote_completion_beats_cancellation(self):
         msg = self.make()
         jid = msg["jid"]
@@ -768,6 +892,29 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.mini.attempts, [next_job])
         self.assertFalse(self.mini.jobs[next_job]["options"]["resume"])
 
+    def test_deleted_running_stage_does_not_strand_or_replay_queued_turns(self):
+        with block_call(self.mini, "poll") as polling:
+            first = self.send(self.make())
+            self.assertTrue(polling.wait(5))
+            second = self.send(self.make())
+            third = self.send(self.make())
+            shutil.rmtree(self.record(first).parent)
+
+        self.client.idle(allow_problem=True)
+        self.assertNotIn(self.sid, self.client.active)
+        self.assertFalse(self.client.queues[self.sid])
+        self.assertEqual(self.client.phases(first)[-1], "error")
+        self.assertFalse(self.record(first).parent.exists())
+        self.assertEqual(
+            [e.get("jid") for e in self.client.history if e["kind"] == "problem"],
+            [first],
+        )
+        self.assertEqual(self.mini.attempts, [first, second, third])
+        self.restart()
+        self.finished(second)
+        self.finished(third)
+        self.assertEqual(self.mini.attempts, [first, second, third])
+
     def test_bad_record_is_quarantined_without_losing_good_history(self):
         jid = self.send(self.make())
         self.finished(jid)
@@ -971,6 +1118,23 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((self.project / "one.txt").read_text(), "original\n")
         self.assertEqual(self.mini.attempts, [jid])
 
+    def test_codex_speed_is_an_optional_strict_boolean_for_codex_only(self):
+        msg = self.make(provider="codex")
+        self.assertNotIn("codexFast", engine.new_turn(msg, self.store))
+        for fast in (True, False):
+            turn = engine.new_turn(dict(msg, codexFast=fast), self.store)
+            self.assertIs(turn["codexFast"], fast)
+        for bad in (0, 1, "false", None, [], {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "快速模式"):
+                engine.new_turn(dict(msg, codexFast=bad), self.store)
+        for key in ("members", "agentPresets"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "快速模式"):
+                engine.new_turn(msg | {key: [dict(provider="codex", codexFast="true")]}, self.store)
+        other = dict(provider="agy", codexFast=True)
+        turn = engine.new_turn(self.make(**other, members=[other], agentPresets=[other]), self.store)
+        for scope in (turn, turn["_members"][0], turn["_presets"][0]):
+            self.assertNotIn("codexFast", scope)
+
     def test_validate_project_mode_id_and_single_project_session(self):
         for changes in (
             {"jid": "../bad"},
@@ -995,6 +1159,109 @@ class EngineTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.send(self.make(project=str(elsewhere)))
         self.assertEqual(self.mini.attempts, [jid])
+
+    def test_two_targets_keep_commands_and_cancellation_on_original_host(self):
+        left, right = FakeMini(), FakeMini()
+        left.target, right.target = "alpha", "beta"
+        self.mini.for_target = {host.target: host for host in (left, right)}.__getitem__
+
+        def select(host):
+            self.client.configure_agents(
+                dict(enabled=["claude"], claudeTarget=host.target)
+            )
+
+        first, second = self.make(mode="agent"), self.make(mode="agent", sid=uid())
+        a, b = first["jid"], second["jid"]
+        # Both hosts use the same tool ID. Only beta gets a tool result.
+        pending, _ = bash_frames("echo alpha", "")
+        command, reply = bash_frames("echo beta", "仅乙收到")
+        left.frames[a].append(("running", 170, [init(first["sid"]), pending]))
+        left.hold_from[a] = 170
+        left.cancel_failures[a].append(left.Offline("cancel offline"))
+        right.frames[b].extend(
+            [
+                ("running", 321, [init(second["sid"]), command]),
+                right.Offline("before reply"),
+                ("running", 702, [reply]),
+                right.Offline("after reply"),
+                ("ok", 791, [result(second["sid"], "乙完成")]),
+            ]
+        )
+        right.hold_from[b] = 321
+
+        for host, msg in ((left, first), (right, second)):
+            select(host)
+            self.send(msg)
+            self.client.event(msg["jid"], "run", lambda t: bool(t["blocks"]))
+        self.command("cancel", a)  # beta is selected while stopping alpha.
+        self.client.event(a, "cancelled")
+        select(left)  # beta must still poll, receive and clean up on beta.
+        right.hold_from.pop(b)
+
+        stopped = self.finished(a, "cancelled")
+        done = self.finished(b)
+        for host, jid in ((left, a), (right, b)):
+            self.assertEqual(host.attempts, [jid])
+            self.assertEqual(list(host.polls), [jid])
+            self.assertEqual(host.cleanups, [jid])
+        self.assertEqual(left.cancellations, [a, a])
+        self.assertEqual(right.cancellations, [])
+        self.assertEqual(left.downloads, [])
+        self.assertEqual(right.downloads, [b])
+        self.assertEqual(right.polls[b][-4:], [321, 321, 702, 702])
+        self.assertEqual((stopped["_offset"], done["_offset"]), (170, 791))
+        self.assertEqual(self.client.phases(b).count("offline"), 2)
+        self.assertEqual(
+            [(x["body"], x["state"], x["detail"]) for x in stopped["blocks"]],
+            [("echo alpha", "stopped", "")],
+        )
+        self.assertEqual([x["body"] for x in done["blocks"]], ["echo beta", "乙完成"])
+        self.assertEqual(done["blocks"][0]["detail"], "仅乙收到")
+
+    def test_upgrade_legacy_journals_replays_before_ready_and_only_polls_original_job(self):
+        # Hand-written old records, with neither provider nor team/target metadata.
+        # The accepted job already exists remotely. No send command is needed.
+        old, jid = uid(), uid()
+        native = str(uuid.UUID(hex=self.sid))
+
+        def checkpoint(job, started, text, done):
+            path = self.record(job)
+            path.parent.mkdir()
+            row = dict(
+                jid=job, sid=self.sid, project=str(self.project), mode="ask",
+                prompt="已完成的旧问题" if done else "老任务", model="sonnet", effort="high",
+                auto=False, attachments=[], started=started, accepted=started + 1,
+                ended=started + 2 if done else 0, phase="done" if done else "run",
+                error="", liveModel="claude-test", native=native, files=[], conflicts=[],
+                written=[], merge="none", mergeError="", branch="", fileCount=0, byteCount=0,
+                inputTokens=0, outputTokens=0, cachedTokens=0, writeTokens=0, duration=0, steps=0,
+                blocks=[dict(id="m/0", kind="text", body=text, name="", state="ok", detail="")],
+                _mid="m", _seq=1, _attempted=True, _initialized=True, _result=done,
+                _step="done" if done else "poll", _offset=409, _batches={},
+            )
+            path.write_text(json.dumps(row, ensure_ascii=False))
+
+        checkpoint(jid, 33, "接上", False)
+        checkpoint(old, 11, "往期正文", True)
+        self.mini.frames[jid].append(("ok", 850, [
+            stream("content_block_delta", index=0, delta={"type": "text_delta", "text": "原文"}),
+            result(self.sid, "接上原文"),
+        ]))
+        for phase in ("run", "done"):
+            self.restart()
+            turn = self.finished(jid)
+            events = self.client.history
+            ready = next(i for i, event in enumerate(events) if event["kind"] == "ready")
+            replay = [event["turn"] for event in events[:ready] if event["kind"] == "turn"]
+            self.assertEqual([(row["jid"], row["phase"]) for row in replay], [(old, "done"), (jid, phase)])
+            self.assertEqual(replay[0]["blocks"][0]["body"], "往期正文")
+            self.assertEqual([b["body"] for b in turn["blocks"]], ["接上原文"])
+            self.assertEqual((turn["provider"], turn["native"], turn["started"], turn["accepted"]),
+                             ("claude", native, 33, 34))
+            self.assertEqual(set(self.client.turns), {old, jid})
+            self.assertEqual(json.loads(self.record(jid).read_text())["_offset"], 850)
+            self.assertEqual(self.mini.polls, {jid: [409]})
+            self.assertEqual(self.mini.attempts, [])
 
 
 if __name__ == "__main__":

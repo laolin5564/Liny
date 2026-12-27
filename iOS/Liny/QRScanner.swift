@@ -37,20 +37,21 @@ struct QRScanner: View {
                 }
             }
         }
-        .onAppear { camera.start(onCode: onCode) }
-        .onDisappear { camera.stop() }
-        .onChange(of: scenePhase) { _, newPhase in
-            switch newPhase {
-            case .active: camera.start(onCode: onCode)
-            case .background: camera.stop()
-            default: break
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
+            if newPhase == .active {
+                camera.start(onCode: onCode)
+            } else {
+                camera.stop()
             }
         }
+        .onDisappear { camera.stop() }
     }
 
     @ViewBuilder
     private var content: some View {
         switch camera.phase {
+        case .authorizing:
+            progress("请允许 Liny 使用相机扫码")
         case .preparing:
             progress("正在启动相机…")
         case .scanning:
@@ -64,13 +65,17 @@ struct QRScanner: View {
             message(
                 "相机已暂停",
                 systemImage: "pause.circle",
-                detail: "相机可能正被其他应用使用，恢复后会自动继续。你也可以返回上一页粘贴配对链接。"
-            )
+                detail: "相机恢复后会自动继续。也可以返回上一页粘贴连接地址或配对链接。",
+                actionTitle: "重新启动相机"
+            ) {
+                camera.stop()
+                camera.start(onCode: onCode)
+            }
         case .denied:
             message(
                 "没有相机权限",
                 systemImage: "lock.slash",
-                detail: "请在系统设置中允许 Liny 使用相机，或返回上一页粘贴配对链接。",
+                detail: "在「设置」中打开 Liny 的「相机」权限，返回后会自动扫码。也可以返回上一页手动粘贴。",
                 actionTitle: "打开设置"
             ) {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -81,19 +86,19 @@ struct QRScanner: View {
             message(
                 "相机使用受限",
                 systemImage: "lock.slash",
-                detail: "此设备的限制策略不允许使用相机，请返回上一页粘贴配对链接。"
+                detail: "此设备不允许使用相机，请返回上一页手动粘贴。"
             )
         case .unavailable:
             message(
                 "相机不可用",
                 systemImage: "camera.badge.ellipsis",
-                detail: "未找到可用于扫码的相机，请返回上一页粘贴配对链接。"
+                detail: "未找到可用于扫码的相机，请返回上一页手动粘贴。"
             )
         case .failed:
             message(
                 "相机启动失败",
                 systemImage: "exclamationmark.triangle",
-                detail: "请重试，或返回上一页粘贴配对链接。",
+                detail: "请重试，或返回上一页手动粘贴。",
                 actionTitle: "重试"
             ) {
                 camera.start(onCode: onCode)
@@ -225,7 +230,7 @@ private final class QRCameraController: NSObject, ObservableObject,
 {
 
     enum Phase {
-        case preparing, scanning, finished, interrupted
+        case authorizing, preparing, scanning, finished, interrupted
         case denied, restricted, unavailable, failed
     }
 
@@ -235,16 +240,12 @@ private final class QRCameraController: NSObject, ObservableObject,
 
     private let sessionQueue = DispatchQueue(label: "liny.qr-scanner.session", qos: .userInitiated)
     private var observers: [NSObjectProtocol] = []
+    private var activeOutput: AVCaptureMetadataOutput?
     private var onCode: ((String) -> Void)?
     private var isActive = false
     private var hasDelivered = false
     /// 每次启停递增，用于丢弃已过期的异步结果。
     private var generation = 0
-
-    override init() {
-        super.init()
-        observeSession()
-    }
 
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -258,22 +259,26 @@ private final class QRCameraController: NSObject, ObservableObject,
         self.onCode = onCode
         phase = .preparing
 
-        guard AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil else {
-            finish(with: .unavailable)
-            return
-        }
         let current = generation
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             startSession(generation: current)
         case .notDetermined:
+            guard AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil else {
+                finish(with: .unavailable)
+                return
+            }
+            phase = .authorizing
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self, self.isActive, self.generation == current else { return }
                     if granted {
+                        self.phase = .preparing
                         self.startSession(generation: current)
                     } else {
-                        self.finish(with: .denied)
+                        self.finish(
+                            with: AVCaptureDevice.authorizationStatus(for: .video) == .restricted
+                                ? .restricted : .denied)
                     }
                 }
             }
@@ -298,6 +303,7 @@ private final class QRCameraController: NSObject, ObservableObject,
         isActive = false
         generation += 1
         onCode = nil
+        activeOutput = nil
         if phase != newPhase { phase = newPhase }
 
         guard wasActive else { return }
@@ -307,12 +313,17 @@ private final class QRCameraController: NSObject, ObservableObject,
 
     private func startSession(generation current: Int) {
         sessionQueue.async {
-            let result = self.configureAndRun()
+            let output = AVCaptureMetadataOutput()
+            self.observeSession(generation: current)
+            let result = self.configureAndRun(output)
             DispatchQueue.main.async {
-                guard self.isActive, self.generation == current else { return }
+                guard self.isActive, self.generation == current, self.phase == .preparing else { return }
                 switch result {
-                case .scanning, .interrupted:
-                    self.phase = result
+                case .scanning:
+                    self.activeOutput = output
+                    self.phase = .scanning
+                case .interrupted:
+                    self.phase = .interrupted
                 default:
                     self.finish(with: result)
                 }
@@ -322,15 +333,15 @@ private final class QRCameraController: NSObject, ObservableObject,
 
     // MARK: 仅在 sessionQueue 上调用
 
-    private func configureAndRun() -> Phase {
-        if let failure = configure() { return failure }
+    private func configureAndRun(_ output: AVCaptureMetadataOutput) -> Phase {
+        if let failure = configure(output) { return failure }
         session.startRunning()
         if session.isRunning { return .scanning }
         return session.isInterrupted ? .interrupted : .failed
     }
 
     /// 返回 nil 表示配置成功。
-    private func configure() -> Phase? {
+    private func configure(_ output: AVCaptureMetadataOutput) -> Phase? {
         guard
             let device = AVCaptureDevice.default(
                 .builtInWideAngleCamera, for: .video, position: .back
@@ -344,7 +355,6 @@ private final class QRCameraController: NSObject, ObservableObject,
         guard session.canAddInput(input) else { return .failed }
         session.addInput(input)
 
-        let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else { return .failed }
         session.addOutput(output)
 
@@ -355,6 +365,8 @@ private final class QRCameraController: NSObject, ObservableObject,
     }
 
     private func releaseSession() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
         if session.isRunning || session.isInterrupted { session.stopRunning() }
         session.beginConfiguration()
         session.outputs.forEach(session.removeOutput)
@@ -369,12 +381,13 @@ private final class QRCameraController: NSObject, ObservableObject,
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard isActive, !hasDelivered, let onCode else { return }
+        // 暂停前已排入主队列的旧帧，不能作为重启后的扫码结果。
+        guard isActive, phase == .scanning, output === activeOutput, !hasDelivered, let onCode else { return }
         let raw = metadataObjects.lazy
             .compactMap { $0 as? AVMetadataMachineReadableCodeObject }
             .filter { $0.type == .qr }
             .compactMap(\.stringValue)
-            .first { !$0.isEmpty }
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard let raw else { return }
 
         hasDelivered = true
@@ -382,23 +395,25 @@ private final class QRCameraController: NSObject, ObservableObject,
         onCode(raw)
     }
 
-    private func observeSession() {
-        observe(AVCaptureSession.wasInterruptedNotification) { controller in
+    // 观察者随会话在 sessionQueue 注册和移除，回调仍在主线程处理。
+    private func observeSession(generation current: Int) {
+        observe(AVCaptureSession.wasInterruptedNotification, generation: current) { controller in
             controller.phase = .interrupted
         }
-        observe(AVCaptureSession.interruptionEndedNotification) { controller in
+        observe(AVCaptureSession.interruptionEndedNotification, generation: current) { controller in
             // 重新走一遍启动流程，以实际运行状态为准。
             guard let onCode = controller.onCode else { return }
             controller.finish(with: .preparing)
             controller.start(onCode: onCode)
         }
-        observe(AVCaptureSession.runtimeErrorNotification) { controller in
+        observe(AVCaptureSession.runtimeErrorNotification, generation: current) { controller in
             controller.finish(with: .failed)
         }
     }
 
     private func observe(
         _ name: Notification.Name,
+        generation current: Int,
         handler: @escaping (QRCameraController) -> Void
     ) {
         // 始终异步派发，不让会话队列等待主线程。
@@ -406,7 +421,7 @@ private final class QRCameraController: NSObject, ObservableObject,
             forName: name, object: session, queue: nil
         ) { [weak self] _ in
             DispatchQueue.main.async {
-                guard let self, self.isActive else { return }
+                guard let self, self.isActive, self.generation == current else { return }
                 handler(self)
             }
         }

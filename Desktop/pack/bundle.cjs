@@ -14,7 +14,8 @@ const dest = path.resolve('../.build/desktop/app');
 fs.rmSync(dest, {recursive: true, force: true});
 fs.mkdirSync(path.join(dest, 'renderer'), {recursive: true});
 const main = esbuild.buildSync({
-  entryPoints: ['main.cjs'], outfile: path.join(dest, 'main.cjs'), platform: 'node',
+  entryPoints: {main:'main.cjs','line-diff':'lib/line-diff.cjs'}, outdir:dest,
+  outExtension:{'.js':'.cjs'}, platform:'node',
   bundle: true, target: 'node22', format: 'cjs', external: ['electron'], legalComments: 'inline', metafile: true
 });
 const {name, productName, version, description, author, license} = require('../package.json');

@@ -27,7 +27,7 @@
 
 **Liny 是一个开源的多模型编程客户端。** 在 Mac、Windows 或 Linux 上打开一个文件夹，就能问代码、改文件、跑命令。手机连上电脑，可以接着聊、看差异、合并或撤回。局域网里用一台电脑就能开始，无需 NAS。
 
-[macOS][mac]　·　[Windows](#下载安装)　·　[Ubuntu / Linux](#下载安装)　·　[Android][apk]　·　[iPhone](#下载安装)　·　[版本 2.1.0][release]　·　[MIT](LICENSE)
+[macOS][mac]　·　[Windows](#下载安装)　·　[Ubuntu / Linux](#下载安装)　·　[Android][apk]　·　[iPhone](#下载安装)　·　[版本 2.1.1][release]　·　[MIT](LICENSE)
 
 ## 一条需求，三种做法
 
@@ -203,7 +203,7 @@ Mac 按 **⌥⌘A**，Windows / Linux 按 **Ctrl + ,**。选一个你已有的�
 
 先装桌面版。常见的 Intel 和 AMD 电脑选 x64，ARM 电脑选 ARM64。手机连接运行中的电脑，局域网里无需 NAS 或域名。
 
-| 平台 | 下载 2.1.0 | 安装说明 |
+| 平台 | 下载 2.1.1 | 安装说明 |
 | --- | --- | --- |
 | **macOS** | [Apple Silicon][mac] | macOS 14+，社区版临时签名，未公证。[旧版升级](docs/Portable-2.1.md#从旧版升级) |
 | **Windows** | [x64][win-x] · [ARM64][win-a] | 免安装版下载 [x64][zip-x] 或 [ARM64][zip-a]，整包解压 |
@@ -212,7 +212,7 @@ Mac 按 **⌥⌘A**，Windows / Linux 按 **Ctrl + ,**。选一个你已有的�
 | **Android** | [APK][apk] | 8.0+，测试签名。[安装与配对](Android/README.md) |
 | **iPhone** | [未签名 IPA][ipa] | iOS 17+，需要自行签名。也可用 [Xcode 部署](iOS/README.md) |
 
-Windows 包未签名。两种架构的安装和卸载已在 Wine 验证，原生 Windows 界面仍待真机验证。手机端使用模拟器和实际连接代码测试。详见[各平台验证记录](docs/Verification-2.1.md)。
+Windows 包未签名。查看[本次发布说明][release]或[2.1.0 验证记录](docs/Verification-2.1.md)。
 
 [全部下载与版本说明][release]　·　[原始附件校验值][sums]　·　[导览包校验值](docs/Verification-2.1.md#离线图文导览)　·　[源码包][src]　·　[MIT 许可证](LICENSE)
 
@@ -252,7 +252,7 @@ node examples/demo.mjs
 ## 代码和密钥放在哪里
 
 - 所选服务可能收到消息、可见历史、附件和工具结果。远程 Claude 会收到发往指定 Mac 的工作副本。各台电脑的资料库相互独立。
-- Mac 的 API 密钥存在钥匙串。Windows 和 Linux 优先使用系统加密存储。Linux 缺少可用的系统密钥库时，界面会提示并将密钥明文保存在仅当前用户可读写的文件中。[凭据说明](Desktop/README.md#连接手机和保存资料)
+- Mac 内置 DeepSeek 的密钥以明文保存在仅当前用户可读写的本机文件中。升级后可在「模型与智能体」中点「从钥匙串迁移」。自定义 API 的密钥仍使用钥匙串。Windows 和 Linux 优先使用系统加密存储。Linux 缺少可用的系统密钥库时，界面会提示并将密钥明文保存在仅当前用户可读写的文件中。[凭据说明](Desktop/README.md#连接手机和保存资料)
 - Android 通过系统 Keystore 管理加密密钥，设备凭据、草稿和待重试请求加密存放在应用私有目录。[手机端存储说明](Android/README.md)
 
 ## 从源码运行
@@ -308,19 +308,19 @@ npm start
 Liny 使用 [MIT 许可证](LICENSE)。第三方运行时、客户端、模型服务与商标遵循各自的条款。
 
 [guide]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip
-[release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.0
-[mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-macOS-arm64.zip
-[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-setup.exe
-[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-arm64-setup.exe
-[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-x64-portable.zip
-[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Windows-arm64-portable.zip
-[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/liny_2.1.0_amd64.deb
-[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/liny_2.1.0_arm64.deb
-[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Linux-x64.tar.gz
-[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Linux-arm64.tar.gz
-[apk]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-Android-2.1.0-1-test.apk
-[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-iPhone-2.1.0-8-unsigned.ipa
-[relay]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Relay.zip
-[demo]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Demo.zip
-[sums]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/SHA256SUMS
-[src]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-source.zip
+[release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.1
+[mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-macOS-arm64.zip
+[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-x64-setup.exe
+[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-arm64-setup.exe
+[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-x64-portable.zip
+[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-arm64-portable.zip
+[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/liny_2.1.1_amd64.deb
+[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/liny_2.1.1_arm64.deb
+[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Linux-x64.tar.gz
+[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Linux-arm64.tar.gz
+[apk]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-Android-2.1.1-2-test.apk
+[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-iPhone-2.1.1-10-unsigned.ipa
+[relay]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Relay.zip
+[demo]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Demo.zip
+[sums]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/SHA256SUMS
+[src]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-source.zip

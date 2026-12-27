@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/liny-ios-peer.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 swiftc -swift-version 5 -warnings-as-errors -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
-  iOS/Liny/{LinkClient,Models,ProjectIndex,TeamOverview,DeviceVault,PhoneStore}.swift \
+  iOS/Liny/{LinkClient,Models,TurnTimeline,ProjectIndex,TeamOverview,DeviceVault,PhoneDrafts,PhoneImageDraft,TaskDelivery,PhoneStore}.swift \
   Client/PhoneWire.swift Desktop/test/ios-peer.swift -o "$tmp/peer"
 
 node - "$tmp/peer" <<'NODE'

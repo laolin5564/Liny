@@ -12,7 +12,7 @@ private func botSummary(_ target: Target, _ provider: Provider?) -> String {
     let mode = ["agent": "开发", "edit": "编辑", "ask": "问答"][target.mode] ?? target.mode
     let merge = target.mode == "ask" ? "" : target.auto == true ? "自动合并" : "手动合并"
     return [
-        provider?.title ?? target.provider, model?.title ?? target.model,
+        provider?.title ?? target.provider, model?.displayName ?? target.model,
         target.effort.isEmpty ? "" : strength(target.effort), mode, merge,
     ].filter { !$0.isEmpty }.joined(separator: " · ")
 }
@@ -80,7 +80,7 @@ extension Catalog {
                 let target = members[index]
                 let agent = providers.first { $0.id == target.provider }
                 let model = target.model.isEmpty ? agent?.defaultModel ?? "" : target.model
-                let title = agent?.models.first { $0.id == model }?.title ?? model
+                let title = agent?.models.first { $0.id == model }?.displayName ?? model
                 labels[index] = name + " \(number + 1)" + (title.isEmpty ? "" : " · " + title)
             }
         }
@@ -229,17 +229,22 @@ struct TargetOptions: View {
                 }
                 .accessibilityIdentifier("mode." + target.id)
             } else if let bot = catalog.bots.first(where: { $0.id == target.botID }) {
-                let settings = usesAssignment ? target : bot.target
                 VStack(alignment: .leading, spacing: 5) {
                     Label(bot.name, systemImage: "person.crop.square")
-                    Text(botSummary(settings, catalog.providers.first { $0.id == settings.provider }))
+                    Text(botSummary(target, provider))
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 if !usesAssignment && bot.target != target.configuration {
+                    let next = catalog.providers.first { $0.id == bot.provider }
+                    Text("电脑端新配置 · " + botSummary(bot.target, next))
+                        .font(.subheadline).foregroundStyle(.secondary)
                     Button("使用电脑上更新后的配置") {
-                        var updated = bot.target
-                        updated.assignment = target.assignment
-                        updated.slotID = target.slotID
+                        var updated = target
+                        updated.provider = bot.provider
+                        updated.model = bot.model
+                        updated.effort = bot.effort
+                        updated.mode = bot.mode
+                        updated.auto = bot.auto
                         target = updated
                     }
                 }
@@ -274,51 +279,95 @@ extension Catalog {
     }
 }
 
+extension ModelOption {
+    fileprivate var displayName: String { title.isEmpty ? id : title }
+}
+
 struct ModelSettings: View {
     let provider: Provider?
     @Binding var target: Target
     let identifier: String
 
-    private var models: [ModelOption] { provider?.models.filter { !$0.id.isEmpty } ?? [] }
-    private var preferred: ModelOption? { models.first { $0.id == provider?.defaultModel } }
-    private var current: ModelOption? {
-        if target.model.isEmpty {
-            return provider?.models.first { $0.id.isEmpty } ?? preferred
-        }
-        return models.first { $0.id == target.model }
+    private var preferred: ModelOption? {
+        guard let id = provider?.defaultModel, !id.isEmpty else { return nil }
+        return provider?.models.first { $0.id == id }
+    }
+
+    private func option(_ id: String) -> ModelOption? {
+        provider?.models.first { $0.id == id } ?? (id.isEmpty ? preferred : nil)
+    }
+
+    private var modelSelection: Binding<String> {
+        Binding(
+            get: { target.model },
+            set: { id in
+                guard id != target.model else { return }
+                var next = target
+                next.model = id
+                if provider?.offersFast(for: next) != true { next.codexFast = nil }
+                if option(id)?.efforts.contains(next.effort) != true { next.effort = "" }
+                target = next
+            })
     }
 
     var body: some View {
-        modelPicker
+        modelPicker.accessibilityIdentifier("model." + identifier)
         effortPicker
+        if provider?.offersFast(for: target) == true {
+            Toggle(isOn: Binding(get: { target.codexFast == true }, set: { target.codexFast = $0 })) {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("快速模式")
+                        Text("回复更快，会消耗更多额度。").font(.footnote).foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: target.codexFast == true ? "bolt.fill" : "bolt")
+                        .foregroundStyle(target.codexFast == true ? Color.accentColor : Color.secondary)
+                }
+            }
+            .accessibilityIdentifier("codexFast." + identifier)
+        }
     }
 
-    private var modelPicker: some View {
-        Picker(
-            "模型",
-            selection: Binding(
-                get: { target.model },
-                set: { model in
-                    if model != target.model {
-                        target.model = model
-                        target.effort = ""
-                    }
+    @ViewBuilder private var modelPicker: some View {
+        let models = provider?.models ?? []
+        let automatic = preferred.map { "默认 · " + $0.displayName } ?? "跟随智能体"
+        let current = option(target.model)
+        let title = target.model.isEmpty ? automatic : (current?.displayName ?? target.model)
+        if needsDirectory(models) || title.count > 24 {
+            NavigationLink {
+                ModelDirectory(models: models, automatic: automatic, selection: modelSelection)
+            } label: {
+                LabeledContent("模型") {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(verbatim: title).lineLimit(2)
+                        if !target.model.isEmpty, title != target.model {
+                            Text(verbatim: target.model).font(.footnote).lineLimit(1)
+                        }
+                    }.truncationMode(.middle).multilineTextAlignment(.trailing)
                 }
-            )
-        ) {
-            Text(preferred.map { "默认 · " + $0.title } ?? "跟随智能体").tag("")
-            ForEach(models) { model in
-                Text(model.title.isEmpty ? model.id : model.title).tag(model.id)
             }
-            if !target.model.isEmpty && current == nil {
-                Text(target.model).tag(target.model)
+        } else {
+            Picker("模型", selection: modelSelection) {
+                Text(automatic).tag("")
+                ForEach(models.filter { !$0.id.isEmpty }) { model in
+                    Text(verbatim: model.displayName).tag(model.id)
+                }
+                if !target.model.isEmpty && current == nil {
+                    Text(verbatim: target.model).tag(target.model)
+                }
             }
         }
-        .accessibilityIdentifier("model." + identifier)
+    }
+
+    private func needsDirectory(_ models: [ModelOption]) -> Bool {
+        if models.count > 12 { return true }
+        var names = Set<String>()
+        return models.contains { $0.displayName.count > 24 || !names.insert($0.displayName).inserted }
     }
 
     @ViewBuilder private var effortPicker: some View {
-        let levels = current?.efforts.filter { !$0.isEmpty } ?? []
+        let levels = option(target.model)?.efforts.filter { !$0.isEmpty } ?? []
         if !levels.isEmpty || !target.effort.isEmpty {
             Picker("思考强度", selection: $target.effort) {
                 Text("自动").tag("")
@@ -329,6 +378,75 @@ struct ModelSettings: View {
             }
             .accessibilityIdentifier("effort." + identifier)
         }
+    }
+}
+
+private struct ModelDirectory: View {
+    @Environment(\.dismiss) private var dismiss
+    let models: [ModelOption]
+    let automatic: String
+    @Binding var selection: String
+    @State private var query = ""
+
+    private func results(_ term: String) -> [ModelOption] {
+        // Pin the current choice while browsing, or an exact ID when searching.
+        let first = term.isEmpty ? selection : term
+        let key = term.lowercased()
+        var rows = models.filter { model in
+            !model.id.isEmpty && model.id != first
+                && (key.isEmpty || model.id.lowercased().contains(key) || model.title.lowercased().contains(key))
+        }
+        if !first.isEmpty, let exact = models.first(where: { $0.id == first }) {
+            rows.insert(exact, at: 0)
+        }
+        return rows
+    }
+
+    var body: some View {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = results(term)
+        List {
+            if term.isEmpty {
+                row("", automatic)
+                if !selection.isEmpty && rows.first?.id != selection {
+                    row(selection, selection, detail: "当前选择未列入电脑端目录")
+                }
+            }
+            ForEach(rows) { model in
+                row(model.id, model.displayName, detail: model.displayName == model.id ? nil : model.id)
+            }
+        }
+        .overlay {
+            if rows.isEmpty && !term.isEmpty {
+                ContentUnavailableView.search(text: term)
+            }
+        }
+        .navigationTitle("选择模型")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "名称或模型 ID")
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+    }
+
+    private func row(_ id: String, _ name: String, detail: String? = nil) -> some View {
+        Button {
+            selection = id
+            dismiss()
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: name)
+                    if let detail { Text(verbatim: detail).font(.footnote).foregroundStyle(.secondary) }
+                }
+                Spacer()
+                if selection == id {
+                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selection == id ? .isSelected : [])
     }
 }
 
@@ -347,11 +465,13 @@ struct MergeOptions: View {
 }
 
 struct ReplyOptionsView: View {
+    @EnvironmentObject private var store: PhoneStore
     @Environment(\.dismiss) private var dismiss
     let catalog: Catalog
     let session: Session
     @Binding var target: Target
     @Binding var auto: Bool
+    @State private var previous: [String: Target] = [:]
 
     private var choices: [Target] {
         catalog.providers.map { Target(provider: $0.id, mode: $0.mode(preferring: target.mode)) }
@@ -366,8 +486,9 @@ struct ReplyOptionsView: View {
                     selection: Binding(
                         get: { target.id },
                         set: { id in
-                            guard let choice = choices.first(where: { $0.id == id }) else { return }
-                            if id != target.id || !choice.botID.isEmpty { target = choice }
+                            guard id != target.id, let choice = choices.first(where: { $0.id == id }) else { return }
+                            if target.botID.isEmpty { previous[target.id] = target }
+                            target = previous[id] ?? choice
                         }
                     )
                 ) {
@@ -384,6 +505,15 @@ struct ReplyOptionsView: View {
             TargetOptions(catalog: catalog, target: $target, usesAssignment: session.usesAssignment(for: target))
             if target.botID.isEmpty && target.mode != "ask" {
                 MergeOptions(auto: $auto)
+            }
+            if store.draftRevision(.reply(session.id)) != nil {
+                Section {
+                    Button("清空本轮草稿", role: .destructive) {
+                        store.clearReplyDraft(session.id)
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("reply.discard")
+                }
             }
         }
         .navigationTitle("续聊设置")

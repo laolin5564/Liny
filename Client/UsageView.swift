@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 struct UsageView: View {
@@ -5,59 +6,104 @@ struct UsageView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var range = UsageRange.week
     @State private var project: String?
-
+    @State private var reports = UsageReports()
+    @State private var selectedDay: Date?
     @State private var live = true
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 18) {
-                Text("用量统计").font(.system(size: 17, weight: .semibold))
+                Text("用量统计").font(.system(size: 19, weight: .semibold))
                 Picker("显示内容", selection: $live) {
                     Text("实时额度").tag(true)
                     Text("本机用量").tag(false)
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 208)
                 Spacer()
                 Button("完成") { dismiss() }.buttonStyle(SoftStyle()).keyboardShortcut(.cancelAction)
-            }.padding(.horizontal, 22).frame(height: 60)
+            }.padding(.horizontal, 20).frame(height: 58)
             DividerLine()
             if live {
                 AccountQuotas(center: ws.quotas)
             } else {
                 history
             }
-        }.frame(width: 710, height: 510).background(Ink.canvas).foregroundStyle(Ink.text).tint(Ink.accent)
+        }
+        .frame(width: 764, height: 568)
+        .background(Ink.canvas).foregroundStyle(Ink.text).tint(Ink.accent)
+        .onChange(of: range) { _, _ in selectedDay = nil }
+        .onChange(of: project) { _, _ in selectedDay = nil }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in resetCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in resetCalendar() }
+    }
+
+    private func resetCalendar() {
+        selectedDay = nil
+        reports = UsageReports()
     }
 
     private var history: some View {
-        let summary = UsageSummary(library: ws.library, turns: ws.turns, range: range, project: project)
+        let summary = reports.summary(library: ws.library, turns: ws.turns, range: range, project: project)
+        let day = summary.canInspectDay ? selectedDay.flatMap { date in summary.days.first { $0.date == date } } : nil
+        let selection = Binding<Date?>(get: { day?.date }, set: { selectedDay = $0 })
         return VStack(spacing: 0) {
             filters(summary.projects)
             if summary.totals.tasks == 0 {
-                ContentUnavailableView(
-                    "暂无任务记录", systemImage: "chart.bar",
-                    description: Text(
-                        range == .all && project == nil ? "完成任务后，这里会显示智能体上报的用量。" : "换个时段或项目试试。")
-                )
-                .frame(maxHeight: .infinity)
+                emptyHistory.frame(maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        UsageOverview(totals: summary.totals)
-                        // One day has no trend to show.
-                        if range != .today {
-                            UsageTrend(days: summary.days, outside: summary.outsideTrend)
+                        if summary.canInspectDay {
+                            UsageTrend(days: summary.days, outside: summary.outsideTrend, selected: selection)
+                        } else if summary.outsideTrend > 0 {
+                            Text("以下 \(summary.outsideTrend) 项任务都在最近 \(summary.days.count) 天之外，或未记录日期。")
+                                .font(.system(size: 12)).foregroundStyle(Ink.muted)
                         }
-                        UsageTable(agents: summary.agents)
-                    }.padding(.horizontal, 22).padding(.vertical, 14)
+                        UsageDetails(summary: summary, project: project, day: day, selected: selection)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 14)
                 }
+                DividerLine()
+                Text("按任务开始日统计。输入、输出和缓存以 Token 计，部分智能体的输入包含缓存。— 表示没有记录到用量，旧记录无法区分未提供与零。")
+                    .font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 10)
             }
-            DividerLine()
-            Text("按任务开始日期统计。“未上报”表示没有收到用量数据，不等于零用量。各智能体的输入口径不同，部分已包含缓存，因此不合计总量。这里不含费用和订阅额度。")
-                .font(.system(size: 11)).lineSpacing(2).foregroundStyle(Ink.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 22).padding(.vertical, 10)
         }
+        .onChange(of: summary.canInspectDay) { _, available in
+            if !available { selectedDay = nil }
+        }
+    }
 
+    private var emptyHistory: some View {
+        let hasHistory = ws.turns.values.contains { !$0.isEmpty }
+        // Widen the time window first when the selected project has older records.
+        let hasProjectHistory =
+            project != nil && range != .all && hasHistory
+            && reports.summary(library: ws.library, turns: ws.turns, range: .all, project: project).totals.tasks > 0
+        let emptyProject = hasHistory && project != nil && !hasProjectHistory
+        return ContentUnavailableView {
+            if !hasHistory {
+                Label("还没有任务记录", systemImage: "chart.bar")
+            } else {
+                Label(emptyProject ? "这个项目还没有任务" : "所选时段没有任务", systemImage: "chart.bar")
+            }
+        } description: {
+            if !hasHistory {
+                Text("运行任务后，这里会显示本机记录的任务和用量。")
+            } else if emptyProject {
+                Text("切换项目，或查看本机所有项目的任务和用量。")
+            } else {
+                Text(hasProjectHistory ? "这个项目在其他时段有任务记录。" : "其他时段有任务记录。")
+            }
+        } actions: {
+            if hasHistory {
+                Button(hasProjectHistory ? "查看本项目全部记录" : "查看全部记录") {
+                    range = .all
+                    if !hasProjectHistory { project = nil }
+                }.buttonStyle(SoftStyle())
+            }
+        }
     }
 
     private func filters(_ projects: [UsageProject]) -> some View {
@@ -69,175 +115,280 @@ struct UsageView: View {
             Picker("项目", selection: $project) {
                 Text("所有项目").tag(String?.none)
                 ForEach(projects) { Text($0.name).tag(Optional($0.id)) }
-                // Keep the selection valid if its project disappears while the sheet is open.
                 if let project, !projects.contains(where: { $0.id == project }) {
-                    Text((project as NSString).lastPathComponent).tag(Optional(project))
+                    Text(project.isEmpty ? "未记录项目" : (project as NSString).lastPathComponent).tag(Optional(project))
                 }
-            }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 230).help("按项目筛选")
-        }.padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 4)
+            }.labelsHidden().pickerStyle(.menu).frame(maxWidth: 240, alignment: .trailing)
+                .help(project.map { $0.isEmpty ? "未记录项目" : $0 } ?? "按项目筛选")
+        }
+        .font(.system(size: 13)).padding(.horizontal, 20).frame(height: 48)
+        .background(Ink.flat)
     }
 }
 
-private struct UsageOverview: View {
-    let totals: UsageTotals
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 0) {
-                count("任务", totals.tasks, Ink.text)
-                count("成功", totals.succeeded, Ink.green)
-                count("失败", totals.failed, totals.failed > 0 ? Ink.red : Ink.text)
-                tokens("输入", totals.input)
-                tokens("输出", totals.output)
-                tokens("缓存读取", totals.cacheRead)
-                tokens("缓存写入", totals.cacheWrite)
-            }
-            .padding(.vertical, 12)
-            .background(Ink.flat, in: RoundedRectangle(cornerRadius: 9))
-            Text(note).font(.system(size: 12)).foregroundStyle(Ink.muted)
-                .help("成功表示智能体完成了任务，合并文件时的冲突不计为失败。")
-        }
-    }
-
-    private var note: String {
-        var parts = ["\(totals.reported) 项已上报用量", "\(totals.unreported) 项未上报"]
-        if totals.stopped > 0 { parts.append("\(totals.stopped) 项已停止") }
-        if totals.running > 0 { parts.append("\(totals.running) 项进行中") }
-        return parts.joined(separator: " · ")
-    }
-
-    private func count(_ label: String, _ value: Int, _ color: Color) -> some View {
-        cell(label, UsageSummary.short(value), color, detail: "\(label) \(UsageSummary.exact(value)) 项")
-    }
-
-    private func tokens(_ label: String, _ value: Int) -> some View {
-        let known = totals.reported > 0
-        return cell(
-            label, known ? UsageSummary.short(value) : "—", known ? Ink.text : Ink.muted,
-            detail: known ? "\(label) \(UsageSummary.exact(value)) tokens" : "\(label)未上报")
-    }
-
-    private func cell(_ label: String, _ value: String, _ color: Color, detail: String) -> some View {
-        VStack(spacing: 5) {
-            Text(value).font(.system(size: 16, weight: .semibold)).monospacedDigit().foregroundStyle(color)
-                .lineLimit(1).minimumScaleFactor(0.7)
-            Text(label).font(.system(size: 11.5)).foregroundStyle(Ink.muted)
-        }
-        .frame(maxWidth: .infinity)
-        .help(detail)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(detail)
-    }
+extension UsageSummary {
+    fileprivate var canInspectDay: Bool { days.count > 1 && totals.tasks > outsideTrend }
 }
 
-private enum UsageMetric: String, CaseIterable, Identifiable {
-    case output, input, tasks
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .output: return "输出"
-        case .input: return "输入"
-        case .tasks: return "任务"
-        }
+extension UsageDay {
+    // Categorical positions give each local day equal width, even across clock changes.
+    fileprivate var plotKey: String { String(date.timeIntervalSinceReferenceDate) }
+
+    fileprivate var axisLabel: String {
+        let parts = Calendar.current.dateComponents([.month, .day], from: date)
+        return "\(parts.month ?? 1)/\(parts.day ?? 1)"
     }
-    func value(_ totals: UsageTotals) -> Int {
-        switch self {
-        case .output: return totals.output
-        case .input: return totals.input
-        case .tasks: return totals.tasks
-        }
+
+    fileprivate var fullLabel: String {
+        date.formatted(.dateTime.locale(Locale(identifier: "zh_CN")).year().month().day())
     }
 }
 
 private struct UsageTrend: View {
     let days: [UsageDay]
     let outside: Int
-    @State private var metric = UsageMetric.output
+    @Binding var selected: Date?
+    @State private var choice: UsageMetric?
+    @State private var hovered: Date?
+
+    private var defaultMetric: UsageMetric {
+        UsageMetric.allCases.first { metric in days.contains { metric.value($0.totals) > 0 } } ?? .tasks
+    }
 
     var body: some View {
-        let peak = days.map { metric.value($0.totals) }.max() ?? 0
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("每日趋势").font(.system(size: 13, weight: .semibold))
-                Text("单日最高 \(UsageSummary.short(peak))\(metric == .tasks ? " 项" : " tokens")")
-                    .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Ink.muted)
-                Spacer()
-                Picker("趋势指标", selection: $metric) {
-                    ForEach(UsageMetric.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).controlSize(.small).frame(width: 156)
+        let metric = choice ?? defaultMetric
+        let axis = UsageAxis(days: days, metric: metric)
+        let selection = selected
+        let active = hovered.flatMap { date in days.contains { $0.date == date } ? date : nil } ?? selection
+        let detail = readout(metric, axis: axis, active: active)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("每日趋势").font(.system(size: 14, weight: .semibold))
+                Text(detail).font(.system(size: 12)).monospacedDigit().lineLimit(1)
+                    .minimumScaleFactor(0.85).help(detail)
+                    .foregroundStyle(active == nil ? Ink.muted : Ink.accent)
+                Spacer(minLength: 4)
+                Picker("趋势指标", selection: Binding(get: { metric }, set: { choice = $0 })) {
+                    ForEach(UsageMetric.allCases) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().pickerStyle(.segmented).controlSize(.small).frame(width: 276)
             }
-            HStack(alignment: .bottom, spacing: days.count > 31 ? 2 : 4) {
-                ForEach(days) { day in bar(day, peak: peak) }
-            }.frame(height: 58)
-            HStack {
-                Text(days.first.map { label($0.date) } ?? "")
-                Spacer()
-                if outside > 0 { Text("另有 \(outside) 项日期缺失或超出图表范围") }
-                Spacer()
-                Text(days.last.map { label($0.date) } ?? "")
-            }.font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.muted)
+            if metric != .tasks && axis.peak == 0 {
+                HStack(spacing: 10) {
+                    Label("这段时间没有记录到\(metric.rawValue)用量。", systemImage: "chart.bar")
+                    Button("查看任务趋势") { choice = .tasks }.buttonStyle(SoftStyle())
+                }
+                .font(.system(size: 13)).foregroundStyle(Ink.muted)
+                .frame(maxWidth: .infinity).frame(height: 112)
+            } else {
+                chart(metric, axis: axis, selection: selection, active: active).frame(height: 112)
+            }
+            if outside > 0 {
+                Text("趋势显示最近 \(days.count) 天。另有 \(outside) 项未绘入趋势，仍计入整个时段的明细。")
+                    .font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+            }
         }
     }
 
-    private func bar(_ day: UsageDay, peak: Int) -> some View {
-        let value = metric.value(day.totals)
-        let height = value > 0 && peak > 0 ? max(4, 56 * CGFloat(value) / CGFloat(peak)) : 2
-        let detail = describe(day)
-        return ZStack(alignment: .bottom) {
-            Color.clear
-            RoundedRectangle(cornerRadius: 2)
-                .fill(value > 0 ? Ink.accent : day.totals.tasks > 0 ? Ink.amber : Ink.line)
-                .frame(maxWidth: 34).frame(height: height)
+    private func readout(_ metric: UsageMetric, axis: UsageAxis, active: Date?) -> String {
+        if let active, let day = days.first(where: { $0.date == active }) {
+            return day.axisLabel + " · " + metric.description(day.totals)
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .help(detail)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(detail)
+        guard axis.peak > 0 else { return "" }
+        let prefix = axis.overflowed ? "单日最高超过 " : "单日最高 "
+        return prefix + UsageSummary.exact(axis.peak) + " " + metric.unit
     }
 
-    private func describe(_ day: UsageDay) -> String {
-        let totals = day.totals
-        guard totals.tasks > 0 else { return label(day.date) + "，无任务" }
-        var parts = [label(day.date), "\(totals.tasks) 项任务"]
-        if totals.reported > 0 {
-            parts.append("输入 \(UsageSummary.exact(totals.input))")
-            parts.append("输出 \(UsageSummary.exact(totals.output))")
+    private func chart(_ metric: UsageMetric, axis: UsageAxis, selection: Date?, active: Date?) -> some View {
+        let keys = days.map(\.plotKey)
+        let labels = keys.count <= 7 ? keys : (0...6).map { keys[$0 * (keys.count - 1) / 6] }
+        return Chart(days) { day in
+            if day.date == selection {
+                RuleMark(x: .value("日期", day.plotKey))
+                    .foregroundStyle(Ink.accent)
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                    .accessibilityHidden(true)
+            }
+            if metric == .tasks || metric.value(day.totals) > 0 {
+                BarMark(
+                    x: .value("日期", day.plotKey),
+                    y: .value(metric.unit, Double(metric.value(day.totals))),
+                    width: .ratio(days.count > 10 ? 0.72 : 0.46)
+                )
+                .cornerRadius(days.count > 31 ? 1 : 3)
+                .foregroundStyle(Ink.accent.opacity(active == nil || day.date == active ? 1 : 0.46))
+                .accessibilityLabel(day.fullLabel)
+                .accessibilityValue(metric.description(day.totals))
+            }
         }
-        if totals.unreported > 0 { parts.append("\(totals.unreported) 项未上报用量") }
+        .chartXScale(domain: keys)
+        .chartYScale(domain: 0.0...Double(max(1, axis.peak)))
+        .chartXAxis {
+            AxisMarks(values: labels) { value in
+                if let key = value.as(String.self), let i = keys.firstIndex(of: key) {
+                    AxisValueLabel(anchor: axisAnchor(i)) {
+                        Text(days[i].axisLabel).font(.system(size: 11)).monospacedDigit()
+                            .foregroundStyle(days[i].date == active ? Ink.accent : Ink.muted)
+                    }
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: axis.levels) { value in
+                AxisGridLine().foregroundStyle(Ink.line)
+                if let number = value.as(Double.self), let label = axis.label(at: number) {
+                    AxisValueLabel {
+                        Text(label).font(.system(size: 11)).monospacedDigit()
+                            .foregroundStyle(Ink.muted)
+                    }
+                }
+            }
+        }
+        .chartOverlay { proxy in interactions(proxy: proxy, keys: keys) }
+    }
+
+    private func interactions(proxy: ChartProxy, keys: [String]) -> some View {
+        GeometryReader { geometry in
+            if let anchor = proxy.plotFrame {
+                let frame = geometry[anchor]
+                Rectangle().fill(Color.clear).contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let point):
+                            let date = hit(point.x - frame.minX, proxy: proxy, keys: keys)
+                            if hovered != date { hovered = date }
+                        case .ended: hovered = nil
+                        }
+                    }
+                    .onTapGesture { point in
+                        if let date = hit(point.x - frame.minX, proxy: proxy, keys: keys) {
+                            selected = selected == date ? nil : date
+                        }
+                    }
+                    .help("点选日期查看当天明细，再点一次返回整个时段")
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func axisAnchor(_ index: Int) -> UnitPoint {
+        if days.count <= 7 { return .top }
+        if index == 0 { return .topLeading }
+        if index == days.count - 1 { return .topTrailing }
+        return .top
+    }
+
+    private func hit(_ x: CGFloat, proxy: ChartProxy, keys: [String]) -> Date? {
+        guard x >= 0, x < proxy.plotSize.width,
+            let key = proxy.value(atX: x, as: String.self), let index = keys.firstIndex(of: key)
+        else { return nil }
+        return days[index].date
+    }
+}
+
+private struct UsageDetails: View {
+    @EnvironmentObject private var ws: Workspace
+    let summary: UsageSummary
+    let project: String?
+    let day: UsageDay?
+    @Binding var selected: Date?
+    // Keep the period and the inspected day independent. Moving the pointer
+    // previews a value, and only a date selection needs a second aggregation.
+    @State private var dayReports = UsageReports()
+
+    var body: some View {
+        let report =
+            day.map {
+                dayReports.summary(library: ws.library, turns: ws.turns, range: .today, project: project, now: $0.date)
+            } ?? summary
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("用量明细").font(.system(size: 14, weight: .semibold))
+                if summary.canInspectDay {
+                    Picker("明细日期", selection: $selected) {
+                        Text("整个时段").tag(Date?.none)
+                        ForEach(summary.days.reversed()) { row in
+                            Text("\(row.fullLabel) · \(row.totals.tasks) 项").tag(Optional(row.date))
+                        }
+                    }
+                    .labelsHidden().pickerStyle(.menu).controlSize(.small)
+                    .accessibilityIdentifier("usage.detail.date")
+                    if day != nil {
+                        Button("查看整个时段") { selected = nil }.buttonStyle(.link)
+                    }
+                }
+                Spacer(minLength: 4)
+                Text(status(report.totals)).multilineTextAlignment(.trailing).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Ink.muted)
+                    .help("请求中断且仅保留部分改动计为失败。任务完成后的合并冲突不计为失败。")
+            }.font(.system(size: 12))
+            if let day, report.totals.tasks == 0 {
+                Text(day.fullLabel + " 没有任务。可选择其他日期或查看整个时段。")
+                    .font(.system(size: 13)).foregroundStyle(Ink.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 16)
+            } else {
+                UsageTable(report: report)
+            }
+        }
+        .onChange(of: day?.date) { _, date in
+            if date == nil { dayReports = UsageReports() }
+        }
+    }
+
+    private func status(_ totals: UsageTotals) -> String {
+        guard totals.tasks > 0 else { return "" }
+        var parts = [totals.reported == 0 ? "没有记录到 Token 用量" : "\(totals.reported) 项有用量记录"]
         if totals.running > 0 { parts.append("\(totals.running) 项进行中") }
-        return parts.joined(separator: "，")
-    }
-
-    private func label(_ date: Date) -> String {
-        let parts = Calendar.current.dateComponents([.month, .day], from: date)
-        return "\(parts.month ?? 1)/\(parts.day ?? 1)"
+        if totals.stopped > 0 { parts.append("\(totals.stopped) 项已停止") }
+        return parts.joined(separator: " · ")
     }
 }
 
 private struct UsageTable: View {
-    let agents: [UsageAgent]
+    let report: UsageSummary
+    @State private var folded = Set<String>()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text("智能体与模型").frame(maxWidth: .infinity, alignment: .leading)
-                Text("任务").frame(width: 40, alignment: .trailing)
-                Text("成功/失败").frame(width: 62, alignment: .trailing)
-                Text("输入").frame(width: 66, alignment: .trailing)
-                Text("输出").frame(width: 66, alignment: .trailing)
-                Text("缓存读").frame(width: 66, alignment: .trailing)
-                Text("缓存写").frame(width: 66, alignment: .trailing)
-                Text("未上报").frame(width: 42, alignment: .trailing)
-            }.font(.system(size: 11.5)).foregroundStyle(Ink.muted).padding(.bottom, 7)
-            ForEach(agents) { agent in
-                DividerLine()
-                UsageRow(title: agent.title, detail: agent.title, totals: agent.totals, heading: true)
-                ForEach(agent.models) { row in
-                    UsageRow(
-                        title: row.title, detail: row.model.isEmpty ? row.title : row.model, totals: row.totals,
-                        heading: false)
+        LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+            Section {
+                UsageRow(title: "合计", totals: report.totals, isTotal: true)
+                    .background(Ink.flat)
+                ForEach(report.agents) { agent in
+                    DividerLine()
+                    if agent.models.count == 1, let model = agent.models.first {
+                        UsageRow(title: agent.title, totals: agent.totals, agent: agent.id, model: model)
+                    } else {
+                        let collapsed = folded.contains(agent.id)
+                        Button {
+                            if collapsed { folded.remove(agent.id) } else { folded.insert(agent.id) }
+                        } label: {
+                            UsageRow(title: agent.title, totals: agent.totals, agent: agent.id, collapsed: collapsed)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HoverStyle())
+                        .help((collapsed ? "展开" : "收起") + " \(agent.models.count) 个模型")
+                        .accessibilityValue(collapsed ? "已收起" : "已展开")
+                        if !collapsed {
+                            ForEach(agent.models) { row in
+                                UsageRow(title: row.title, totals: row.totals, model: row)
+                            }
+                        }
+                    }
                 }
+            } header: {
+                HStack(spacing: 8) {
+                    Text("智能体与模型").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("任务").frame(width: 44, alignment: .trailing)
+                    Text("成功 / 失败").frame(width: 76, alignment: .trailing)
+                    Text("输入").frame(width: 70, alignment: .trailing)
+                    Text("输出").frame(width: 70, alignment: .trailing)
+                    Text("缓存读").frame(width: 70, alignment: .trailing)
+                    Text("缓存写").frame(width: 70, alignment: .trailing)
+                    Text("无记录").frame(width: 48, alignment: .trailing)
+                        .help("已结束且没有记录到任何 Token 用量的任务数")
+                }
+                .font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+                .padding(.horizontal, 8).frame(height: 28).background(Ink.canvas)
             }
         }
     }
@@ -245,42 +396,68 @@ private struct UsageTable: View {
 
 private struct UsageRow: View {
     let title: String
-    let detail: String
     let totals: UsageTotals
-    let heading: Bool
+    var isTotal = false
+    var agent: String?
+    var model: UsageModel?
+    var collapsed: Bool?
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(title).lineLimit(1).truncationMode(.middle).help(detail)
-                .padding(.leading, heading ? 0 : 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(UsageSummary.short(totals.tasks)).frame(width: 40, alignment: .trailing)
+            label.frame(maxWidth: .infinity, alignment: .leading)
+            Text(UsageSummary.short(totals.tasks)).frame(width: 44, alignment: .trailing)
+                .help("\(totals.tasks) 项任务")
+                .accessibilityLabel("\(totals.tasks) 项任务")
             HStack(spacing: 3) {
-                Text("\(totals.succeeded)")
+                Text(UsageSummary.short(totals.succeeded))
                 Text("/").foregroundStyle(Ink.muted)
-                Text("\(totals.failed)").foregroundStyle(totals.failed > 0 ? Ink.red : Ink.muted)
+                Text(UsageSummary.short(totals.failed)).foregroundStyle(totals.failed > 0 ? Ink.red : Ink.muted)
             }
-            .frame(width: 62, alignment: .trailing)
+            .frame(width: 76, alignment: .trailing)
+            .help("成功 \(totals.succeeded) 项，失败 \(totals.failed) 项")
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("成功 \(totals.succeeded) 项，失败 \(totals.failed) 项")
-            tokens("输入", totals.input)
-            tokens("输出", totals.output)
-            tokens("缓存读取", totals.cacheRead)
-            tokens("缓存写入", totals.cacheWrite)
-            Text("\(totals.unreported)").foregroundStyle(totals.unreported > 0 ? Ink.amber : Ink.muted)
-                .frame(width: 42, alignment: .trailing)
-                .accessibilityLabel("\(totals.unreported) 项未上报")
+            tokens(.input)
+            tokens(.output)
+            tokens(.read)
+            tokens(.write)
+            Text(UsageSummary.short(totals.unreported)).foregroundStyle(totals.unreported > 0 ? Ink.amber : Ink.muted)
+                .frame(width: 48, alignment: .trailing)
+                .help("\(totals.unreported) 项已结束的任务没有记录到用量")
+                .accessibilityLabel("\(totals.unreported) 项已结束的任务没有记录到用量")
         }
-        .font(.system(size: 12, weight: heading ? .semibold : .regular)).monospacedDigit().lineLimit(1)
-        .padding(.vertical, 6)
+        .font(.system(size: 12.5, weight: isTotal ? .semibold : .regular)).monospacedDigit().lineLimit(1)
+        .minimumScaleFactor(0.8).padding(.horizontal, 8).padding(.vertical, 7)
     }
 
-    private func tokens(_ label: String, _ value: Int) -> some View {
-        let known = totals.reported > 0
-        let detail = known ? "\(label) \(UsageSummary.exact(value)) tokens" : "\(label)未上报"
-        return Text(known ? UsageSummary.short(value) : "—")
+    private var label: some View {
+        HStack(spacing: 7) {
+            if let agent { AgentLogo(id: agent, size: 17) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: title).truncationMode(.middle)
+                    .fontWeight(agent != nil || isTotal ? .semibold : .regular)
+                    .help(agent == nil && model?.model.isEmpty == false ? model?.model ?? title : title)
+                if agent != nil, let model {
+                    Text(verbatim: model.title).truncationMode(.middle)
+                        .font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+                        .help(model.model.isEmpty ? model.title : model.model)
+                }
+            }
+            if let collapsed {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.muted)
+                    .accessibilityHidden(true)
+            }
+        }.padding(.leading, agent == nil && !isTotal ? 24 : 0)
+    }
+
+    private func tokens(_ metric: UsageMetric) -> some View {
+        let value = metric.value(totals)
+        let known = value > 0
+        let detail = metric.description(totals)
+        return Text(known ? UsageSummary.short(value, overflowed: totals.overflowed.contains(metric)) : "—")
             .foregroundStyle(known ? Ink.text : Ink.muted)
-            .frame(width: 66, alignment: .trailing)
+            .frame(width: 70, alignment: .trailing)
             .help(detail)
             .accessibilityLabel(detail)
     }

@@ -121,6 +121,22 @@ final class Liny2Tests: XCTestCase {
         XCTAssertEqual(draft.submission().route, "/compose")
     }
 
+    func testCrewAcceptsDeepDependenciesAndRejectsCyclesAfterProgress() {
+        let start = Target(provider: "codex", memberID: "a")
+        var left = Target(provider: "codex", memberID: "b", dependencies: ["a"])
+        let right = Target(provider: "codex", memberID: "c", dependencies: ["a"])
+        let join = Target(provider: "codex", memberID: "d", dependencies: ["b", "c"])
+        let finish = Target(provider: "codex", memberID: "e", dependencies: ["d"])
+
+        let review = Target(provider: "codex", memberID: "review", dependencies: ["b"])
+        XCTAssertNil(Target.crewProblem([start, left, review]))
+        XCTAssertNil(Target.crewProblem([start, left, right, join, finish]))
+        XCTAssertNil(Target.crewProblem([finish, join, right, left, start]))
+
+        left.dependencies = ["a", "e"]
+        XCTAssertEqual(Target.crewProblem([start, left, right, join, finish]), "成员之间互相等待，请调整前置成员。")
+    }
+
     func testActionBodiesMatchTheContract() throws {
         let pause = try json(TurnAction.pauseGoal(requestID: "r").payload(id: "j"))
         XCTAssertEqual(pause as? [String: String], ["id": "j", "action": "pauseGoal", "requestID": "r"])
@@ -201,6 +217,17 @@ final class Liny2Tests: XCTestCase {
         XCTAssertTrue(opensMention(from: "see ", to: "see @"))
         XCTAssertFalse(opensMention(from: "name", to: "name@"))
         XCTAssertFalse(opensMention(from: "@", to: ""))
+    }
+
+    func testReferencePickerOnlyConsumesItsOwnMention() {
+        let automatic = ReferencePickerRequest(mentionPrompt: "参考@")
+        XCTAssertTrue(automatic.shouldRemoveTrigger(from: "参考@", hasSelection: true))
+        XCTAssertFalse(automatic.shouldRemoveTrigger(from: "参考@", hasSelection: false))
+        XCTAssertFalse(automatic.shouldRemoveTrigger(from: "改写@", hasSelection: true))
+
+        let reopened = ReferencePickerRequest()
+        XCTAssertFalse(reopened.shouldRemoveTrigger(from: "参考@", hasSelection: true))
+        XCTAssertFalse(reopened.shouldRemoveTrigger(from: "name@", hasSelection: true))
     }
 
     func testUnsupportedModeIsExplainedBeforeSending() {

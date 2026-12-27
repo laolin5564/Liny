@@ -2,8 +2,10 @@
 
 import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
@@ -44,19 +46,27 @@ class CodexProtocolTests(unittest.TestCase):
         self.enterContext(patch("localrun._alive", return_value=True))
         self.frames = []
         self.stream = Stream("codex", "", "", self.emit)
-        self.rpc = codex_rpc.Session(
+        self.thread = str(uuid4())
+        self.thread_result = dict(
+            thread=dict(id=self.thread), model="demo", sandbox=dict(type="workspaceWrite"),
+            approvalPolicy="on-request", approvalsReviewer="user",
+        )
+        self.rpc = self.session()
+        self.rpc.event(dict(id=1, result={}))
+        self.rpc.event(dict(id=2, result=self.thread_result))
+        self.rpc.outgoing.clear()
+
+    def session(self):
+        return codex_rpc.Session(
             self.stream, self.project, self.stage, {"codexAccess": "ask"}, "demo", []
         )
-        self.rpc.outgoing.clear()
-        self.thread = str(uuid4())
-        self.stream._init(self.thread, "demo")
 
     def emit(self, frame):
         self.frames.append(frame)
         if frame["type"] == "codexApproval":
             self.client.update(self.t, codexApproval=frame["card"])
 
-    def request(self, rid):
+    def request(self, rid, **scope):
         self.rpc.event(
             dict(
                 method="item/commandExecution/requestApproval",
@@ -66,9 +76,12 @@ class CodexProtocolTests(unittest.TestCase):
                     itemId="same",
                     command="echo demo",
                     availableDecisions=["accept", "decline", "cancel"],
-                ),
+                ) | scope,
             )
         )
+
+    def notify(self, method, **params):
+        self.rpc.event(dict(method=method, params=dict(threadId=self.thread) | params))
 
     def reply(self, card, choice):
         self.client.command(
@@ -85,6 +98,20 @@ class CodexProtocolTests(unittest.TestCase):
                 engine.new_turn(dict(self.msg, codexAccess=bad), self.store)
             with self.assertRaises(PublicError):
                 codex_rpc.policy(bad)
+
+    def test_invalid_speed_and_rejected_fast_start_never_resubmit(self):
+        for bad in ("false", 1, None):
+            with self.assertRaises(PublicError):
+                codex_rpc.Session(self.stream, self.project, self.stage, {"codexFast": bad}, "demo", [])
+        rpc = codex_rpc.Session(
+            self.stream, self.project, self.stage, {"codexFast": True, "codexAccess": "ask"}, "demo", []
+        )
+        rpc.event(dict(id=1, result={}))
+        rpc.event(dict(id=2, result=self.thread_result))
+        rpc.outgoing.clear()
+        with self.assertRaisesRegex(PublicError, "快速模式"):
+            rpc.event(dict(id=3, error=dict(code=-32602, message="private")))
+        self.assertFalse(rpc.outgoing)
 
     def test_resume_replay_does_not_double_count_or_show_previous_turn(self):
         def event(turn, method="thread/tokenUsage/updated"):
@@ -110,6 +137,142 @@ class CodexProtocolTests(unittest.TestCase):
         event("current")
         self.assertEqual(self.rpc.usage["inputTokens"], 11)
         self.assertFalse(self.stream.texts)
+
+    def test_skipped_or_duplicate_startup_responses_cannot_bind_or_restart_the_turn(self):
+        self.rpc = self.session()
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="bogus"))))
+        self.rpc.event(dict(id=2, error=dict(code=-32602)))
+        for rid, result in (
+            (1, {}),
+            (2, self.thread_result),
+            (3, dict(turn=dict(id="current"))),
+        ):
+            if rid == 2:
+                self.rpc.event(dict(id=3, error=dict(code=-32602)))
+            self.rpc.event(dict(id=rid, result=result))
+            self.rpc.event(dict(id=rid, result=result))
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="stale"))))
+        self.rpc.event(dict(id=2, error=dict(code=-32602)))
+        self.assertEqual(self.rpc.turn_id, "current")
+        self.assertEqual(
+            [json.loads(line)["method"] for line in self.rpc.outgoing.splitlines()],
+            ["initialize", "initialized", "thread/start", "turn/start"],
+        )
+
+    def test_only_replay_early_events_for_the_acknowledged_turn(self):
+        for turn in ("old", "current"):
+            self.notify("turn/started", turn=dict(id=turn))
+            self.notify("item/agentMessage/delta", itemId="message", delta=turn)
+            self.notify("turn/completed", turn=dict(id=turn, status="completed"))
+        self.assertFalse(self.rpc.done)
+        self.assertFalse(self.stream.texts)
+        self.assertIsNone(self.rpc.turn_id)
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="current"))))
+        self.assertTrue(self.rpc.done)
+        self.assertEqual(self.stream.texts, {"message": "current"})
+
+    def test_start_error_never_publishes_provisional_content(self):
+        self.notify("turn/started", turn=dict(id="old"))
+        self.notify("item/agentMessage/delta", turnId="old", itemId="m", delta="old")
+        with self.assertRaises(PublicError):
+            self.rpc.event(dict(id=3, error=dict(code=-32602)))
+        self.assertFalse(self.stream.texts)
+
+    def test_approvals_and_resolutions_are_scoped_and_one_shot(self):
+        self.request(7, turnId="old")
+        self.request(8, turnId="current")
+        self.assertFalse(self.rpc.pending)
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="current"))))
+        self.request(9, turnId="old")
+        self.request(10, threadId="elsewhere")
+        self.notify("serverRequest/resolved", requestId=8, turnId="old")
+        self.notify("serverRequest/resolved", threadId="elsewhere", requestId=8)
+        self.assertEqual(list(self.rpc.pending), [8])
+        self.notify("serverRequest/resolved", requestId=8)
+        self.request(8, turnId="current")
+        self.assertFalse(self.rpc.pending)
+
+    def test_early_resolution_without_turn_id_closes_its_own_request(self):
+        self.notify("turn/started", turn=dict(id="old"))
+        self.request(7, turnId="current")
+        self.notify("serverRequest/resolved", requestId=7)
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="current"))))
+        self.assertFalse(self.rpc.pending)
+        self.request(8)
+        self.assertEqual(list(self.rpc.pending), [8])
+
+    def test_only_deduplicate_usage_with_a_repeated_total(self):
+        self.rpc.event(dict(id=3, result=dict(turn=dict(id="current"))))
+        for total in (21, 21, 32, 21, None, None):
+            usage = dict(last=dict(inputTokens=11))
+            if total is not None:
+                usage["total"] = dict(inputTokens=total)
+            self.notify("thread/tokenUsage/updated", tokenUsage=usage)
+        self.assertEqual(self.rpc.usage["inputTokens"], 44)
+
+    def test_completion_recovers_full_messages_without_replaying_tools_or_duplicates(self):
+        self.rpc.turn_id = "current"
+        first = dict(type="agentMessage", id="first", text="already received")
+        self.notify("item/completed", item=first)
+        self.notify("item/agentMessage/delta", itemId="m", delta="hel")
+        items = [
+            first, dict(type="commandExecution", id="tool", command="echo demo"),
+            dict(type="agentMessage", id="m", text="hello"),
+            dict(type="agentMessage", id="n", text="world"),
+        ]
+        self.notify("turn/completed", turn=dict(id="current", status="completed", items=items))
+        self.stream.finish(0)
+        self.assertEqual(self.stream.texts, {"first": "already received", "m": "hello", "n": "world"})
+        self.assertEqual([f["uuid"] for f in self.frames if f["type"] == "assistant"],
+                         ["first", "m", "n"])
+        self.assertEqual(self.frames[-1]["type"], "result")
+
+    def run_completion(self, tail, *, padding=0, eof=True):
+        self.rpc.turn_id = "current"
+        self.rpc.steering = "pending"
+        done = dict(method="turn/completed", params=dict(
+            threadId=self.thread, turn=dict(id="current", status="completed")
+        ))
+        client, server = socket.socketpair()
+        with client, server, patch.object(codex_rpc, "Session", return_value=self.rpc):
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+            server.settimeout(1)
+            server.sendall(json.dumps(done).encode().ljust(padding) + b"\n" + tail)
+            if eof:
+                server.shutdown(socket.SHUT_WR)
+            codex_rpc.run(SimpleNamespace(stdin=server, stdout=client), self.stream,
+                          self.project, self.stage, {}, "demo", [], lambda: False)
+        self.assertTrue(self.rpc.done)
+        self.assertEqual(self.stream.result["subtype"], "success")
+
+    def test_completion_drains_in_flight_steer_reply_without_replaying_late_events(self):
+        late = dict(method="item/agentMessage/delta", params=dict(
+            threadId=self.thread, itemId="m", delta="late"
+        ))
+        self.run_completion(json.dumps(late).encode() + b'\n{"id":"steer-pending","result":{"turnId":"current"}}\n')
+        self.assertFalse(self.stream.texts)
+        self.assertEqual(self.frames[-1], dict(type="steer_ack", id="pending", accepted=True))
+
+    def test_completion_drains_steer_reply_split_six_bytes_into_next_frame(self):
+        self.run_completion(b'{"id":"steer-pending","result":{"turnId":"current"}}\n', padding=65529)
+        self.assertEqual(self.frames[-1], dict(type="steer_ack", id="pending", accepted=True))
+
+    def test_completion_preserves_success_at_eof_with_partial_reply(self):
+        self.run_completion(b'{"id":')
+        self.assertFalse(any(f["type"] == "steer_ack" for f in self.frames))
+
+    def test_completion_does_not_wait_for_an_open_pipe_or_accept_other_replies(self):
+        self.run_completion(b'{"id":"steer-other","result":{"turnId":"current"}}\n', eof=False)
+        self.assertFalse(any(f["type"] == "steer_ack" for f in self.frames))
+
+    def test_completion_does_not_acknowledge_a_steer_still_waiting_to_be_written(self):
+        (self.work / "steer-0-pending").write_text('{"prompt":"extra","images":[]}')
+        self.rpc.turn_id = "current"
+        self.rpc.steer()
+        with patch.object(codex_rpc.os, "write", side_effect=BlockingIOError):
+            self.run_completion(b'{"id":"steer-pending","result":{"turnId":"current"}}\n')
+        self.assertTrue(self.rpc.outgoing)
+        self.assertFalse(any(f["type"] == "steer_ack" for f in self.frames))
 
     def test_two_requests_restore_with_one_decision_each_and_no_stale_approval(self):
         self.request(7)
@@ -163,6 +326,9 @@ class CodexProtocolTests(unittest.TestCase):
         self.assertEqual(
             json.loads(self.rpc.outgoing)["result"], {"decision": "cancel"}
         )
+        self.request(14)
+        self.assertFalse(self.rpc.pending)
+        self.assertIsNone(self.t["codexApproval"])
         self.rpc.event(
             dict(
                 method="turn/completed",

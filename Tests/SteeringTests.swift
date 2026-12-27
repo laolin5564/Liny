@@ -89,7 +89,24 @@ private enum SteeringTests {
         receive(queued)  // Stale replay must not recreate the original queue item.
         precondition(ws.history == [active] && ws.currentRunning?.id == first.id && active.answer.isEmpty)
         precondition(ws.matches(later.prompt).first?.id == first.sid, "Promoted messages remain searchable")
-        ws.draft.text = "新草稿"
+        do {
+            let writer = DraftMember(options: ws.options, assignment: "修改", writeScopes: ["Sources"])
+            let reader = DraftMember(options: ws.options, assignment: "复核", dependencies: [writer.id],
+                                     writeScopes: ["Tests"], followUpJID: Identity.new())
+            let planned = Draft(text: "先看这里", members: [writer, reader], proposalJID: Identity.new())
+            ws.draft = planned
+            ws.reuse(active)
+            var expected = planned
+            expected.text += "\n" + active.prompt
+            precondition(ws.draft == expected && ws.steeringTarget == nil && ws.outbox.isEmpty,
+                         "reusing a question preserves the current draft's team, scope and proposal")
+            ws.reuse(active, steering: step)
+            expected.text += "\n" + step.body
+            expected.attachments = [file]
+            precondition(ws.draft == expected && ws.steeringTarget == nil && ws.outbox.isEmpty,
+                         "reusing a follow-up preserves its files and the draft's recipients")
+        }
+        ws.draft = Draft(text: "新草稿")
         active.phase = "done"
         active.canSteer = false
         step.state = "error"

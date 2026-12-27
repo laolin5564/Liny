@@ -122,7 +122,8 @@ enum AgentClientTests {
             ws.bots == BotProfile.starting && ws.agents.map(\.id) == ["claude", "codex", "agy"],
             "legacy roster starts without Grok and unconfigured DeepSeek")
         let pending = try need(ws.outbox.first)
-        try check(pending.agent == "claude" && pending.instruction == nil, "legacy outbox")
+        try check(pending.agent == "claude" && pending.instruction == nil && pending.codexFast == nil,
+                  "legacy outbox has no speed override")
         try check(
             ws.draft.members == nil && pending.members == nil && pending.agentPresets == nil && pending.modelCatalog == nil,
             "legacy drafts and pending tasks have no guest metadata")
@@ -138,12 +139,16 @@ enum AgentClientTests {
 
     static func roster(_ ws: Workspace) throws {
         func provider(_ key: String, online: Bool = true) throws {
-            let models: [Row] =
+            var models: [Row] =
                 online
                 ? [
                     ["id": key + "-a", "title": key + " A", "alias": "", "efforts": ["low", "high"]],
                     ["id": key + "-b", "title": key + " B", "alias": "", "efforts": ["ultra", "none"]],
                 ] : []
+            if online && key == "codex" {
+                models[0]["supportsFast"] = false
+                models[1]["supportsFast"] = true
+            }
             let info: Row = [
                 "id": key, "title": AgentInfo.name(key), "available": online, "models": models,
                 "version": "1.2.3", "message": online ? "已连接" : "离线", "defaultModel": online ? key + "-a" : "",
@@ -162,6 +167,14 @@ enum AgentClientTests {
         ws.refreshAgents()
         try check(ws.agentChecks == ["codex", "agy"], "only enabled local agents checked")
         try provider("codex")
+        let beforeDevice = ws.device
+        ws.device = DeviceStatus()
+        ws.localAgents["codex"]?.authState = "official"
+        try check(ws.firstSubscription == "codex", "a slower lower-priority check cannot delay a ready account")
+        ws.localAgents["codex"]?.authState = "key"
+        try check(ws.firstSubscription == nil, "a key is not a client subscription")
+        ws.localAgents["codex"]?.authState = nil
+        ws.device = beforeDevice
         try provider("agy")
         try provider("deepseek")
         try check(ws.localAgents["deepseek"] == nil && ws.agentChecks.isEmpty, "ignore inactive provider report")
@@ -455,12 +468,59 @@ enum AgentClientTests {
         ws.select(original.id)
     }
 
+    static func byteDistinctDiffs(_ ws: Workspace, sid: String, jid: String) async throws {
+        let nfc = "caf\u{e9}.swift", nfd = "cafe\u{301}.swift"
+        let a = PendingPhoneDiff.key(jid, nfc), b = PendingPhoneDiff.key(jid, nfd)
+        try check(nfc == nfd && a != b, "diffs use literal Git path bytes")
+        let saved = try need(ws.indexedTurn(jid, in: sid))
+        var sample = saved
+        sample.files = [nfc, nfd].map { Change(path: $0, kind: "modified", plus: 1, minus: 1, binary: false) }
+        let inspector = (ws.inspectID, ws.inspectPath, ws.diffText)
+        defer {
+            ws.pendingDiff.removeValue(forKey: a)?.finish(nil)
+            ws.pendingDiff.removeValue(forKey: b)?.finish(nil)
+            (ws.inspectID, ws.inspectPath, ws.diffText) = inspector
+            ws.receive(Event(kind: "turn", turn: saved))
+        }
+        let other = SessionReference(sid: sid, kind: "change", title: "样例", jid: jid, path: nfd)
+        var single = sample
+        single.files.removeLast()
+        ws.receive(Event(kind: "turn", turn: single))
+        try check(!ws.hasReferenceSource(other), "canonical spelling cannot substitute for a missing file")
+        ws.receive(Event(kind: "turn", turn: sample))
+        ws.inspectID = jid
+        ws.inspectPath = nfc
+        ws.diffText = nil
+        let phone = Task { @MainActor in
+            let reply = try await ws.mobile(
+                method: "GET", path: "/diff?id=" + jid + "&path=caf%C3%A9.swift", body: [:], device: "test")
+            return reply["text"] as? String
+        }
+        let same = SessionReference(sid: sid, kind: "change", title: "样例", jid: jid, path: nfc)
+        let shared = Task { @MainActor in await ws.referencePreview(same) }
+        let separate = Task { @MainActor in await ws.referencePreview(other) }
+        for _ in 0..<200 {
+            if ws.pendingDiff[a]?.readers.count == 2 && ws.pendingDiff[b]?.readers.count == 1 { break }
+            await Task.yield()
+        }
+        try check(ws.pendingDiff[a]?.readers.count == 2 && ws.pendingDiff[b]?.readers.count == 1,
+                  "only byte-identical paths share a diff read")
+        ws.receive(Event(kind: "diff", jid: jid, path: nfd, text: "B"))
+        try check(ws.pendingDiff[a] != nil && ws.pendingDiff[b] == nil && ws.diffText == nil,
+                  "out-of-order NFD response cannot finish the NFC read or update its inspector")
+        ws.receive(Event(kind: "diff", jid: jid, path: nfc, text: "A"))
+        let received = try await phone.value
+        let first = await shared.value, second = await separate.value
+        try check(received == "A" && first == "A" && second == "B" && ws.diffText == "A" && ws.pendingDiff.isEmpty,
+                  "phone, inspector and both references received the exact patch")
+    }
+
     static func mobile(_ ws: Workspace, _ bot: BotProfile, second: URL) async throws {
         let device = "test-phone"
         let selected = try need(ws.current)
         let original = selected.draft
         let otherPID = ws.register(second.path)
-        let a: Row = ["provider": "codex", "mode": "edit", "model": "codex-b", "effort": "ultra"]
+        let a: Row = ["provider": "codex", "mode": "edit", "model": "codex-b", "effort": "ultra", "codexFast": true]
         let b: Row = ["botID": bot.id, "provider": "grok", "mode": "agent", "model": "wrong"]
         func get(_ path: String) async throws -> Row {
             try await ws.mobile(method: "GET", path: path, body: [:], device: device)
@@ -492,6 +552,13 @@ enum AgentClientTests {
         try check(
             (state["providers"] as? [Row])?.compactMap { $0["id"] as? String } == ["claude", "codex", "agy"],
             "phone offers only enabled agents")
+        let codex = try need((state["providers"] as? [Row])?.first { $0["id"] as? String == "codex" })
+        try check(codex["supportsCodexFast"] as? Bool == true &&
+                  (codex["models"] as? [Row])?.compactMap { $0["supportsFast"] as? Bool } == [false, true],
+                  "phone receives Codex host and model capabilities")
+        var malformed = a
+        malformed["codexFast"] = 1
+        try await denied("speed must be a boolean", body: request(selected.pid, [malformed]))
         try await denied("disabled member rejects the whole team", body: request(selected.pid, [a, ["provider": "grok"]]))
         try await denied("raw path", body: request(second.path, [a]))
         try await denied("unknown project", body: request(Identity.new(), [a]))
@@ -517,7 +584,8 @@ enum AgentClientTests {
         let batch = ws.library.pending
         try check(sids == batch.map(\.sid) && jids == batch.map(\.jid) && batch.count == 2, "mobile team receipt")
         try check(
-            batch[0].agent == "codex" && batch[0].effort == "ultra" && batch[0].mode == .edit, "mobile agent options")
+            batch[0].agent == "codex" && batch[0].effort == "ultra" && batch[0].mode == .edit &&
+                batch[0].codexFast == true, "mobile agent options")
         try check(
             batch[1].agent == bot.options.agent && batch[1].instruction == bot.role && batch[1].botID == bot.id,
             "mobile cannot override saved bot identity")
@@ -534,6 +602,7 @@ enum AgentClientTests {
         try check(try json(duplicate) == json(receipt) && ws.library.pending == batch, "durable retry is idempotent")
         let pending = try await get("/session?id=" + sids[1])
         let queued = try need((pending["turns"] as? [Row])?.first)
+        try check(pending["turnCount"] as? Int == 1, "mobile history includes pending turns in the full count")
         try check(
             queued["running"] as? Bool == true && queued["botName"] as? String == bot.name, "mobile pending thread")
         try check(ws.current == selected && ws.draft == original, "new mobile thread leaves desktop untouched")
@@ -556,6 +625,13 @@ enum AgentClientTests {
 
         try acknowledge(ws, batch[0], phase: "run")
         let running = try await get("/session?id=" + sids[0])
+        try check((running["session"] as? Row)?["codexFast"] as? Bool == true, "phone speed round trip")
+        let tag = try need(running["turnsTag"] as? String)
+        let unchanged = try await get("/session?id=" + sids[0] + "&knownTurns=" + tag)
+        try check(unchanged["turnsUnchanged"] as? Bool == true && unchanged["turns"] == nil &&
+            unchanged["session"] != nil, "matching mobile tag omits only the unchanged history")
+        let expanded = try await get("/session?id=" + sids[0] + "&details=1&knownTurns=" + tag)
+        try check(expanded["turns"] != nil && expanded["turnsTag"] as? String != tag, "details have their own scope")
         let live = try need((running["turns"] as? [Row])?.first)
         try check(
             live["activity"] as? String == "读取" && live["canCancel"] as? Bool == true, "live tool and cancellation")
@@ -567,7 +643,7 @@ enum AgentClientTests {
         try acknowledge(ws, batch[1])
         try await denied("cannot cancel completed task", path: "/action", body: ["id": jids[0], "action": "cancel"])
         try await denied("diff outside recorded changes", path: "/diff?id=" + jids[0] + "&path=unrelated")
-        let keyForDiff = jids[0] + "/资料 A.swift"
+        let keyForDiff = PendingPhoneDiff.key(jids[0], "资料 A.swift")
         let responder = Task { @MainActor in
             while ws.pendingDiff[keyForDiff] == nil && !Task.isCancelled { await Task.yield() }
             guard !Task.isCancelled else { return }
@@ -581,6 +657,26 @@ enum AgentClientTests {
         try check(
             preview["text"] as? String == "-before\n+after" && ws.pendingDiff.isEmpty && ws.diffText == nil,
             "phone receives only the requested change, leaving Mac inspector alone")
+        try check(
+            preview["pid"] as? String == otherPID && preview["sid"] as? String == sids[0]
+                && preview["jid"] as? String == jids[0] && preview["path"] as? String == "资料 A.swift"
+                && preview["revision"] as? String == "6166f88fd2b6c9d517c892218809dba4e3e09ac90b792b78f21919d92b567103",
+            "patch version identifies exactly the text returned for the original project and turn")
+        let recheck = Task { @MainActor in
+            while ws.pendingDiff.isEmpty && !Task.isCancelled { await Task.yield() }
+            guard !Task.isCancelled else { return }
+            try deliver(ws, ["kind": "diff", "jid": jids[0], "path": "资料 A.swift", "text": "-before\n+after"])
+        }
+        defer { recheck.cancel() }
+        let version = try await get("/diff?id=" + jids[0] + "&path=%E8%B5%84%E6%96%99%20A.swift&meta=1")
+        try await recheck.value
+        try check(
+            version["text"] == nil && version["sid"] as? String == sids[0]
+                && version["jid"] as? String == jids[0] && version["pid"] as? String == otherPID
+                && version["path"] as? String == "资料 A.swift"
+                && version["revision"] as? String == preview["revision"] as? String,
+            "recheck is bound to the same patch without redownloading the text")
+        try await byteDistinctDiffs(ws, sid: sids[0], jid: jids[0])
         let action: Row = ["id": jids[0], "action": "apply"]
         _ = try await post(action, path: "/action")
         try check(ws.localOps[jids[0]] == "apply", "mobile apply issued")
@@ -612,6 +708,25 @@ enum AgentClientTests {
         try check(
             (chat["session"] as? Row)?["pid"] as? String == "scratch"
                 && ws.library.pending.last?.project == Identity.chat.path, "special scratch project")
+        let firstFree = try need(ws.library.pending.last)
+        try acknowledge(ws, firstFree)
+        var latest = firstFree
+        latest.jid = Identity.new()
+        try acknowledge(ws, latest, phase: "run")
+        let lastPath = "/session?id=" + freeID + "&details=1"
+        let snapshot = try await get(lastPath)
+        let fullTag = try need(snapshot["turnsTag"] as? String)
+        let prefix = try need(snapshot["prefixTag"] as? String)
+        let hinted = lastPath + "&knownTurns=" + fullTag + "&knownPrefix=" + prefix
+        try acknowledge(ws, latest)
+        let tail = try await get(hinted)
+        try check(tail["turnCount"] as? Int == 2 && tail["turns"] == nil &&
+            (tail["lastTurn"] as? Row)?["id"] as? String == latest.jid &&
+            tail["turnsTag"] as? String != fullTag, "only the changed last turn crosses the link")
+        try acknowledge(ws, firstFree, changes: true)
+        let revised = try await get(hinted)
+        try check((revised["turns"] as? [Row])?.count == 2 && revised["prefixTag"] as? String != prefix,
+                  "changing a previous turn invalidates its prefix")
         try check(
             ws.library.selected == selected.id && ws.draft == original && ws.options == selected.options,
             "mobile calls never take control of Mac composer")
@@ -638,6 +753,17 @@ enum AgentClientTests {
             return try need(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? Row)
         }
         try check(ws.codexAccess == .full, "legacy library defaults to full access")
+        ws.options.model = "codex-b"
+        ws.options.effort = "ultra"
+        try check(try snapshot()["codexFast"] as? Bool == false, "new turn overrides a Fast CLI default")
+        ws.options.codexFast = true
+        let normal = try snapshot()
+        try check(normal["codexFast"] as? Bool == true && normal["effort"] as? String == "ultra",
+                  "Fast and Ultra are independent")
+        ws.options.model = "codex-a"
+        try check(!ws.offersCodexFast(ws.options) && (try snapshot())["codexFast"] as? Bool == false,
+                  "unsupported model cannot inherit fast")
+        ws.options.model = "codex-b"
         for mode in Mode.allCases {
             ws.options.mode = mode
             try check(try snapshot()["codexAccess"] as? String == "full", "permissions independent of mode")
@@ -647,14 +773,21 @@ enum AgentClientTests {
         ws.send()
         let submitted = try need(ws.outbox.first)
         ws.codexAccess = .auto
+        ws.options.codexFast = false
+        try check(submitted.codexFast == true && (try snapshot())["codexFast"] as? Bool == false,
+                  "queued speed independent of current selection")
+        ws.options.codexFast = true
         try check(submitted.codexAccess == .ask && ws.outbox.first == submitted, "queued permission snapshot")
         ws.chooseAgent("agy")
         try check(try snapshot()["codexAccess"] == nil, "other providers omit Codex permission")
+        try check(try snapshot()["codexFast"] == nil, "other providers omit speed")
         ws.chooseAgent("codex")
         try check(try snapshot()["codexAccess"] as? String == "auto", "restore permission with provider")
+        try check(try snapshot()["codexFast"] as? Bool == true, "restore fast when returning to Codex")
         ws.newConversation(project.id, force: true)
         ws.chooseAgent("codex")
         try check(ws.codexAccess == .auto, "new conversation remembers choice")
+        try check(ws.options.codexFast != true, "a new chat does not inherit Fast from provider preferences")
         ws.codexAccess = .full
         ws.select(sid)
         try check(ws.save(), "persist permission choices")
@@ -662,7 +795,8 @@ enum AgentClientTests {
         try check(
             stored.defaults.codexAccess == .full
                 && stored.sessions.first(where: { $0.id == sid })?.options.codexAccess == .auto
-                && ws.codexAccess == .auto, "per-conversation access independent of new default")
+                && stored.sessions.first(where: { $0.id == sid })?.options.codexFast == true
+                && ws.codexAccess == .auto, "per-conversation settings independent of new default")
         var request: Row = [
             "id": "first", "title": "批准命令", "detail": "测试命令",
             "choices": [["id": "accept", "label": "允许"], ["id": "decline", "label": "拒绝"]],
@@ -675,6 +809,20 @@ enum AgentClientTests {
                 == ["op": "codexApproval", "jid": submitted.jid, "requestId": "first", "choice": "accept"],
             "approval reply routed to pending request")
         try check(turn.approvalReply(requestID: "first", choice: "other") == nil, "unknown choice ignored")
+        var host = turn
+        host.botName = "小屿"
+        host.blocks = ["一", "二"].map { key in
+            Step(id: key, kind: "subagent", body: "检查", name: "同一模型", state: "busy", detail: "", provider: "codex")
+        }
+        host.approvalMemberJID = "二"
+        let item = try need(host.inboxQuestions(pid: project.id).first)
+        try check(item.phoneValue["member"] as? String == "Codex 2 · 主持人 小屿",
+                  "phone identifies the actual worker even with a Codex host and two identical model names")
+        try check(item.jid == host.jid && item.id == "first" && item.choices == host.pendingApproval?.choices,
+                  "delegated approval retains parent job, card and original choices")
+        host.approvalMemberJID = nil
+        try check(host.inboxQuestions(pid: project.id).first?.member == "小屿",
+                  "legacy cards never guess the first active worker")
         request["id"] = "second"
         try acknowledge(ws, submitted, phase: "run", approval: request)
         let next = try need(ws.currentRunning)
@@ -783,6 +931,7 @@ enum AgentClientTests {
         ws.draftMembers[0].assignment = " 看设计 "
         ws.draftMembers[1].options.model = "codex-b"
         ws.draftMembers[1].options.effort = "ultra"
+        ws.draftMembers[1].options.codexFast = true
         ws.draftMembers[1].assignment = "核对测试"
         try check(ws.options == host && ws.draftMembers[0].id != ws.draftMembers[1].id, "independent guest slots")
         ws.send()
@@ -806,16 +955,16 @@ enum AgentClientTests {
         try check(
             sent.members == [
                 AgentMember(provider: "codex", model: "codex-a", effort: "high", assignment: "看设计", codexAccess: .ask,
-                            memberID: draft.members?[0].id),
+                            codexFast: false, memberID: draft.members?[0].id),
                 AgentMember(provider: "codex", model: "codex-b", effort: "ultra", assignment: "核对测试", codexAccess: .ask,
-                            memberID: draft.members?[1].id),
+                            codexFast: true, memberID: draft.members?[1].id),
             ] && sent.sid == sid && sent.agent == host.agent && sent.model == host.model && sent.steerTo == nil,
             "one parent submission, two requested models and individual assignments")
         try check(ws.options == host && ws.draft.isBlank && ws.draft.members == nil, "sending clears only this draft")
         let encoded = try need(JSONSerialization.jsonObject(with: JSONEncoder().encode(sent)) as? Row)
         let guests = try need(encoded["members"] as? [Row])
         try check(
-            Set(guests[0].keys) == ["provider", "model", "effort", "assignment", "codexAccess", "memberID"]
+            Set(guests[0].keys) == ["provider", "model", "effort", "assignment", "codexAccess", "codexFast", "memberID"]
                 && guests[0]["memberID"] as? String == draft.members?[0].id
                 && guests[1]["memberID"] as? String == draft.members?[1].id
                 && guests[0]["codexAccess"] as? String == "ask", "wire format carries stable guest IDs and excludes local options")
@@ -826,6 +975,7 @@ enum AgentClientTests {
         ws.editRejected(try need(ws.outbox.first))
         try check(ws.draftMembers.map(\.id) == (draft.members ?? []).map(\.id)
                     && ws.draftMembers.map(\.assignment) == ["看设计", "核对测试"]
+                    && ws.draftMembers.last?.options.codexFast == true
                     && ws.draft.text == draft.text && ws.outbox.isEmpty,
                   "editing an unsent draft restores the selected guests and does not dispatch")
         ws.draftMembers = []
@@ -854,12 +1004,31 @@ enum AgentClientTests {
             "manual host switch and enabled routing choices for natural-language collaboration")
     }
 
+    static func checkDraftRoutingCache() throws {
+        let cache = DraftRoutingCache()
+        let prefix = String(repeating: "普通说明。\n", count: 2048)
+        let prompt = prefix + "大家一起上"
+        let first = cache.resolve(prompt)
+        try check(first.hasText && first.collaborationCue, "Read the collaboration cue in a long draft")
+        try check(first === cache.resolve(prompt), "Unrelated streaming updates reuse the text analysis")
+        let edited = cache.resolve(prefix + "查看第一行")
+        try check(edited !== first && !edited.collaborationCue, "A same-length edit must invalidate the cue")
+        let accented = cache.resolve("\u{E9}")
+        try check(accented !== cache.resolve("e\u{301}"), "A byte-level edit invalidates the routing revision")
+        let trimmed = cache.resolve("  一份草稿\n")
+        try check(trimmed.matches("一份草稿") && !trimmed.matches("另一草稿"), "A different hint replaces the match")
+        try check(!cache.resolve("\t　\n").hasText, "Whitespace alone does not display a routing hint")
+    }
+
     static func routePreview(_ ws: Workspace) throws {
+        try checkDraftRoutingCache()
         for text in [
             "自动协作 Claude Gemini 做分工", "带上 Claude 一起", "大家一起上", "多模型协作完成这个任务",
             "全面优化，由 Claude 作为主力，你们分工", "联合 GPT 和 DeepSeek 完成",
+            "优化样例，要求你开128个子agent全面执行", "启动 12 个子智能体",
         ] { try check(Draft(text: text).requestsCollaboration, "Return starts a new turn: " + text) }
-        for text in ["优化多模型协作的界面", "配合测试修改代码", "团队协作功能有问题", "解释一下「大家一起上」"] {
+        for text in ["优化多模型协作的界面", "配合测试修改代码", "团队协作功能有问题", "解释一下「大家一起上」",
+                     "不要开128个子agent", "开128个子agent的入口", "开128个子agent？"] {
             try check(!Draft(text: text).requestsCollaboration, "an ordinary request: " + text)
         }
         let old = try JSONDecoder().decode(Draft.self, from: Data(#"{"text":"旧草稿","attachments":[]}"#.utf8))
@@ -869,7 +1038,17 @@ enum AgentClientTests {
         ws.newConversation(project.id, force: true)
         let sid = try need(ws.library.selected)
         ws.chooseModel("codex-b", for: "codex")
-        ws.draft.text = " 把这件事做完 "
+        ws.draft = Draft(text: "大家一起上")
+        try check(ws.invitesCollaboration, "Natural-language cue")
+        ws.draft.solo = true
+        try check(!ws.invitesCollaboration, "Solo suppresses the cached wording")
+        ws.draftMembers = [DraftMember(options: ws.options)]
+        try check(ws.invitesCollaboration, "Explicit members take precedence over solo")
+        ws.draftMembers = []
+        try check(!ws.invitesCollaboration, "Removing members restores solo without a text edit")
+        ws.draft.solo = nil
+        try check(ws.invitesCollaboration, "Removing solo restores the original cue")
+        ws.draft = Draft(text: " 把这件事做完 ")
         try check(!ws.invitesCollaboration && ws.visibleRoute == nil, "nothing shown before the engine answers")
         let first = ws.routeSignature
         ws.requestRoute()
@@ -935,6 +1114,18 @@ enum AgentClientTests {
         ws.draft.text = ""
         ws.requestRoute()
         try check(ws.routeHint == nil && ws.routeAsked == nil, "an empty draft has no preview")
+        ws.draft.text = "开8个子agent并行，最后请 DeepSeek 复核"
+        ws.requestRoute()
+        let firstID = Identity.new(), lastID = Identity.new()
+        var worker = guest, reviewer = guest
+        worker["memberID"] = firstID
+        reviewer["memberID"] = lastID
+        reviewer["assignment"] = "只读：复核"
+        reviewer["dependencies"] = [firstID]
+        try answer(try need(ws.routeAsked).ticket, [worker, reviewer])
+        ws.adoptRoute()
+        try check(ws.draftMembers.map(\.id) == [firstID, lastID] &&
+                  ws.draftMembers.last?.dependencies == [firstID], "Adjusting a preview keeps review dependencies")
         ws.draft = Draft()
     }
 
@@ -1094,6 +1285,10 @@ enum AgentClientTests {
     }
 
     static func main() async throws {
+        if let argument = CommandLine.arguments.dropFirst().first, let phase = RecoveryPhase(rawValue: argument) {
+            try recoveryChild(phase)
+            return
+        }
         let scratch = fm.temporaryDirectory.appendingPathComponent(
             "MiniCode-agents-\(UUID().uuidString)", isDirectory: true)
         let root = scratch.appendingPathComponent("store", isDirectory: true)
@@ -1106,6 +1301,9 @@ enum AgentClientTests {
         setenv("MINICODE_HOME", root.path, 1)
         _ = NSApplication.shared
         try check(Identity.root.path == root.path, "temporary library only")
+        try checkRecovery(project: project)
+
+        try upgradeAndReopen(project: project)
         let oldID = try legacy(project: project)
         let ws = Workspace()
         ws.ready = true
@@ -1124,5 +1322,229 @@ enum AgentClientTests {
         try await teamProposal(ws)
         try phoneBox()
         print("Agent client tests passed (\(checks) checks)")
+    }
+}
+
+extension AgentClientTests {
+    enum RecoveryPhase: String {
+        case interrupt = "--interrupt-after-send"
+        case reopen = "--reopen-after-send"
+    }
+
+    // Both children use the disposable store before the regular suite takes its lease.
+    // A nonzero sentinel distinguishes the deliberate exit from an early lock refusal.
+    static func checkRecovery(project: URL) throws {
+        let sid = try legacy(project: project)
+        let original = try need(disk().pending.first)
+        for stage in [RecoveryPhase.interrupt, .reopen] {
+            let child = Process()
+            child.executableURL = try need(Bundle.main.executableURL)
+            child.arguments = [stage.rawValue]
+            child.environment = ["MINICODE_HOME": Identity.root.path]
+            try child.run()
+            child.waitUntilExit()
+            let expected: Int32 = stage == .interrupt ? 73 : 0
+            try check(child.terminationReason == .exit && child.terminationStatus == expected,
+                      "recovery stage \(stage.rawValue) exited with \(child.terminationStatus)")
+        }
+        let final = try disk()
+        try check(final.pending == [original] && final.tabOrder?.first == sid && final.tabOrder?.count == 3,
+                  "only the unacknowledged legacy request survives a clean second exit")
+        try check(final.selected == final.tabOrder?.last && final.closedTabs?.isEmpty != false,
+                  "reopened draft tab remains selected on disk")
+    }
+
+    static func recoveryChild(_ phase: RecoveryPhase) throws {
+        try check(Identity.root.deletingLastPathComponent().lastPathComponent.hasPrefix("MiniCode-agents-")
+                    && Identity.root.lastPathComponent == "store", "recovery requires a temporary library")
+        _ = NSApplication.shared
+        let saved = try disk()
+        let old = try need(saved.pending.first)
+        let ws = Workspace()
+        let original = try need(ws.conversation(old.sid))
+        try check(original.draft.text == "旧版草稿" && original.draft.attachments.map(\.name) == ["说明.txt"]
+                    && ws.library.startDraft == Draft(text: "首页草稿"), "recover drafts without stale imports")
+        let unsent = Draft(text: "未发出\n草稿 🌿", attachments: original.draft.attachments)
+        if phase == .interrupt {
+            ws.ready = true
+            ws.trackTab(old.sid)
+            ws.newConversation(original.pid, force: true)
+            ws.draft = unsent
+            ws.closeTab(try need(ws.library.selected))
+            ws.newConversation(original.pid, force: true)
+            ws.draft = Draft(text: "等待回执", attachments: unsent.attachments)
+            ws.send()
+            try check(ws.draft.isBlank && ws.outbox.count == 1 && (try disk()) == ws.library,
+                      "send commits drafts, tab state and outbox together before returning")
+            Darwin._exit(73)  // Skip close(), deferred saves and normal process cleanup.
+        }
+
+        let new = try need(saved.pending.last)
+        let closed = try need(ws.lastClosedTab)
+        try check(ws.library == saved && saved.pending.count == 2 && old.jid != new.jid
+                    && new.prompt == "等待回执" && new.attachments == unsent.attachments,
+                  "fresh process reads both original job IDs and complete payloads")
+        try check(ws.openTabs.map(\.id) == [old.sid, new.sid] && ws.current?.id == new.sid
+                    && ws.draft.isBlank && ws.outbox == [new], "restore active tab and scoped outbox")
+        for _ in 0..<2 { try acknowledge(ws, new, phase: "queued") }
+        try check(!ws.ready && ws.outbox.isEmpty && ws.library.pending == [old],
+                  "remove the acknowledged request before ready can resubmit it")
+        try deliver(ws, ["kind": "ready"])
+        try check(ws.history.map(\.jid) == [new.jid] && ws.queuedCount(in: new.sid) == 1
+                    && ws.library.pending == [old], "duplicate startup replay leaves a single queued turn")
+        ws.reopenTab()
+        try check(ws.current?.id == closed && ws.draft == unsent && ws.openTabs.map(\.id) == [old.sid, new.sid, closed],
+                  "restore closed tab with original draft and attachment")
+        ws.close()
+    }
+}
+
+// Observe the concrete send overload in this test target only. The generic
+// call still goes through the normal disconnected bridge for every fixture.
+extension EngineConnection {
+    @MainActor static var upgradePosts: [Submission]?
+
+    @MainActor func post(_ request: Submission) {
+        Self.upgradePosts?.append(request)
+        func forward<T: Encodable>(_ value: T) { post(value) }
+        forward(request)
+    }
+}
+
+extension AgentClientTests {
+    static func upgradeAndReopen(project: URL) throws {
+        // Use the legacy 1.0 keys plus later tab and annotation fields, omitting title and routing metadata.
+        // No current Library encoder participates in constructing the fixture.
+        let sid = try legacy(project: project)
+        var record = try need(JSONSerialization.jsonObject(with: Data(contentsOf: Identity.libraryURL)) as? Row)
+        let first = try need((record["sessions"] as? [Row])?.first)
+        let pid = try need(first["pid"] as? String)
+        let running = try need((record["pending"] as? [Row])?.first)
+        let jid = try need(running["jid"] as? String)
+        let imported = Identity.new()
+        let closed = Identity.new()
+        let previous = Identity.new()
+        let rejected = Identity.new()
+        let native = UUID().uuidString.lowercased()
+        var source = first
+        source["id"] = imported
+        source["label"] = "资料归档"
+        source["pinned"] = true
+        source["draft"] = ["text": "导入后还没发\n📎", "attachments": []] as Row
+        source["imported"] =
+            [
+                "source": "claude", "native": native, "count": 2, "partial": false, "hasAssistant": true,
+            ] as Row
+        var inactive = first
+        inactive["id"] = closed
+        inactive["label"] = "已关标签"
+        inactive["unread"] = true
+        var failed = running
+        failed["jid"] = rejected
+        failed["sid"] = closed
+        failed["rejection"] = "旧任务未发出"
+        record["sessions"] = [first, source, inactive]
+        record["tabOrder"] = [imported, sid]
+        record["closedTabs"] = [closed]
+        record["pending"] = [running, failed]
+        let note: Row = [
+            "id": ["file": "说明.txt", "location": ["new": 7]] as Row,
+            "excerpt": "› +旧行内容", "message": "保留注释",
+        ]
+        record["savedReviews"] = ["batches": [previous: [note]]]
+        let page: Row = [
+            "id": UUID().uuidString, "page": "index.html", "selector": "#title", "text": "标题",
+            "style": "font-size: 12px", "includeStyle": false, "message": "增大字号",
+        ]
+        record["webNotes"] = [pid: [page]]
+        try json(record).write(to: Identity.libraryURL)
+        let folder = Identity.root.appendingPathComponent("Imported")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let snapshot = folder.appendingPathComponent(imported + ".json")
+        let transcript: Row = [
+            "source": "claude", "native": native,
+            "messages": [["role": "user", "text": "旧问题"], ["role": "assistant", "text": "旧答案 📖"]],
+        ]
+        let original = try json(transcript)
+        try original.write(to: snapshot)
+        defer { try? fm.removeItem(at: snapshot) }
+
+        // A previous reply and an already accepted job are replayed before ready.
+        var prior = running
+        let fields: Row = [
+            "jid": previous, "mode": "edit", "prompt": "检查旧说明", "started": 11, "accepted": 12, "ended": 13,
+            "phase": "done", "error": "", "liveModel": "", "native": "local-only-native",
+            "blocks": [["id": "m/0", "kind": "text", "body": "往期正文", "name": "", "state": "ok", "detail": ""]],
+            "files": [["path": "说明.txt", "kind": "modified", "plus": 1, "minus": 1, "binary": false] as Row],
+            "conflicts": [], "written": [], "merge": "preview", "mergeError": "", "branch": "",
+            "fileCount": 1, "byteCount": 8, "inputTokens": 1, "outputTokens": 2, "cachedTokens": 0,
+            "writeTokens": 0, "duration": 10, "steps": 1,
+        ]
+        prior.merge(fields) { _, new in new }
+        EngineConnection.upgradePosts = []
+        defer { EngineConnection.upgradePosts = nil }
+        func launch(_ reopening: Bool) throws {
+            let ws = Workspace()
+            defer { ws.close() }
+            let pending = try need(ws.library.pending.first { $0.jid == rejected })
+            try check(pending.sid == closed && pending.rejection == "旧任务未发出", "rejected task retained")
+            try check(ws.outbox.map(\.id) == (reopening ? [] : [jid]), "durable outbox across upgrade")
+            let active = try JSONDecoder().decode(Submission.self, from: json(running))
+            try deliver(ws, ["kind": "turn", "turn": prior])
+            try acknowledge(ws, active, phase: "run")
+            try acknowledge(ws, active, phase: "run")
+            try check(!ws.ready && ws.library.pending == [pending], "ack reconciled before ready")
+            try deliver(ws, ["kind": "ready"])
+            try deliver(ws, ["kind": "ready"])
+            try check(ws.current?.id == sid && ws.currentProject?.id == pid, "selected project and conversation")
+            try check(ws.library.sessions.map(\.id) == [sid, imported, closed], "upgrade session identity and order")
+            try check(ws.openTabs.map(\.id) == [imported, sid] && ws.library.closedTabs == [closed], "restored tabs")
+            try check(ws.openTabs.first?.pinned == true && ws.conversation(closed)?.unread == true, "tab metadata")
+            try check(ws.current?.label == "历史会话" && ws.options.model == "claude-sonnet-5-6", "legacy title and model")
+            try check(ws.draft.text == "旧版草稿" && ws.draft.attachments.map(\.name) == ["说明.txt"], "draft attachment")
+            try check(
+                ws.openTabs.first?.draft.text == "导入后还没发\n📎" && ws.library.startDraft == Draft(text: "首页草稿"),
+                "independent imported and home drafts")
+            let origin = try need(ws.conversation(imported)?.imported)
+            let messages = try ImportedTranscript.read(root: Identity.root, sid: imported, origin: origin)
+            try check(
+                messages.map(\.role) == [.user, .assistant] && messages.map(\.text) == ["旧问题", "旧答案 📖"],
+                "original imported turns")
+            try check(
+                ws.history.map(\.id) == [previous, jid] && ws.history.first?.blocks.first?.body == "往期正文",
+                "old history replayed exactly once")
+            try check(
+                ws.active.map(\.id) == [jid] && ws.currentRunning?.started == 33 && ws.currentRunning?.accepted == 34,
+                "original active job and acceptance")
+            let review = try need(ws.library.reviewNotes[previous].first)
+            try check(
+                review.id.file == ws.history.first?.files.first?.path && review.id.location.new == 7
+                    && review.excerpt == "› +旧行内容" && review.message == "保留注释" && ws.library.reviewNotes[jid].isEmpty,
+                "review remains on its original reply")
+            let web = try need(ws.library.webNotes?[pid]?.first)
+            try check(
+                web.page == "index.html" && web.selector == "#title" && web.message == "增大字号" && !web.includeStyle,
+                "web annotation keeps project binding and preferences")
+            if reopening {
+                try acknowledge(ws, active)
+                try check(
+                    ws.active.isEmpty && ws.history.map(\.id) == [previous, jid], "recovered job finished in place")
+            }
+            try check(ws.save() && (try disk()) == ws.library && ws.library.pending == [pending], "durable upgrade")
+            try check(try Data(contentsOf: snapshot) == original, "imported history remains byte-identical")
+            try check(EngineConnection.upgradePosts == [], "no submission during upgrade, replay or reconnect")
+            if reopening {
+                // Positive control: a genuinely unacknowledged item must reach the observer.
+                var unseen = active
+                unseen.jid = Identity.new()
+                ws.library.pending.append(unseen)
+                try deliver(ws, ["kind": "ready"])
+                try check(EngineConnection.upgradePosts == [unseen], "only unseen work is sent")
+                ws.library.pending.removeAll { $0.jid == unseen.jid }
+            }
+        }
+        try launch(false)
+        try launch(true)
+        try check(EngineConnection.upgradePosts?.count == 1, "closing did not resubmit any work")
     }
 }

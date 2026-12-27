@@ -11,6 +11,8 @@ import copy
 import json
 import re
 import time
+from bisect import bisect_right
+from collections import Counter
 from pathlib import Path
 
 import changes
@@ -59,7 +61,7 @@ BROKEN = (TypeError, KeyError, AttributeError, OSError, RuntimeError)
 PUBLIC = (
     "jid", "sid", "project", "provider", "botName", "model", "liveModel", "mode",
     "prompt", "started", "ended", "phase", "files", "written", "conflicts", "merge",
-    "revertedPaths", "questions", "questionOnly",
+    "revertedPaths", "questions", "questionOnly", "interrupted",
 )
 
 _line = team_brief._line
@@ -85,25 +87,34 @@ def _clip(text, size, front=0.25):
 
 def _transcript(messages, budget):
     """Render (label, text, is_user) rows: the opening question and latest messages."""
-    pieces = [f"{label}：\n{text}" for label, text, _ in messages]
-    full = "\n\n".join(pieces)
-    if len(full) <= budget:
-        return full
+    def render(index):
+        label, text, _ = messages[index]
+        return f"{label}：\n{text}"
+
+    # Count the heading and separator before allocating text. Large imports
+    # only need the first question and a handful of messages from the end.
+    room = budget + 2
+    for label, text, _ in messages:
+        room -= len(label) + len(text) + 4
+        if room < 0:
+            break
+    else:
+        return "\n\n".join(render(i) for i in range(len(messages)))
     first = next((i for i, row in enumerate(messages) if row[2]), -1)
     opening = ""
     if 0 <= first < len(messages) - 1:
-        opening = _clip(pieces[first], min(1500, budget // 4), 0.75)
+        opening = _clip(render(first), min(1500, budget // 4), 0.75)
     left = budget - len(opening) - 40
     keep = []
-    for index in range(len(pieces) - 1, first if opening else -1, -1):
-        piece = pieces[index]
+    for index in range(len(messages) - 1, first if opening else -1, -1):
+        piece = render(index)
         if len(piece) + 2 > left:
             if not keep:
                 keep.append(_clip(piece, left - 2))
             break
         keep.append(piece)
         left -= len(piece) + 2
-    omitted = len(pieces) - len(keep) - bool(opening)
+    omitted = len(messages) - len(keep) - bool(opening)
     parts = [opening] if opening else []
     if omitted:
         parts.append(f"（此处省略 {omitted} 条消息）")
@@ -118,9 +129,9 @@ def _agent(provider):
     return team_brief.TITLES.get(provider) or _line(provider) or "智能体"
 
 
-def _started(row):
+def _order(row):
     value = row.get("started")
-    return value if isinstance(value, (int, float)) else 0
+    return (value if isinstance(value, (int, float)) else 0, row["jid"])
 
 
 def _when(value):
@@ -170,7 +181,7 @@ def _guidance(block):
 
 def _messages(row):
     result = []
-    partial = "" if row.get("phase") == "done" else "（未完成）"
+    partial = "（未完成）" if row.get("phase") != "done" or row.get("interrupted") else ""
     if prompt := _text(row.get("prompt")):
         result.append(("用户", prompt, True))
     for block in _blocks(row):
@@ -208,6 +219,8 @@ def _source(ref, turn, turns, *, ended=True):
         or ref["jid"] == turn.get("jid")
     ):
         raise ValueError("引用的来源已不存在，请重新选择。")
+    if row.get("jid") != ref["jid"]:
+        raise ValueError("引用的轮次与来源记录不一致，请重新选择。")
     if ended and row.get("phase") not in END:
         raise ValueError("引用的回复尚未结束，请稍后再试。")
     return row
@@ -245,32 +258,83 @@ def _public(row, runs):
     return result
 
 
-def _session(ref, turn, turns, runs, limit):
-    rows = [
-        row
-        for row in list(turns.values())
-        if isinstance(row, dict)
-        and row.get("sid") == ref["sid"]
-        and row.get("jid") != turn.get("jid")
-        and not row.get("_parent")
-    ]
-    rows.sort(key=lambda row: (_started(row), row["jid"]))
+def _histories(refs, turn, turns):
+    """Group only the requested conversations, once per enqueue under the engine lock."""
+    remaining = Counter(ref["sid"] for ref in refs if ref["kind"] == "session")
+    histories = {sid: [] for sid in remaining}
+    if len(histories) == 1:
+        # The common case needs no hash lookup per turn.
+        sid = next(iter(histories))
+        histories[sid] = [
+            row for row in turns.values() if isinstance(row, dict) and row.get("sid") == sid
+        ]
+    else:
+        for row in turns.values():
+            if isinstance(row, dict) and isinstance(sid := row.get("sid"), str) and sid in histories:
+                histories[sid].append(row)
+    current = turn.get("jid")
+    for sid, rows in histories.items():
+        # A stale index entry must not contribute another turn's text or
+        # select the project used for an open-ended snapshot.
+        histories[sid] = sorted(
+            (
+                row for row in rows
+                if not row.get("_parent") and isinstance(jid := row.get("jid"), str)
+                and jid != current and turns.get(jid) is row
+            ),
+            key=_order,
+        )
+    return histories, remaining
+
+
+def _session_rows(ref, turn, turns, rows, snapshots):
+    """Find the effective cutoff before building an already selected snapshot."""
+    stop = len(rows)
     if ref.get("jid"):
-        _source(ref, turn, turns, ended=False)
-        rows = rows[: [row["jid"] for row in rows].index(ref["jid"]) + 1]
-    rows = [
-        row
-        for row in rows
-        if row.get("phase") == "done"
-        or (row.get("phase") in END and any(not m[2] for m in _messages(row)))
-    ]
-    if rows:
-        rows = [row for row in rows if row.get("project") == rows[-1].get("project")]
+        end = _source(ref, turn, turns, ended=False)
+        stop = bisect_right(rows, _order(end), key=_order)
+        # A legacy NaN timestamp breaks the ordering required by bisect.
+        # Anchor the excerpt to the exact selected record even in that case.
+        if not stop or rows[stop - 1] is not end:
+            stop = next((i for i, row in enumerate(rows, 1) if row is end), 0)
+    project = rows[stop - 1].get("project") if stop else None
+    selected = []
+    for index in range(stop - 1, -1, -1):
+        row = rows[index]
+        if row.get("project") != project:
+            continue
+        phase = row.get("phase")
+        if phase not in END:
+            continue
+        if phase != "done" and all(is_user for _, _, is_user in _messages(row)):
+            continue
+        if not selected:
+            # Open, running and explicit cutoffs can resolve to the same turn.
+            ref["jid"] = row["jid"]
+            key = (ref["sid"], ref["jid"])
+            if key in snapshots:
+                return []
+            snapshots.add(key)
+        selected.append(row)
+    if not selected:
+        raise ValueError("所选会话没有可引用的内容。")
+    selected.reverse()
+    return selected
+
+
+def _session(rows, runs, limit, shared):
     recent = [message for row in rows[-RECENT_TURNS:] for message in _messages(row)]
     if not recent:
         raise ValueError("所选会话没有可引用的内容。")
-    # Records which turn the snapshot ends at, even if the client left it open.
-    ref["jid"] = rows[-1]["jid"]
+
+    def public(row):
+        if shared is None:
+            return _public(row, runs)
+        # _histories checked that each jid names exactly this source row.
+        jid = row["jid"]
+        if jid not in shared:
+            shared[jid] = _public(row, runs)
+        return shared[jid]
 
     head = f"会话快照，共 {len(rows)} 轮"
     if when := _when(rows[-1].get("started")):
@@ -280,7 +344,7 @@ def _session(ref, turn, turns, runs, limit):
     budget = min(SUMMARY, limit // 2)
     try:
         summary = context_journal.brief(
-            [_public(row, runs) for row in rows], budget=budget
+            [public(row) for row in rows], budget=budget
         )["summary"]
     except (ValueError, *BROKEN) as exc:
         raise ValueError("无法整理所选会话，请改为引用单条回复。") from exc
@@ -419,7 +483,6 @@ def _import(ref, turn, turns, runs, limit):
 
 
 READERS = {
-    "session": _session,
     "reply": _single_reply,
     "member": _member_reply,
     "change": _change,
@@ -465,9 +528,27 @@ def capture(items, turn, turns, runs) -> list[dict]:
         selected.setdefault(key, ref)
     runs, result = Path(runs), []
     limit = min(ITEM, max(512, TOTAL // max(len(selected), 1)))
+    histories = None
+    snapshots = set()
     for ref in selected.values():
         try:
-            excerpt = READERS[ref["kind"]](ref, turn, turns, runs, limit)
+            if ref["kind"] == "session":
+                if histories is None:
+                    histories, remaining = _histories(selected.values(), turn, turns)
+                    shared = {sid: {} for sid, count in remaining.items() if count > 1}
+                sid = ref["sid"]
+                rows = _session_rows(ref, turn, turns, histories[sid], snapshots)
+                # Share detached summary inputs only across overlapping cutoffs
+                # in this enqueue. Release them on the last selection per sid.
+                if rows:
+                    excerpt = _session(rows, runs, limit, shared.get(sid))
+                remaining[sid] -= 1
+                if not remaining[sid]:
+                    shared.pop(sid, None)
+                if not rows:
+                    continue
+            else:
+                excerpt = READERS[ref["kind"]](ref, turn, turns, runs, limit)
         except BROKEN as exc:
             raise ValueError("来源记录不完整，无法引用。") from exc
         result.append({**ref, "excerpt": excerpt})

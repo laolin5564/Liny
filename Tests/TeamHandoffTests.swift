@@ -103,6 +103,54 @@ private enum TeamHandoffTests {
             precondition(text.contains(reason) && text.contains("非最终结果") && text.contains("阶段性回复"))
             precondition(text.contains("执行片段") && (phase != "error" || text.contains("模拟中断")))
         }
+
+        // A conflicted merge goes back to its own conversation, with the patches of the blocked text files.
+        var blocked = turn(path)
+        blocked.sid = current.id
+        blocked.provider = current.options.provider
+        blocked.botID = current.options.botID
+        blocked.mode = .agent
+        blocked.merge = "partial"
+        blocked.files = [
+            Change(path: "Sources/甲.swift", kind: "modified", plus: 3, minus: 1, binary: false),
+            Change(path: "图.png", kind: "modified", plus: 0, minus: 0, binary: true),
+            Change(path: "Sources/乙.swift", kind: "added", plus: 2, minus: 0, binary: false),
+        ]
+        blocked.conflicts = ["Sources/甲.swift", "图.png"]
+        blocked.written = ["Sources/乙.swift"]
+        precondition(blocked.conflictedFiles.map(\.path) == ["Sources/甲.swift"] && ws.canResolveConflicts(blocked))
+        for merge in ["undoConflict", "applied", "reverted"] {
+            var settled = blocked
+            settled.merge = merge
+            precondition(settled.conflictedFiles.isEmpty && !ws.canResolveConflicts(settled))
+        }
+        let draftBefore = ws.draft
+        ws.resolveConflicts(blocked)
+        precondition(ws.library.pending.count == 1)
+        let sent = ws.library.pending[0]
+        precondition(sent.sid == current.id && sent.agent == blocked.agent && sent.mode == .agent)
+        precondition(sent.prompt.contains("- Sources/甲.swift") && !sent.prompt.contains("图.png"))
+        precondition(!sent.prompt.contains("乙.swift"))
+        precondition(
+            sent.sessionRefs
+                == [
+                    SessionReference(
+                        sid: current.id, kind: "change", title: "Sources/甲.swift", jid: blocked.jid,
+                        path: "Sources/甲.swift")
+                ])
+        precondition(ws.draft == draftBefore && ws.library.sessions.first { $0.id == current.id }?.draft == saved)
+        // The first request is still on its way. A second click must not send another.
+        precondition(!ws.canResolveConflicts(blocked))
+        ws.resolveConflicts(blocked)
+        precondition(ws.library.pending.count == 1)
+        var many = blocked
+        many.sid = ws.current!.id
+        many.files = (1...15).map { Change(path: "f\($0).txt", kind: "modified", plus: 1, minus: 1, binary: false) }
+        many.conflicts = many.files.map(\.path)
+        ws.resolveConflicts(many)
+        let bulk = ws.library.pending.last!
+        precondition(bulk.sid == many.sid && bulk.sessionRefs?.count == Workspace.conflictPatchLimit)
+        precondition(bulk.prompt.contains("- f15.txt") && bulk.prompt.contains("前 12 个文件"))
         print("Team handoff tests passed")
     }
 

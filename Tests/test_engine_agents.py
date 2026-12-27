@@ -700,6 +700,22 @@ class AgentRouteTest(unittest.TestCase):
         )
         self.assertFalse(self.mini.attempts or self.local.attempts)
 
+    def test_exception_completes_only_the_failing_provider_check_and_allows_retry(self):
+        self.configure(["codex"])
+        self.probe.side_effect = [RuntimeError("fixture-private"), dict(
+            id="codex", title="Codex", available=True, authState="official",
+            models=[], version="", message="已登录",
+        )]
+        for expected in (False, True):
+            self.client.command({"op":"providers", "provider":"codex"})
+            self.client.idle()
+            events = [e for e in self.client.history if e["kind"] == "provider"]
+            row = events[-1]["providerInfo"]
+            self.assertEqual(row["id"], "codex")
+            self.assertIs(row["available"], expected)
+            self.assertEqual(row["authState"], "official" if expected else "unknown")
+            self.assertNotIn("fixture-private", str(self.client.history))
+
     def test_provider_model_and_bot_fields_checked_before_dispatch(self):
         for bad in (
             {"provider": "unsupported"},

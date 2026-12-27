@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 import unicodedata
 import uuid
+from collections import defaultdict
 from pathlib import PurePosixPath
 
 
@@ -53,23 +55,38 @@ def ancestors(members):
     for key, deps in jobs.items():
         if key in deps or not deps.issubset(jobs):
             raise ValueError("协作依赖只能指向本轮的其他成员。")
-    result = {}
-    while len(result) < len(jobs):
-        # Always break ties in roster order, regardless of completion timing.
-        ready = next(
-            (key for key, deps in jobs.items() if key not in result and deps.issubset(result)),
-            None,
-        )
-        if ready is None:
-            raise ValueError("协作成员之间存在循环依赖，请调整前置任务。")
-        required = jobs[ready].copy()
-        for key in jobs[ready]:
-            required.update(result[key])
-        result[ready] = [key for key in result if key in required]
+    # A newly unlocked job can precede an already ready sibling in roster order.
+    waiting = {key: len(deps) for key, deps in jobs.items()}
+    consumers = defaultdict(list)
+    ready = []
+    for index, deps in enumerate(jobs.values()):
+        if not deps:
+            ready.append(index)
+        for key in deps:
+            consumers[key].append(index)
+    result, rank = {}, {}
+    while ready:
+        key = members[heapq.heappop(ready)]["memberID"]
+        required = jobs[key].copy()
+        for dep in jobs[key]:
+            required.update(result[dep])
+        rank[key] = len(result)
+        result[key] = sorted(required, key=rank.__getitem__)
+        for index in consumers.get(key, ()):
+            child = members[index]["memberID"]
+            waiting[child] -= 1
+            if waiting[child] == 0:
+                heapq.heappush(ready, index)
+    if len(result) != len(jobs):
+        raise ValueError("协作成员之间存在循环依赖，请调整前置任务。")
     return result
 
 
 def order(records):
+    # The scheduler launches and counts outcomes by child job, independently
+    # of member IDs. Two owners of the same checkpoint can never both finish.
+    if len({r["jid"] for r in records}) != len(records):
+        raise ValueError("本轮有重复的协作任务编号，无法区分成员的执行记录。")
     jobs = {r["member"]["memberID"]: r for r in records}
     graph = ancestors([r["member"] for r in records])
     return [(jobs[key], [jobs[parent] for parent in deps]) for key, deps in graph.items()]
@@ -89,24 +106,37 @@ def _path_key(path):
 
 def refresh_scopes(parent):
     """An overlap is advisory, including when two consecutive edits are intentional."""
-    scopes = {}
     cards = [b for b in parent["blocks"] if b["kind"] == "subagent"]
-    for card in cards:
-        scopes[card["id"]] = [(s, _path_key(s)) for s in card.get("writeScopes", [])]
-    for card in cards:
-        overlaps = []
-        for peer in cards:
-            if card is peer:
-                continue
-            for name, left in scopes[card["id"]]:
-                if any(
-                    left.is_relative_to(right) or right.is_relative_to(left)
-                    for _, right in scopes[peer["id"]]
-                ):
-                    overlaps.append(f"{name}（{peer['memberID'][:8]}）")
+    # Index path components, not string prefixes (src and src2 are siblings).
+    # A directory can cover several of a peer's paths but warrants just one warning.
+    owners, below = defaultdict(set), defaultdict(set)
+    scopes = []
+    for index, card in enumerate(cards):
+        paths = [(name, _path_key(name).parts) for name in card.get("writeScopes", [])]
+        scopes.append(paths)
+        for _, parts in paths:
+            owners[parts].add(index)
+            for depth in range(len(parts)):
+                below[parts[:depth]].add(index)
+    for index, (card, paths) in enumerate(zip(cards, scopes)):
+        matches = defaultdict(list)
+        for name, parts in paths:
+            peers = owners[parts].union(below.get(parts, ()))
+            for depth in range(len(parts)):
+                peers.update(owners.get(parts[:depth], ()))
+            peers.discard(index)
+            for peer in peers:
+                matches[peer].append(name)
+        overlaps = [
+            f"{name}（{cards[peer]['memberID'][:8]}）"
+            for peer in sorted(matches) for name in matches[peer]
+        ]
         card["scopeWarning"] = (
             "工作范围重叠，合并时将检查冲突：" + "、".join(overlaps) if overlaps else ""
         )
+
+
+_LEGACY_MERGE = "\n\n未并入主持人的副本。"
 
 
 def answered(card):
@@ -114,7 +144,7 @@ def answered(card):
     return card["state"] == "ok" or (
         card["state"] == "error"
         and "mergeState" not in card
-        and "\n\n未并入主持人的副本。" in card.get("detail", "")
+        and _LEGACY_MERGE in card.get("detail", "")
     )
 
 
@@ -133,18 +163,30 @@ def lookup(turns, turn, child_id):
             None,
         )
         if card:
-            return ensure_identity(dict(rec["member"]), child_id), card, prior
+            source = ensure_identity(dict(rec["member"]), child_id)
+            # 1.x cards omit memberID. A later card must still belong to
+            # the same participant, even when several share a model.
+            if any(card.get(key) and card[key] != source[key] for key in ("provider", "memberID")):
+                raise ValueError("追问卡片与原成员记录不一致。")
+            return source, card, prior
     raise ValueError("在本对话中找不到要追问的成员记录。")
+
+
+def _follow_up_source(turns, turn, member):
+    # Recheck at dispatch: automatic follow-ups and restored jobs may not
+    # have passed through the explicit invitation path in this process.
+    source, card, prior = lookup(turns, turn, member["followUpJID"])
+    if member["provider"] != source["provider"] or (
+        member.get("memberID") and member["memberID"] != source["memberID"]
+    ):
+        raise ValueError("追问对象与原成员记录不一致。")
+    return source, card, prior
 
 
 def follow_up(turns, turn, member):
     if not member.get("followUpJID"):
         return ensure_identity(dict(member))
-    source, _, _ = lookup(turns, turn, member["followUpJID"])
-    if member["provider"] != source["provider"] or (
-        member.get("memberID") and member["memberID"] != source["memberID"]
-    ):
-        raise ValueError("追问对象与原成员记录不一致。")
+    source, _, _ = _follow_up_source(turns, turn, member)
     # Do not import an old round's graph. A single original card can be addressed alone.
     return dict(
         source,
@@ -158,15 +200,20 @@ def follow_up(turns, turn, member):
 def prior_context(turns, turn, member):
     if not member.get("followUpJID"):
         return None
-    source, card, prior = lookup(turns, turn, member["followUpJID"])
+    source, card, prior = _follow_up_source(turns, turn, member)
+    state, reply, merge = card["state"], card["detail"], card.get("mergeDetail", "")
+    if state == "error" and answered(card):
+        state = "ok"  # Only integration failed. Keep its note separate from the answer.
+        reply, marker, reason = reply.rpartition(_LEGACY_MERGE)
+        merge = merge or marker.lstrip() + reason
     return {
         "memberID": source["memberID"],
         "原问题": prior["prompt"],
         "原分工": card["body"],
-        "执行状态": card["state"],
-        "原答复": card["detail"],
+        "执行状态": state,
+        "原答复": reply,
         "原改动": card.get("changedPaths", []),
-        "原合并情况": card.get("mergeDetail", ""),
+        "原合并情况": merge,
     }
 
 

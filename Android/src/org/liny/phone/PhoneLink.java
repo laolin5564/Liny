@@ -1,7 +1,9 @@
 package org.liny.phone;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -14,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import java.util.HashSet;
+import java.util.concurrent.ForkJoinPool;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
@@ -32,6 +36,31 @@ final class PhoneLink {
         Failure(int status, String message) {
             super(message);
             this.status = status;
+        }
+    }
+
+    // Only reads are cancellable. Never infer a write's outcome from a
+    // network switch or from the renderer discarding its local request.
+    static final class Read {
+        private Closeable transport;
+        private boolean cancelled;
+
+        synchronized void attach(Closeable connection) throws IOException {
+            if (cancelled) throw new IOException("读取已取消。");
+            transport = connection;
+        }
+
+        synchronized void cancel() {
+            if (cancelled) return;
+            cancelled = true;
+            Closeable connection = transport;
+            transport = null;
+            if (connection == null) return;
+            // Closing TLS can wait for a stream lock. Keep it off the main
+            // thread and the synchronous JavascriptInterface thread.
+            ForkJoinPool.commonPool().execute(() -> {
+                try { connection.close(); } catch (IOException | RuntimeException ignored) {}
+            });
         }
     }
 
@@ -79,17 +108,68 @@ final class PhoneLink {
         if (previous != null) {
             // Changing networks verifies the original credential, including when scanning a fresh QR.
             PhoneLink next = new PhoneLink(addr.origin.toASCIIString(), previous.token);
-            next.request("GET", "/state", new JSONObject()).getJSONArray("projects");
+            JSONObject state = next.request("GET", "/state", new JSONObject());
+            // The new WebView has no cached directory to resolve an abbreviated reply.
+            if (state.optJSONArray("projects") == null || state.optJSONArray("sessions") == null
+                || state.optJSONArray("providers") == null || state.optJSONArray("bots") == null
+                || (state.has("providersUnchanged") && !Boolean.FALSE.equals(state.opt("providersUnchanged")))) {
+                throw new Failure(502, "新地址没有返回完整的电脑状态，已保留原连接。");
+            }
             return next;
         }
         if (addr.code == null) throw new Failure(400, "请使用带配对码的完整链接，或直接扫码。");
         JSONObject body = new JSONObject().put("code", addr.code).put("name", "Android");
-        JSONObject reply = call(addr, addr.code, "POST", "/pair", body);
+        JSONObject reply = call(addr, addr.code, "POST", "/pair", body, null);
         return new PhoneLink(addr.origin.toASCIIString(), reply.getString("token"));
     }
 
     JSONObject request(String method, String path, JSONObject body) throws Exception {
-        return call(new Address(origin), token, method, path, body);
+        return request(method, path, body, null);
+    }
+
+    JSONObject request(String method, String path, JSONObject body, Read read) throws Exception {
+        JSONObject reply = call(new Address(origin), token, method, path, body, "GET".equals(method) ? read : null);
+        if ("POST".equals(method)) checkReceipt(path, body, reply);
+        return reply;
+    }
+
+    // A 200 envelope alone must not consume a pending request or clear the pairing.
+    // 502 keeps the original requestID available for reconciliation after reconnect.
+    private static void checkReceipt(String path, JSONObject body, JSONObject reply) throws Failure {
+        switch (path) {
+            case "/send": case "/work": case "/compose":
+                JSONArray sessions = reply.optJSONArray("sids");
+                JSONArray targets = body.optJSONArray("targets");
+                String sid = body.optString("sid", "");
+                // Templates expand on the desktop. Older peers may return only sids.
+                if (!validIDs(sessions)
+                    || (!body.has("teamPreset") && (targets == null || targets.length() != sessions.length()))
+                    || (!sid.isEmpty() && (sessions.length() != 1 || !sid.equals(sessions.opt(0))))) {
+                    throw new Failure(502, "电脑返回的对话编号与本次任务不符，正在核对。");
+                }
+                if (reply.has("jids")) {
+                    JSONArray jobs = reply.optJSONArray("jids");
+                    if (!validIDs(jobs) || jobs.length() != sessions.length()) {
+                        throw new Failure(502, "电脑返回的任务编号不完整，正在核对。");
+                    }
+                }
+                break;
+            case "/answer": case "/action": case "/revoke":
+                Object ok = reply.opt("ok");
+                if (Boolean.FALSE.equals(ok)) throw new Failure(400, reply.optString("error", "电脑未接受请求。"));
+                if (!Boolean.TRUE.equals(ok)) throw new Failure(502, "没有收到电脑的确认，请核对最新状态。");
+                break;
+        }
+    }
+
+    private static boolean validIDs(JSONArray values) {
+        if (values == null || values.length() == 0) return false;
+        HashSet<String> seen = new HashSet<>();
+        for (int i = 0; i < values.length(); i++) {
+            Object value = values.opt(i);
+            if (!(value instanceof String) || ((String) value).trim().isEmpty() || !seen.add((String) value)) return false;
+        }
+        return true;
     }
 
     private static String checkKey(String value) throws Failure {
@@ -112,7 +192,7 @@ final class PhoneLink {
         return out.toString();
     }
 
-    private static JSONObject call(Address addr, String secret, String method, String path, JSONObject body) throws Exception {
+    private static JSONObject call(Address addr, String secret, String method, String path, JSONObject body, Read read) throws Exception {
         byte[] key = DECODER.decode(secret);
         String channel = hex(MessageDigest.getInstance("SHA-256").digest(key));
         String id = hex(random(16));
@@ -129,7 +209,7 @@ final class PhoneLink {
         byte[] bytes = new JSONObject().put("channel", channel).put("id", id)
             .put("packet", ENCODER.encodeToString(packed)).toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_REQUEST) throw new Failure(413, "内容过大，请分开发送。");
-        byte[] reply = addr.direct ? direct(addr.origin, bytes) : relay(addr.origin, bytes);
+        byte[] reply = addr.direct ? direct(addr.origin, bytes, read) : relay(addr.origin, bytes, read, "/pair".equals(path));
         JSONObject data = new JSONObject(new String(reply, StandardCharsets.UTF_8));
         if (!id.equals(data.getString("id")) || !channel.equals(data.getString("channel"))) {
             throw new Failure(502, "回复与请求不匹配，请重试。");
@@ -142,14 +222,16 @@ final class PhoneLink {
         JSONObject message = new JSONObject(new String(plain, StandardCharsets.UTF_8));
         JSONObject result = message.getJSONObject("body");
         int status = message.getInt("status");
+        if (status == 503) throw new Failure(status, result.optString("message", result.optString("error", "电脑暂未确认，请重试。")));
         if (status != 200) throw new Failure(status, result.optString("error", "电脑未接受请求。"));
         return result;
     }
 
-    private static byte[] direct(URI origin, byte[] bytes) throws IOException {
+    private static byte[] direct(URI origin, byte[] bytes, Read read) throws IOException {
         String host = origin.getHost();
         if (host.startsWith("[")) host = host.substring(1, host.length() - 1);
         try (Socket connection = new Socket()) {
+            if (read != null) read.attach(connection);
             connection.connect(new InetSocketAddress(host, origin.getPort()), 10_000);
             connection.setSoTimeout(TIMEOUT);
             DataOutputStream out = new DataOutputStream(connection.getOutputStream());
@@ -165,9 +247,10 @@ final class PhoneLink {
         }
     }
 
-    private static byte[] relay(URI origin, byte[] bytes) throws IOException {
+    private static byte[] relay(URI origin, byte[] bytes, Read read, boolean pairing) throws IOException {
         HttpsURLConnection conn = (HttpsURLConnection) origin.resolve("/link/request").toURL().openConnection();
         try {
+            if (read != null) read.attach(conn::disconnect);
             conn.setConnectTimeout(10_000);
             conn.setReadTimeout(TIMEOUT);
             conn.setUseCaches(false);
@@ -179,7 +262,9 @@ final class PhoneLink {
             try (OutputStream out = conn.getOutputStream()) { out.write(bytes); }
             switch (conn.getResponseCode()) {
                 case 200: break;
-                case 401: throw new Failure(401, "配对已失效，请在电脑上重新生成二维码。");
+                case 401: throw new Failure(503, pairing
+                    ? "中继暂未找到配对码，请核对电脑上的二维码或稍后重试。"
+                    : "中继未识别原配对，请核对中继地址和电脑上的配对列表。");
                 case 413: throw new Failure(413, "内容过大，请分开发送。");
                 case 409: case 429: throw new Failure(503, "连接繁忙，正在重试。");
                 default: throw new Failure(503, "请检查中继地址以及电脑上的连接状态。");

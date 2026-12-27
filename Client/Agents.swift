@@ -6,6 +6,11 @@ extension Identity {
     static var chat: URL { root.appendingPathComponent("Chat", isDirectory: true) }
 }
 
+struct ModelSearchRequest: Identifiable {
+    let id: String
+    let session: String?
+}
+
 struct AgentInfo: Codable, Equatable, Identifiable {
     var id, title: String
     var available: Bool
@@ -38,6 +43,33 @@ struct AgentInfo: Codable, Equatable, Identifiable {
     var capabilities: AgentCapabilities { AgentCapabilities.lookup(id) }
     var short: String { capabilities.short }
     var host: String { capabilities.host }
+    var hasLargeDirectory: Bool { id != "claude" && models.count > 40 }
+
+    func menuModels(selected: String) -> [ModelChoice] {
+        guard hasLargeDirectory else { return models }
+        var items = Array(models.prefix(6))
+        if !selected.isEmpty, !items.contains(where: { $0.id == selected }),
+           let chosen = models.first(where: { $0.id == selected }) {
+            items.insert(chosen, at: 0)
+        }
+        return items
+    }
+
+    func matchingModels(_ query: String) -> [ModelChoice] {
+        let raw = query.trimmed
+        let term = raw.lowercased()
+        guard !term.isEmpty else { return models }
+        // Prefer an exact, case-sensitive ID even if an earlier label contains it.
+        var exact: [ModelChoice] = []
+        var matches: [ModelChoice] = []
+        for item in models {
+            if item.id == raw { exact.append(item) }
+            else if item.id.lowercased().contains(term) || item.title.lowercased().contains(term) {
+                matches.append(item)
+            }
+        }
+        return exact + matches
+    }
     var autoTitle: String {
         if let key = defaultModel, let model = models.first(where: { $0.id == key }) {
             return "默认 · " + model.title
@@ -48,6 +80,9 @@ struct AgentInfo: Codable, Equatable, Identifiable {
 
 struct PhoneReceipt: Codable, Equatable {
     var sids, jids: [String]
+    // Legacy and text requests have no image signature. A text receipt cannot
+    // acknowledge an upload that accidentally reused the same request ID.
+    var imageSignature: String?
 }
 
 struct BotProfile: Codable, Equatable, Identifiable {
@@ -85,7 +120,11 @@ struct Recipient: Identifiable, Equatable, Codable {
     var id: String { slotID ?? options.botID ?? options.agent }
 }
 
-struct GroupSelection: Identifiable { let id: String }
+// Group identifiers are only unique within their originating project.
+struct GroupSelection: Hashable, Identifiable {
+    let groupID, pid: String
+    var id: Self { self }
+}
 
 struct TeamDraft: Identifiable {
     var id = Identity.new()
@@ -103,16 +142,72 @@ struct TeamDraft: Identifiable {
     }
 }
 
+private extension Draft {
+    // The team editor owns the prompt, but independent jobs only carry a guest's
+    // model and assignment. Keep the source if any other draft data stays behind.
+    func transfersToTeam(_ content: Draft, recipients: [Recipient]) -> Bool {
+        guard attachments == content.attachments, goalCommand == content.goalCommand,
+            sessionRefs == content.sessionRefs, solo != true, proposalJID == nil
+        else { return false }
+        return (members ?? []).allSatisfy { member in
+            guard member.dependencies?.isEmpty != false, member.writeScopes?.isEmpty != false,
+                member.followUpJID == nil
+            else { return false }
+            return recipients.contains {
+                $0.slotID == member.id && $0.options == member.options && $0.assignment == member.assignment
+            }
+        }
+    }
+}
+
 struct DispatchFailure: LocalizedError {
     var errorDescription: String?
     init(_ message: String) { errorDescription = message }
+}
+
+/// Keep one text analysis for the composer. Session, model, enabled providers
+/// and explicit member choices are read live, even when two drafts share text.
+@MainActor
+final class DraftRoutingCache {
+    final class Analysis {
+        let text: String
+        let revision: UInt64
+        lazy var hasText = Draft(text: text).hasContent
+        lazy var trimmed = text.trimmed
+        lazy var collaborationCue = Draft(text: text).requestsCollaboration
+        private var preview: (text: String, matches: Bool)?
+
+        init(text: String, revision: UInt64) {
+            self.text = text
+            self.revision = revision
+        }
+
+        func matches(_ hint: String) -> Bool {
+            if let preview, Workspace.sameDraftText(preview.text, hint) { return preview.matches }
+            let matches = hint == trimmed
+            preview = (hint, matches)
+            return matches
+        }
+    }
+
+    private var current = Analysis(text: "", revision: 0)
+
+    func resolve(_ text: String) -> Analysis {
+        if !Workspace.sameDraftText(current.text, text) {
+            current = Analysis(text: text, revision: current.revision &+ 1)
+        }
+        return current
+    }
 }
 
 @MainActor extension Workspace {
     func isEnabled(_ id: String) -> Bool {
         AgentInfo.ids.contains(id) && !(library.disabledAgents ?? AgentInfo.initiallyOff).contains(id)
     }
-    var enabledIDs: [String] { AgentInfo.ids.filter(isEnabled) }
+    var enabledIDs: [String] {
+        let disabled = library.disabledAgents ?? AgentInfo.initiallyOff
+        return AgentInfo.ids.filter { !disabled.contains($0) }
+    }
     var agents: [AgentInfo] { enabledIDs.map(info) }
     var enabledBots: [BotProfile] { bots.filter { isEnabled($0.options.agent) } }
 
@@ -135,7 +230,10 @@ struct DispatchFailure: LocalizedError {
             agentChecks.remove(id)
             localAgents[id] = nil
         }
-        if !enabled { discovery.remove(id) }
+        if !enabled {
+            discovery.remove(id)
+            preferSignedInClient()
+        }
         syncAgents()
         quotas.setProviders(enabledIDs)
         if ready && enabled {
@@ -155,19 +253,23 @@ struct DispatchFailure: LocalizedError {
         library.defaults = preset(next, previous: old)
     }
 
+    @discardableResult
+    func loadDeepSeekKey() -> String {
+        do {
+            let key = try DeepSeekKeyFile().read()
+            hasDeepSeekKey = !key.isEmpty
+            deepSeekKeyError = nil
+            return key
+        } catch {
+            hasDeepSeekKey = false
+            deepSeekKeyError = error.localizedDescription
+            return ""
+        }
+    }
+
     func syncAgents() {
         guard booted else { return }
-        var key = ""
-        if isEnabled("deepseek") {
-            do {
-                key = try DeepSeekKeychain.read()
-                hasDeepSeekKey = !key.isEmpty
-                keychainError = nil
-            } catch {
-                hasDeepSeekKey = false
-                keychainError = error.localizedDescription
-            }
-        }
+        let key = isEnabled("deepseek") ? loadDeepSeekKey() : ""
         var configured = [ModelConnection]()
         var problems = [String: String]()
         for row in modelSources {
@@ -186,28 +288,46 @@ struct DispatchFailure: LocalizedError {
             customProviders: configured))
     }
 
+    private func refreshDeepSeekKey() {
+        syncAgents()
+        quotas.reset("deepseek")
+        if ready { refreshAgents(["deepseek"]) }
+    }
+
+    func migrateDeepSeekKey() async {
+        guard !migratingDeepSeekKey, !hasDeepSeekKey else { return }
+        migratingDeepSeekKey = true
+        defer { migratingDeepSeekKey = false }
+        do {
+            // macOS can request authorization for the old item. Keep the UI responsive.
+            let removed = try await Task.detached { try DeepSeekKeyFile().migrate() }.value
+            hasDeepSeekKey = true
+            deepSeekKeyError = nil
+            if isEnabled("deepseek") { refreshDeepSeekKey() }
+            if !removed {
+                deepSeekKeyError = "已改用本机文件，但旧密钥仍在钥匙串中。可在「钥匙串访问」中删除旧条目。"
+            }
+        } catch { deepSeekKeyError = error.localizedDescription }
+    }
+
     func updateDeepSeekKey(_ value: String) {
         let key = value.trimmed
         do {
-            try DeepSeekKeychain.write(key)
-            keychainError = nil
+            try DeepSeekKeyFile().write(key)
+            deepSeekKeyError = nil
             hasDeepSeekKey = !key.isEmpty
             if key.isEmpty {
                 setEnabled("deepseek", false)
                 if isEnabled("deepseek") {
                     // Even if saving the switch failed, forget the key in the running engine.
-                    syncAgents()
-                    quotas.reset("deepseek")
-                    if ready { refreshAgents(["deepseek"]) }
+                    refreshDeepSeekKey()
                 }
             } else if !isEnabled("deepseek") {
                 setEnabled("deepseek", true)
             } else {
-                syncAgents()
-                quotas.reset("deepseek")
-                if ready { refreshAgents(["deepseek"]) }
+                refreshDeepSeekKey()
             }
-        } catch { keychainError = error.localizedDescription }
+        } catch { deepSeekKeyError = error.localizedDescription }
     }
     func disabledMessage(_ id: String) -> String {
         enabledIDs.isEmpty ? "还没有启用智能体，请在设置中开启。" : AgentInfo.short(id) + " 已停用，请切换智能体或在设置中重新启用。"
@@ -234,7 +354,7 @@ struct DispatchFailure: LocalizedError {
             let error = sourceErrors[id]
             return AgentInfo(
                 id: id, title: profile.title, available: error == nil, version: "",
-                message: error ?? (profile.format.title + " · 发送时连接"), models: profile.choices,
+                message: error ?? (profile.format.title + " · 发送时连接"), models: choices(for: profile),
                 defaultModel: profile.models.first)
         }
         if var actual = localAgents[id] {
@@ -257,6 +377,10 @@ struct DispatchFailure: LocalizedError {
     }
     func modelName(_ o: Options) -> String {
         if o.agent == "claude" { return catalog.title(o.model) }
+        if isEnabled(o.agent), let profile = source(o.agent) {
+            let id = o.model.isEmpty ? profile.models.first ?? "" : o.model
+            return profile.modelTitles?[id] ?? (id.isEmpty ? "默认模型" : id)
+        }
         let agent = info(o.agent)
         if o.model.isEmpty {
             return agent.models.first { $0.id == agent.defaultModel }?.title ?? "默认模型"
@@ -266,11 +390,26 @@ struct DispatchFailure: LocalizedError {
     func levels(_ o: Options) -> [String] {
         let capabilities = AgentCapabilities.lookup(o.agent)
         if !capabilities.local { return capabilities.levels(catalog.levels(for: o.model)) }
+        if capabilities.efforts.isEmpty { return [""] }
         let choice = info(o.agent)
         let row = choice.models.first { $0.id == (o.model.isEmpty ? choice.defaultModel : o.model) }
         return capabilities.levels(row?.efforts ?? [])
     }
     func effort(for o: Options) -> String { levels(o).contains(o.effort) ? o.effort : "" }
+    func offersCodexFast(_ o: Options) -> Bool {
+        guard o.agent == "codex", isEnabled("codex") else { return false }
+        let agent = info("codex")
+        let id = o.model.isEmpty ? agent.defaultModel : o.model
+        return agent.models.first { $0.id == id }?.supportsFast != false
+    }
+
+    /// Speed is independent of effort. A new Codex request always specifies
+    /// Standard or Fast, even when the native CLI has a different default.
+    func codexSpeed(for o: Options) -> Bool? {
+        guard o.agent == "codex" else { return nil }
+        return o.codexFast == true && offersCodexFast(o)
+    }
+
     var codexAccess: CodexAccess {
         get { options.codexAccess ?? library.defaults.codexAccess ?? .full }
         set {
@@ -292,6 +431,8 @@ struct DispatchFailure: LocalizedError {
         if !modes.contains(fresh.mode), let first = modes.first { fresh.mode = first }
         // Permission follows the conversation, independent of per-model preferences.
         fresh.codexAccess = previous?.codexAccess ?? library.defaults.codexAccess
+        // Switching providers preserves speed only within this conversation.
+        fresh.codexFast = previous?.codexFast
         fresh.botID = nil
         return fresh
     }
@@ -315,7 +456,9 @@ struct DispatchFailure: LocalizedError {
         options.model = model
     }
     func requestModel(_ o: Options) -> String {
-        (o.agent == "deepseek" || source(o.agent) != nil) && o.model.isEmpty ? (info(o.agent).defaultModel ?? "") : o.model
+        guard o.model.isEmpty else { return o.model }
+        if let profile = source(o.agent), isEnabled(o.agent) { return profile.models.first ?? "" }
+        return o.agent == "deepseek" ? info(o.agent).defaultModel ?? "" : ""
     }
 
     var draftMembers: [DraftMember] {
@@ -345,9 +488,12 @@ struct DispatchFailure: LocalizedError {
     }
 
     func memberModels(_ provider: String) -> [ModelChoice] {
-        var models = info(provider).models
+        memberModels(for: info(provider))
+    }
+    func memberModels(for agent: AgentInfo) -> [ModelChoice] {
+        var models = agent.models
         let custom = library.customModel.trimmed
-        if provider == "claude", !custom.isEmpty, !models.contains(where: { $0.id == custom }) {
+        if agent.id == "claude", !custom.isEmpty, !models.contains(where: { $0.id == custom }) {
             models.append(ModelChoice(id: custom, alias: "", title: Options.display(custom), efforts: []))
         }
         return models
@@ -370,7 +516,8 @@ struct DispatchFailure: LocalizedError {
         func member(_ choice: Options, assignment: String = "") -> AgentMember {
             AgentMember(
                 provider: choice.agent, model: requestModel(choice), effort: effort(for: choice),
-                assignment: assignment.trimmed, codexAccess: choice.agent == "codex" ? access : nil)
+                assignment: assignment.trimmed, codexAccess: choice.agent == "codex" ? access : nil,
+                codexFast: codexSpeed(for: choice))
         }
         let catalog = Dictionary(uniqueKeysWithValues: enabledIDs.map { ($0, memberModels($0).map(\.id)) })
         if !collaborators.isEmpty {
@@ -401,10 +548,10 @@ struct DispatchFailure: LocalizedError {
         hasher.combine(requestModel(options))
         hasher.combine(options.mode)
         hasher.combine(enabledIDs)
-        hasher.combine(draft.text)
+        hasher.combine(draftRouting.resolve(draft.text).revision)
         for member in draftMembers {
             hasher.combine(member.options.agent)
-            hasher.combine(member.assignment.trimmed.isEmpty)
+            hasher.combine(!Draft(text: member.assignment).hasContent)
         }
         hasher.combine(ready)
         return hasher.finalize()
@@ -413,8 +560,8 @@ struct DispatchFailure: LocalizedError {
     /// The preview that belongs to the selected conversation. An earlier answer stays
     /// visible while the next one is on its way, so the strip does not blink while typing.
     var visibleRoute: RouteHint? {
-        guard let hint = routeHint, hint.sid == library.selected, !draft.text.trimmed.isEmpty,
-            isEnabled(options.agent)
+        guard let hint = routeHint, hint.sid == library.selected, isEnabled(options.agent),
+            draftRouting.resolve(draft.text).hasText
         else { return nil }
         if !draftMembers.isEmpty { return hint.preview.planning ? hint : nil }
         return hint.preview.isEmpty ? nil : hint
@@ -422,15 +569,17 @@ struct DispatchFailure: LocalizedError {
 
     /// Return must start a fresh turn when this message brings in other agents.
     var invitesCollaboration: Bool {
-        if draft.needsSeparateTurn || draft.requestsCollaboration { return true }
-        guard draft.solo != true, let hint = routeHint, hint.sid == library.selected,
-            hint.text == draft.text.trimmed
-        else { return false }
-        return !hint.preview.members.isEmpty
+        let content = draft
+        if content.needsSeparateTurn || content.members?.isEmpty == false { return true }
+        guard content.solo != true else { return false }
+        let analysis = draftRouting.resolve(content.text)
+        if analysis.collaborationCue { return true }
+        guard let hint = routeHint, hint.sid == library.selected, !hint.preview.members.isEmpty else { return false }
+        return analysis.matches(hint.text)
     }
 
     func requestRoute() {
-        let text = draft.text.trimmed
+        let text = draftRouting.resolve(draft.text).trimmed
         guard ready, !text.isEmpty, text.count <= 20000, isEnabled(options.agent),
             options.botID == nil || bot(options) != nil
         else {
@@ -464,12 +613,17 @@ struct DispatchFailure: LocalizedError {
     /// Turn the inferred roster into editable members. They then take precedence over the wording.
     func adoptRoute() {
         guard let hint = visibleRoute, draftMembers.isEmpty else { return }
-        draftMembers = hint.preview.members.filter { $0.enabled != false && isEnabled($0.provider) }.map { row in
+        let rows = hint.preview.members.filter { $0.enabled != false && isEnabled($0.provider) }
+        let ids = Set(rows.compactMap(\.memberID))
+        draftMembers = rows.map { row in
             var choice = preset(row.provider, previous: options)
             choice.model = row.model.isEmpty || memberModels(row.provider).contains { $0.id == row.model }
                 ? row.model : ""
             if !row.effort.isEmpty { choice.effort = row.effort }
-            return DraftMember(options: choice, assignment: row.assignment)
+            return DraftMember(
+                id: row.memberID ?? Identity.new(), options: choice, assignment: row.assignment,
+                dependencies: row.dependencies?.filter(ids.contains), writeScopes: row.writeScopes,
+                followUpJID: row.followUpJID)
         }
         draft.solo = nil
     }
@@ -604,6 +758,7 @@ struct DispatchFailure: LocalizedError {
             assignment: assignment.trimmed.isEmpty ? nil : assignment.trimmed,
             importSource: library.sessions.first(where: { $0.id == sid })?.imported?.source,
             codexAccess: o.agent == "codex" ? (o.codexAccess ?? library.defaults.codexAccess ?? .full) : nil,
+            codexFast: codexSpeed(for: o),
             consultModel: consultant?.model, consultEffort: consultant.map { effort(for: $0) },
             memoryRefs: citations.isEmpty ? nil : citations,
             goalCommand: content.goalCommand, sessionRefs: content.sessionRefs?.uniqueSources.map { source in
@@ -639,10 +794,14 @@ struct DispatchFailure: LocalizedError {
     @discardableResult
     func dispatch(
         content: Draft, pid: String, sid: String?, recipients: [Recipient], requestID: String? = nil,
-        consumeDraft: Bool = false, flow: TeamFlow = .parallel, verificationCommand: String? = nil,
-        phone: Bool = false, collaborators: [Recipient] = [], steerTo: String? = nil
+        consumeDraft: Bool = false, editedFrom: Draft? = nil, flow: TeamFlow = .parallel, verificationCommand: String? = nil,
+        phone: Bool = false, collaborators: [Recipient] = [], steerTo: String? = nil,
+        imageSignature: String? = nil
     ) throws -> PhoneReceipt {
-        if let id = requestID, let record = library.mobileReceipts?[id] { return record }
+        if let id = requestID, let record = library.mobileReceipts?[id] {
+            guard record.imageSignature == imageSignature else { throw DispatchFailure("原请求内容已变，请重新发送。") }
+            return record
+        }
         guard content.hasContent, !recipients.isEmpty, sid == nil || recipients.count == 1,
             recipients.allSatisfy({ AgentInfo.ids.contains($0.options.agent) })
         else { throw DispatchFailure("请填写任务并选择智能体。") }
@@ -693,6 +852,9 @@ struct DispatchFailure: LocalizedError {
             var job: Submission
             if let id = sid, let i = library.sessions.firstIndex(where: { $0.id == id }) {
                 o.codexAccess = o.codexAccess ?? library.sessions[i].options.codexAccess
+                if o.botID == nil && library.sessions[i].options.botID == nil {
+                    o.codexFast = o.codexFast ?? library.sessions[i].options.codexFast
+                }
                 library.sessions[i].updated = Date.now.timeIntervalSince1970
                 library.sessions[i].suggestTitle(content.text, attachments: content.attachments)
                 if steerTo == nil && library.sessions[i].draft.isBlank { library.sessions[i].options = o }
@@ -720,11 +882,16 @@ struct DispatchFailure: LocalizedError {
                     job.steerTo = steerTo
                 }
                 try configureCollaboration(&job, host: o, collaborators: collaborators)
+                // A phone image upload addresses one recipient. Its caption
+                // must not trigger a second upload via inferred collaboration.
+                if imageSignature != nil { job.solo = true }
             }
             batch.append(job)
         }
-        if consumeDraft && !phone { draft = Draft() }
-        let receipt = PhoneReceipt(sids: batch.map(\.sid), jids: batch.map(\.jid))
+        if consumeDraft, !phone, draft == (editedFrom ?? content), draft.transfersToTeam(content, recipients: recipients) {
+            draft = Draft()
+        }
+        let receipt = PhoneReceipt(sids: batch.map(\.sid), jids: batch.map(\.jid), imageSignature: imageSignature)
         if let key = requestID {
             if library.mobileReceipts == nil { library.mobileReceipts = [:] }
             library.mobileReceipts?[key] = receipt
@@ -754,38 +921,62 @@ struct DispatchFailure: LocalizedError {
     func runTeam(_ team: TeamDraft) throws {
         guard team.sid == library.selected, processing == 0 else { throw DispatchFailure("请回到原会话，等待附件载入。") }
         // Imports finish in the live draft while the team editor is open.
-        guard draft.attachments.map(\.id) == team.original.attachments.map(\.id) else {
+        let source = draft
+        var original = team.original
+        guard source.attachments.map(\.id) == original.attachments.map(\.id) else {
             throw DispatchFailure("附件已变更，请回到原会话检查附件后重新打开多人协作。")
+        }
+        for i in original.attachments.indices where original.attachments[i].kind == "importing" {
+            original.attachments[i] = source.attachments[i]
         }
         guard !team.flow.hasLead || team.lead != nil else { throw DispatchFailure("请选择汇总人。") }
         let result = try dispatch(
-            content: Draft(text: team.prompt, attachments: draft.attachments),
+            content: Draft(text: team.prompt, attachments: source.attachments),
             pid: currentProject?.id ?? "scratch",
             sid: nil, recipients: team.recipients,
-            consumeDraft: draft.text == team.original.text && draft.members == team.original.members,
+            consumeDraft: true, editedFrom: original,
             flow: team.flow, verificationCommand: team.verificationCommand)
         teamDraft = nil
-        for id in result.sids { trackTab(id) }
-        let openFirst = team.flow == .parallel || team.flow == .competition
+        let openFirst = team.flow == .parallel || team.flow == .competition || team.flow == .review
         if let id = openFirst ? result.sids.first : result.sids.last { select(id) }
     }
-    var openTabs: [Conversation] {
-        let ids = library.tabOrder ?? []
-        return ids.compactMap { id in library.sessions.first { $0.id == id && !$0.archived } }
+
+    // Earlier versions opened every member at dispatch. Once replay has
+    // identified the groups, keep the selected member in the group's first slot.
+    func consolidateTeamTabs() {
+        guard let order = library.tabOrder, order.count > 1 else { return }
+        var seen = Set<String>()
+        let selected = library.selected
+        let compact = order.compactMap { id -> String? in
+            guard let team = conversationTeam(id) else { return id }
+            guard seen.insert(team.primary).inserted else { return nil }
+            if let selected, team.members.contains(selected) { return selected }
+            return id
+        }
+        if compact != order { editTabs { $0.tabOrder = compact } }
     }
+
     func trackTab(_ id: String) {
-        if library.closedTabs?.contains(id) == true { library.closedTabs?.removeAll { $0 == id } }
-        var ids = library.tabOrder ?? []
-        if !ids.contains(id) {
-            ids.append(id)
-            library.tabOrder = ids
+        let reopen = library.closedTabs?.contains(id) == true
+        let append = library.tabOrder?.contains(id) != true
+        guard reopen || append else { return }
+        let existing = conversationTeam(id).flatMap { team in
+            library.tabOrder?.firstIndex { team.members.contains($0) }
+        }
+        editTabs { state in
+            if reopen { state.closedTabs?.removeAll { $0 == id } }
+            if let existing, append {
+                state.tabOrder?[existing] = id
+            } else if append {
+                if state.tabOrder == nil { state.tabOrder = [] }
+                state.tabOrder?.append(id)
+            }
         }
     }
     func closeTab(_ id: String) {
         let tabs = openTabs
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        rememberTabs([id])
-        library.tabOrder?.removeAll { $0 == id }
+        closeTabs([id], leaving: library.tabOrder?.filter { $0 != id } ?? [])
         if library.selected == id {
             let rest = openTabs
             if rest.isEmpty {
@@ -799,9 +990,12 @@ struct DispatchFailure: LocalizedError {
         }
     }
 
-    private func rememberTabs(_ ids: [String]) {
+    private func closeTabs(_ ids: [String], leaving order: [String]) {
         let closing = Set(ids)
-        library.closedTabs = (library.closedTabs ?? []).filter { !closing.contains($0) } + ids
+        editTabs { state in
+            state.closedTabs = (state.closedTabs ?? []).filter { !closing.contains($0) } + ids
+            state.tabOrder = order
+        }
     }
 
     var lastClosedTab: String? {
@@ -825,8 +1019,7 @@ struct DispatchFailure: LocalizedError {
             closing.removeAll { $0 == selected }
             closing.append(selected)
         }
-        rememberTabs(closing)
-        library.tabOrder = rest
+        closeTabs(closing, leaving: rest)
         if selected != nil { select(id) }
     }
 }

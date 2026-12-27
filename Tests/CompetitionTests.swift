@@ -69,6 +69,8 @@ private enum CompetitionTests {
         let jobs = ws.library.pending
         precondition(jobs.count == 2 && jobs[0].sid != jobs[1].sid && jobs[0].id != jobs[1].id)
         precondition(ws.library.selected == jobs[0].sid && ws.teamDraft == nil)
+        precondition(ws.conversationsByProject[pid]?.map(\.title) == [draft.text])
+        precondition(ws.openTabs.filter { $0.id == jobs[0].sid || $0.id == jobs[1].sid }.count == 1)
         let group = jobs[0].groupID!
         precondition(jobs.map(\.model) == ["example-a", "example-b"])
         precondition(
@@ -76,7 +78,8 @@ private enum CompetitionTests {
                 $0.groupID == group && $0.teamFlow == flow && $0.teamInputs == [] && $0.verificationCommand == script
                     && !$0.auto && $0.mode != .ask && $0.attachments == draft.attachments && $0.prompt == draft.text
             })
-        precondition(ws.groupMembers(group).map(\.stage) == ["候选 1", "候选 2"])
+        let selection = GroupSelection(groupID: group, pid: pid)
+        precondition(ws.groupMembers(selection).map(\.stage) == ["候选 1", "候选 2"])
         let durable = try JSONDecoder().decode(Library.self, from: Data(contentsOf: Identity.libraryURL))
         precondition(durable.pending == jobs && durable.teams == [saved])
         return jobs
@@ -213,8 +216,9 @@ private enum CompetitionTests {
         precondition(!retry.auto && retry.attachments == failed.attachments)
         ws.receive(Event(kind: "turn", turn: candidate(retry)))
         ws.receive(Event(kind: "turn", turn: failed))
-        precondition(ws.groupMembers(group).map(\.id) == [good.id, retry.id])
-        precondition(ws.teamRetryLabel(failed) == nil && ws.teamAttempts(group).count == 3)
+        let selection = ws.groupSelection(group, in: good.sid)!
+        precondition(ws.groupMembers(selection).map(\.id) == [good.id, retry.id])
+        precondition(ws.teamRetryLabel(failed) == nil && ws.teamAttempts(selection).count == 3)
     }
 
     static func phone(_ ws: Workspace, pid: String) async throws {

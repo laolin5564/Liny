@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 
 import changes
+from mergekit import UnappliedBatch
 
 
 def explain(reason: str) -> str:
@@ -16,6 +17,7 @@ def explain(reason: str) -> str:
         "path_collision": "文件名大小写或 Unicode 表示不同导致重名。请先重命名冲突文件，再重试。",
         "patch_check": "本机文件与补丁不匹配。请先查看差异。",
         "verify": "写回后文件发生变化，请检查本机版本。",
+        "unconfirmed_write": "上次写回中断，无法确认哪些改动由 Liny 写入。已保留本机内容，请对照差异核对。",
         "local_changes": "合并时本机文件又被修改。可以重试。",
     }.get(reason, "本机修改和这次变更有冲突，请核对文件再重试。")
 
@@ -47,7 +49,9 @@ def _summarize(t, undo):
         }
     )
     if undo:
-        if not t["written"]:
+        if not t["written"] and t.get("_applying"):
+            t["merge"] = "conflict" if t["conflicts"] else "preview"
+        elif not t["written"]:
             t["merge"] = "reverted"
         elif t["conflicts"] or t["mergeError"]:
             t["merge"] = "undoConflict"
@@ -80,10 +84,11 @@ def _apply(root, stage, t, checkpoint):
             if result["status"] == "conflict" and result["reason"] in {
                 "branch_changed",
                 "verify",
+                "unconfirmed_write",
             }:
                 # A branch switch can prevent access to an already-committed
                 # batch. A failed verification can leave a pending file journal.
-                # In either case we must keep the key until it can be checked.
+                # Preserve the key until the pending batch is resolved.
                 blocked = (
                     _remaining(t)
                     if result["reason"] == "branch_changed"
@@ -116,24 +121,70 @@ def _apply(root, stage, t, checkpoint):
                 checkpoint()
 
 
+def _undo_pending(root, stage, t):
+    # A retry may have written its files before the turn recorded the batch.
+    # Ask the file journal to undo it first. Replaying integrate here would
+    # write files that never reached the worktree before the interruption.
+    paths = t["_applying"]
+    if not set(paths).issubset(_remaining(t)):
+        raise ValueError("上次合并的文件清单与任务记录不一致")
+    key = key_for(paths)
+    try:
+        result = changes.undo_subset(root, stage, t["branch"], key)
+    except UnappliedBatch:
+        status = "unapplied"
+    else:
+        status = result["status"]
+        if status == "conflict":
+            issues = result["conflicts"] or paths
+            t["conflicts"] = sorted(set(t["conflicts"]) | set(issues))
+            t["mergeError"] = explain(result["reason"])
+            return status
+        if status == "unchanged":
+            t["_batches"][key] = {"status": "unchanged", "paths": paths, "changed": []}
+    del t["_applying"]
+    return status
+
+
 def apply_changes(stage: Path, t: dict, persist, undo=False):
     """One-click merge/undo. Separate clean files from conflicted files if possible."""
     root = Path(t["project"])
     if not t["files"]:
         raise ValueError("没有可合并的文件")
     groups = t.setdefault("_batches", {})
-    t["mergeError"] = ""
-    t["conflicts"] = []
+    # Only a committed write can become "reverted". An old receipt may
+    # belong to a previous apply/undo cycle with a different batch key.
+    reverting = undo and any(b["status"] == "applied" for b in groups.values())
+    if undo and not reverting:
+        if not t.get("_applying"):
+            persist()  # A stale undo leaves preview, conflicts and unchanged intact.
+            return
+        # If the pending subset never wrote anything, earlier conflicts on
+        # paths excluded from that subset still stand.
+        t["conflicts"] = sorted(set(t.get("conflicts", ())).difference(t["_applying"]))
+    else:
+        t["conflicts"] = []
+    if not t["conflicts"]:
+        t["mergeError"] = ""
     saved = False
 
     def checkpoint():
         nonlocal saved
-        _summarize(t, undo)
+        _summarize(t, reverting)
         persist()
         saved = True
 
     try:
         if undo:
+            if t.get("_applying"):
+                status = _undo_pending(root, stage, t)
+                if status == "reverted":
+                    reverting = True
+                    t["conflicts"] = []
+                    t["mergeError"] = ""
+                checkpoint()
+                if status == "conflict":
+                    return
             for key, batch in reversed(groups.items()):
                 if batch["status"] != "applied":
                     continue

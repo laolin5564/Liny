@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Backend"))
-from agent_routing import has_intent, lead, plan, wants_plan
+from agent_routing import has_intent, lead, plan, requested_count, wants_plan
 
 
 CATALOG = {
@@ -38,6 +38,36 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(has_intent(text), text)
         return rows
 
+    def test_counted_launch_uses_enabled_presets_and_keeps_a_final_reviewer(self):
+        prompt = "请优化样例，要求你开128个子agent全面执行。每一轮结束以后让Claude来调整接下来的方向"
+        team = self.route(prompt, host="codex", enabled={"codex", "claude", "agy", "deepseek"})
+        self.assertEqual(requested_count(prompt), 128)
+        self.assertEqual(len(team), 128)
+        self.assertEqual([m["provider"] for m in team[:-1]], ["agy", "deepseek"] * 63 + ["agy"])
+        self.assertEqual(team[0]["model"], CATALOG["agy"][0])
+        self.assertEqual(team[-1]["provider"], "claude")
+        self.assertEqual(team[-1]["assignment"], "只读：调整接下来的方向")
+        self.assertEqual(team[-1]["dependencies"], [m["memberID"] for m in team[:-1]])
+        self.assertEqual(len(set(team[-1]["dependencies"])), 127)
+        team[0]["assignment"] = "仅修改第一位"
+        self.assertEqual(team[2]["assignment"], "")
+
+    def test_counted_launch_distinguishes_explicit_invites_and_descriptions(self):
+        for text in ("开 12 个子智能体审核代码", "启动12个 sub-agents 并行", "开12个子 Agent"):
+            with self.subTest(text=text):
+                team = self.route(text + "，排除 Gemini", enabled={"codex", "agy", "deepseek"})
+                self.assertEqual([m["provider"] for m in team], ["codex"] * 12)
+                self.assertTrue(all(m["codexAccess"] == "ask" for m in team))
+        self.assertEqual(self.route("开128个子agent", enabled={"deepseek"}), [])
+        self.assertEqual(self.route("开12个子agent，请 GPT 补测试")[0]["assignment"], "补测试")
+        self.assertEqual(len(self.route("开12个子agent，请 GPT 补测试")), 1)
+        for text in ("开128个子agent？", "不要开128个子agent", "开128个子agent的按钮在哪",
+                     "解释一下「开128个子agent」", "开128个子agent会卡吗", "支持同时开128个子agent",
+                     "开128个子agent的功能需要优化", "这 128 个子agent 做了什么", "开0个子agent"):
+            with self.subTest(text=text):
+                self.assertEqual(self.route(text), [])
+                self.assertIsNone(requested_count(text))
+
     def test_direct_questions_and_aliases(self):
         for question in (
             "问问GPT",
@@ -60,6 +90,7 @@ class RoutingTests(unittest.TestCase):
             ("反重力", "agy"),
             ("Antigravity", "agy"),
             ("Grok", "grok"),
+            ("GrokBuild", "grok"),
             ("深度求索", "deepseek"),
             ("DeepSeek", "deepseek"),
         ):
@@ -125,6 +156,69 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([m["model"] for m in both], CATALOG["codex"])
         [mini] = self.route("排除 GPT-5.4，请 GPT-5.4-mini 评审")
         self.assertEqual(mini["model"], "gpt-5.4-mini")
+
+    def test_distinct_model_ids_with_the_same_spoken_alias(self):
+        models = ["org/demo-1", "org/demo1", "org/Demo1"]
+        catalog = {"codex": models}
+        presets = [dict(provider="codex", model=models[0])]
+
+        def route(text, host="deepseek", current=""):
+            rows = plan(text, host, current, set(catalog), presets, catalog, [])
+            return [m["model"] for m in rows]
+
+        self.assertEqual(route("请 @org/demo1 检查覆盖率"), [models[1]])
+        self.assertEqual(route("请 @ORG/DEMO-1 检查"), [models[0]])
+        self.assertEqual(route("问问 org/demo-1 和 org/demo1 和 org/Demo1 和 org/demo1"), models)
+        self.assertEqual(route("排除 org/demo1，请 org/demo-1 评审"), [models[0]])
+        self.assertEqual(route("请 @org/demo1 检查", "codex", models[0]), [models[1]])
+        self.assertEqual(route("请 @org/demo1 检查", "codex", models[1]), [])
+        self.assertEqual(route("@org/demo_1 检查"), [])
+        self.assertEqual(route("你来分工，不用 @org/demo_1"), [])
+        text = "由 org/demo1 牵头"
+        self.assertEqual(lead(text, "codex", models[0], presets, catalog)["model"], models[1])
+        self.assertIsNone(lead(text, "codex", models[1], presets, catalog))
+
+    def test_routing_cache_tracks_in_place_changes_to_catalog_and_defaults(self):
+        catalog = {"codex": ["org/alpha-5"]}
+        presets = [dict(provider="codex", model="org/base")]
+
+        def leader(name):
+            row = lead(f"由 {name} 牵头", "deepseek", "", presets, catalog)
+            return row and row["model"]
+
+        self.assertEqual(leader("ORG/alpha5"), "org/alpha-5")
+        catalog["codex"][0] = "org/alpha5"
+        self.assertEqual(leader("org/alpha5"), "org/alpha5")
+        self.assertEqual(leader("codex"), "org/base")
+        presets[0]["model"] = "org/next"
+        self.assertEqual(leader("codex"), "org/next")
+        self.assertIsNone(leader("org/base"))
+        catalog["codex"].clear()
+        self.assertIsNone(leader("org/alpha5"))
+
+    def test_large_catalog_prefilter_preserves_exact_ids_and_ambiguous_aliases(self):
+        names = ["org/Atlas-1", "org/Atlas1", "mix-5.4-mini", "私有-模型", "task-K"]
+        catalog = {"codex": names + [f"vendor/m-{i:04d}" for i in range(180)]}
+        presets = [dict(provider="codex", model=names[0])]
+
+        def pick(text):
+            row = lead(f"由 {text} 牵头", "deepseek", "", presets, catalog)
+            return row and row["model"]
+
+        self.assertEqual(pick("vendor/m-0179"), "vendor/m-0179")
+        self.assertEqual(pick("MIX 5.4 mini"), "mix-5.4-mini")
+        self.assertEqual(pick("私有模型"), "私有-模型")
+        self.assertEqual(pick("taſk-K"), "task-K")
+        self.assertEqual(pick("org/Atlas1"), "org/Atlas1")
+        self.assertIsNone(pick("org/Atlas_1"))
+        self.assertEqual(pick("codex"), "org/Atlas-1")
+        for length in (1, 4100):
+            text = "请 @vendor/m-0179 看看，@mix54mini 检查 " + "文" * length
+            rows = plan(text, "deepseek", "", set(catalog), presets, catalog, [])
+            self.assertEqual([m["model"] for m in rows], ["vendor/m-0179", "mix-5.4-mini"])
+        catalog["codex"][-1] = "vendor/fresh"
+        self.assertIsNone(pick("vendor/m-0179"))
+        self.assertEqual(pick("vendor/fresh"), "vendor/fresh")
 
     def test_automatic_planning_honors_exclusions_and_named_rosters(self):
         enabled = {"deepseek", "codex", "agy", "claude"}

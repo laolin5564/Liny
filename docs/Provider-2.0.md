@@ -8,7 +8,7 @@
 | ChatGPT · Codex | 本机 | 本机 app-server 的原生线程、图片和引导 | Codex CLI 的 ChatGPT 登录 |
 | Google Antigravity | 本机 | Gemini 会话，图片由 CLI 逐张读取，引导沿用同一会话 | Antigravity CLI 的 Google 登录 |
 | Grok Build | 本机 | 当前 CLI 使用文本提示文件，续聊和引导沿用原会话 | Grok CLI 的 OAuth 登录 |
-| DeepSeek | 本机 直连官方 API | 消息、图片、工具结果和本机保存的历史 | 本机钥匙串中的 DeepSeek API Key |
+| DeepSeek | 本机 直连官方 API | 消息、图片、工具结果和本机保存的历史 | 本机私有文件 `Credentials/deepseek.key`，权限 `0600` |
 | 自定义 API | 本机访问所选接口 | OpenAI、Anthropic 或 Gemini 兼容协议 | 每项服务独立的钥匙串条目，也可不填 |
 
 初次启动检查四个官方客户端，内置 DeepSeek 在配置密钥后启用。沿用已有用户的启用设置、MiniCode 资料库和远程工作路径。详见[官方账号与登录检查](Official-Clients.md)和[自定义 API](Custom-API.md)。

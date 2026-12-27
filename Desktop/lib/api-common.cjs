@@ -3,6 +3,12 @@
 // Only errors authored here or by the protocol adapters can reach IPC.
 class APIError extends Error {}
 
+// The editor and transport must accept exactly the same IDs, including
+// namespaces, case-sensitive version tags and local model names.
+const modelID = value => typeof value === "string" &&
+  /^[A-Za-z0-9_][A-Za-z0-9_.+:/@~\[\]-]*$/u.test(value) &&
+  value.split("/").every(part => part && part !== "." && part !== "..");
+
 function check(signal) {
   if (!signal?.aborted) return;
   const error = new APIError("本轮已停止。");
@@ -47,21 +53,21 @@ function output(key, onText, signal) {
       expect(typeof value === "string");
       if (!key) return emit(value);
       const clean = redact(pending + value, key);
+      let keep = Math.min(clean.length, key.length - 1);
+      while (keep && !clean.endsWith(key.slice(0, keep))) keep--;
+      const end = clean.length - keep;
+      // A failed consumer must not be called again during error cleanup.
       pending = "";
-      for (let i = Math.min(clean.length, key.length - 1); i > 0; i--) {
-        if (clean.endsWith(key.slice(0, i))) {
-          pending = clean.slice(-i);
-          break;
-        }
-      }
-      emit(clean.slice(0, clean.length - pending.length));
+      emit(clean.slice(0, end));
+      pending = clean.slice(end);
     },
     finish() {
-      emit(pending);
+      const tail = pending;
       pending = "";
+      emit(tail);
       return text;
     },
   };
 }
 
-module.exports = { APIError, check, expect, failure, object, output, redact };
+module.exports = { APIError, check, expect, failure, object, output, redact, modelID };

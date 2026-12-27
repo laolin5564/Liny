@@ -144,3 +144,17 @@ final class AnswerTextTests: XCTestCase {
         }
     }
 }
+
+extension AnswerTextTests {
+    @MainActor func testCopiedMarkdownRetainsCanonicalUnicodeSpelling() {
+        let old = "let symbol = \"\u{e9}\""
+        let new = "let symbol = \"e\u{301}\""
+        XCTAssertEqual(old, new)
+        XCTAssertNotEqual(AnswerText(text: old), AnswerText(text: new))
+        XCTAssertNotEqual(
+            MDParser.parse("~~~swift\n" + old + "\n~~~"),
+            MDParser.parse("~~~swift\n" + new + "\n~~~"))
+        XCTAssertNotEqual(
+            MDBlock.quote([.paragraph(old)]), MDBlock.quote([.paragraph(new)]))
+    }
+}

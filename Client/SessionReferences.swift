@@ -123,6 +123,99 @@ struct SessionReferenceCandidate: Identifiable, Sendable {
     }
 }
 
+/// The field editor can deliver several commands before an asynchronous search has completed.
+struct SessionReferenceBrowser {
+    struct Request: Equatable {
+        var text = ""
+        var kind: SessionReferenceKind?
+        var project = ""
+        var version = 0
+
+        func sameFilter(as other: Request) -> Bool {
+            text == other.text && kind == other.kind && project == other.project
+        }
+    }
+
+    enum Key: Equatable { case up, down, toggle }
+    private(set) var results: [SessionReferenceCandidate] = []
+    private(set) var searched: Request?
+    private(set) var position = 0
+    private(set) var visible = 100
+    private var pending: Request?
+    private var keys: [Key] = []
+    private var finishAfterSelection = false
+    var chosen: [SessionReference]
+
+    init(_ selection: [SessionReference]) {
+        chosen = selection.uniqueSources
+    }
+
+    var current: SessionReferenceCandidate? {
+        results.indices.contains(position) ? results[position] : nil
+    }
+
+    mutating func clearPending() {
+        pending = nil
+        keys.removeAll()
+        finishAfterSelection = false
+    }
+
+    mutating func press(_ key: Key, for request: Request) {
+        guard searched == request else {
+            if pending?.sameFilter(as: request) != true {
+                clearPending()
+                pending = request
+            }
+            if !finishAfterSelection { keys.append(key) }
+            return
+        }
+        guard let current else { return }
+        switch key {
+        case .up: position = max(0, position - 1)
+        case .down: position = min(results.count - 1, position + 1)
+        case .toggle: chosen.toggleSource(current.reference)
+        }
+        if position >= visible { visible = position + 100 }
+    }
+
+    var hasPendingSelection: Bool { keys.contains(.toggle) }
+
+    /// A quick ↩ followed by ⌘↩ must include the pending selection.
+    mutating func canFinish(for request: Request) -> Bool {
+        guard pending?.sameFilter(as: request) == true, hasPendingSelection else { return true }
+        finishAfterSelection = true
+        return false
+    }
+
+    @discardableResult
+    mutating func replace(_ found: [SessionReferenceCandidate], for request: Request) -> Bool {
+        let restore = searched?.sameFilter(as: request) == true ? current?.id : nil
+        let restored = restore.flatMap { id in found.firstIndex { $0.id == id } }
+        results = found
+        searched = request
+        position = restored ?? 0
+        visible = restored == nil ? 100 : max(visible, position + 1)
+        let lostFocus = restore != nil && restored == nil
+        let replay = pending?.sameFilter(as: request) == true && !found.isEmpty && !lostFocus
+        let commands = replay ? keys : []
+        let finish = replay && finishAfterSelection
+        clearPending()
+        for key in commands { press(key, for: request) }
+        return finish
+    }
+
+    mutating func reveal(_ id: String) -> Bool {
+        guard let row = results.firstIndex(where: { $0.id == id }) else { return false }
+        position = row
+        visible = max(visible, position + 1)
+        return true
+    }
+
+    mutating func loadMore(after id: String) {
+        if visible < results.count, results[visible - 1].id == id { visible += 100 }
+    }
+}
+
 /// A value snapshot, so typing never searches the live transcript on the main thread.
 struct SessionReferenceIndex: Sendable {
     struct ProjectOption: Identifiable, Equatable, Sendable {
@@ -131,9 +224,27 @@ struct SessionReferenceIndex: Sendable {
 
     let candidates: [SessionReferenceCandidate]
     let projects: [ProjectOption]
+    let sourceIDs: Set<String>
+
+    /// The sheet captures only value snapshots on the main actor. Traversing completed
+    /// turns, reading answer text and building the lookup set belong on the worker.
+    static func prepare(library: Library, turns: [String: [Turn]], current: String?) async -> Self? {
+        guard !Task.isCancelled else { return nil }
+        let task = Task.detached(priority: .userInitiated) { () -> SessionReferenceIndex? in
+            guard !Task.isCancelled else { return nil }
+            let snapshot = SessionReferenceIndex(
+                library: library, turns: turns, current: current, cancelled: { Task.isCancelled })
+            return Task.isCancelled ? nil : snapshot
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
 
     /// The whole current conversation is already context. Its individual results can still be cited.
-    init(library: Library, turns: [String: [Turn]], current: String? = nil) {
+    init(library: Library, turns: [String: [Turn]], current: String? = nil, cancelled: () -> Bool = { false }) {
         let labels = Self.projectLabels(library.projects)
         let paths = Dictionary(library.projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
         var names = [String: Int]()
@@ -141,7 +252,8 @@ struct SessionReferenceIndex: Sendable {
 
         var rows = [SessionReferenceCandidate]()
         let sessions = library.sessions.sorted { $0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id }
-        for item in sessions {
+        sessionLoop: for item in sessions {
+            if cancelled() { break }
             let project = labels[item.pid] ?? "未知项目"
             let repeated = names[item.pid + "\n" + item.title, default: 0] > 1
             let session = repeated ? item.title + " #" + item.id.prefix(6) : item.title
@@ -176,10 +288,12 @@ struct SessionReferenceIndex: Sendable {
                     updated: item.updated, body: [item.importedLabel ?? "", origin.native])
             }
             for turn in history.reversed() {
+                if cancelled() { break sessionLoop }
                 let time = turn.ended > 0 ? turn.ended : turn.started
+                let question = turn.referenceQuestion
                 if let answer = turn.referenceAnswer {
                     add(
-                        .reply, "\(turn.person) 回答「\(turn.referenceQuestion)」", answer, updated: time,
+                        .reply, "\(turn.person) 回答「\(question)」", answer, updated: time,
                         body: [turn.prompt, answer], jid: turn.jid)
                 }
                 for step in turn.blocks {
@@ -195,14 +309,22 @@ struct SessionReferenceIndex: Sendable {
                         jid: turn.jid, itemID: check.id)
                 }
                 for file in turn.files where !file.binary {
+                    if cancelled() { break sessionLoop }
                     add(
-                        .change, file.path, "\(file.label) · +\(file.plus) −\(file.minus) · \(turn.referenceQuestion)",
+                        .change, file.path, "\(file.label) · +\(file.plus) −\(file.minus) · \(question)",
                         updated: time, body: [turn.prompt], jid: turn.jid, path: file.path)
                 }
             }
         }
+        if cancelled() {
+            candidates = []
+            projects = []
+            sourceIDs = []
+            return
+        }
         var seen = Set<String>()
         candidates = rows.filter { seen.insert($0.id).inserted }
+        sourceIDs = seen
         let used = Set(candidates.map(\.projectID))
         projects = library.projects.filter { used.contains($0.id) }.map {
             ProjectOption(id: $0.id, name: labels[$0.id] ?? $0.name, path: $0.path)
@@ -213,6 +335,8 @@ struct SessionReferenceIndex: Sendable {
         -> [SessionReferenceCandidate]
     {
         let terms = query.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        guard !Task.isCancelled else { return [] }
+        if terms.isEmpty, kind == nil, projectID == nil { return candidates }
         var hits: [(offset: Int, score: Int)] = []
         for (offset, item) in candidates.enumerated() {
             if Task.isCancelled { return [] }
@@ -252,21 +376,15 @@ struct SessionReferenceIndex: Sendable {
     /// Changes when a source appears, finishes or is renamed, but not for each streamed token.
     var sessionReferenceRevision: Int {
         var hash = Hasher()
+        // The turn store already sees every completion, correction and retry.
+        // A partial response should not rehash all the finished verifications.
+        hash.combine(referenceRevision)
         for project in library.projects { hash.combine(project.path) }
         for item in library.sessions {
             hash.combine(item.id)
             hash.combine(item.pid)
             hash.combine(item.label)
             hash.combine(item.imported?.count)
-            for turn in turns[item.id] ?? [] where turn.done {
-                hash.combine(turn.jid)
-                hash.combine(turn.phase)
-                hash.combine(turn.files.count)
-                for check in turn.verifications ?? [] {
-                    hash.combine(check.id)
-                    hash.combine(check.state)
-                }
-            }
         }
         return hash.finalize()
     }
@@ -277,16 +395,17 @@ struct SessionReferenceIndex: Sendable {
 
     private func referenceTurn(_ reference: SessionReference) -> Turn? {
         guard let jid = reference.jid else { return nil }
-        return turns[reference.sid]?.first { $0.jid == jid }
+        return indexedTurn(jid, in: reference.sid)
     }
 
     /// Whether the original still exists. A sent reference doesn't need it to show its excerpt.
     func hasReferenceSource(_ reference: SessionReference) -> Bool {
-        guard let session = library.sessions.first(where: { $0.id == reference.sid }) else { return false }
+        guard let session = conversation(reference.sid) else { return false }
         switch reference.source {
         case .imported: return session.imported != nil
         case .change:
-            return referenceTurn(reference)?.files.contains { $0.path == reference.path } == true
+            guard let path = reference.path else { return false }
+            return referenceTurn(reference)?.files.contains { $0.path.utf8.elementsEqual(path.utf8) } == true
         case .session, .reply, .member, .check: return referenceText(reference) != nil
         case nil: return false
         }
@@ -294,7 +413,7 @@ struct SessionReferenceIndex: Sendable {
 
     /// Text already in memory. Patches and imported transcripts use `referencePreview`.
     func referenceText(_ reference: SessionReference) -> String? {
-        guard library.sessions.contains(where: { $0.id == reference.sid }) else { return nil }
+        guard conversation(reference.sid) != nil else { return nil }
         switch reference.source {
         case .session:
             var rows = turns[reference.sid] ?? []
@@ -352,7 +471,7 @@ struct SessionReferenceIndex: Sendable {
     private func referencePatch(_ reference: SessionReference) async -> String? {
         guard ready, hasReferenceSource(reference), let jid = reference.jid, let path = reference.path
         else { return nil }
-        let key = jid + "/" + path
+        let key = PendingPhoneDiff.key(jid, path)
         return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             if let waiting = pendingDiff[key] {
                 waiting.readers.append(continuation)
@@ -381,7 +500,9 @@ struct SessionReferenceIndex: Sendable {
             return true
         }
         revealTurnID = turn.id
-        if reference.source == .change, let path = reference.path, turn.files.contains(where: { $0.path == path }) {
+        if reference.source == .change, let path = reference.path,
+            turn.files.contains(where: { $0.path.utf8.elementsEqual(path.utf8) })
+        {
             inspect(turn, path: path)
         }
         return true

@@ -1,6 +1,6 @@
 # 用 Liny 修一次「返回列表」
 
-[首页](../README.md) · [离线图文导览](https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip) · [下载应用](https://github.com/laolin5564/Liny/releases/tag/v2.1.0) · [练习源码](../examples/star-notes) · [English](#english)
+[首页](../README.md) · [离线图文导览](https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip) · [下载应用](https://github.com/laolin5564/Liny/releases/tag/v2.1.1) · [练习源码](../examples/star-notes) · [English](#english)
 
 **试着抓住一个普通点击测试发现不了的 bug。** 搜索「观星」，打开第三条笔记。返回列表时，搜索词和位置一起丢了。两份修复在这个步骤上都能过关。可要是用户把正在看的笔记删了呢？
 
@@ -12,7 +12,7 @@
 
 想直接体验，可以[下载导览包](https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip)，解压后打开 `Liny.html`，点「星图练习」。切换原始版本、A、B，再选择「原笔记已删除」，看三种返回值。页面内的练习只需要浏览器。
 
-要在 Liny 里修改真实文件，可以使用同一个导览包，或[下载当前主分支 ZIP](https://github.com/laolin5564/Liny/archive/refs/heads/main.zip)，解压后进入能看到 `examples` 的目录。也可直接克隆仓库。2.1.0 发布页上的小演示包只含 [Hello 练习](../examples/README.md)。
+要在 Liny 里修改真实文件，可以使用同一个导览包，或[下载当前主分支 ZIP](https://github.com/laolin5564/Liny/archive/refs/heads/main.zip)，解压后进入能看到 `examples` 的目录。也可直接克隆仓库。2.1.1 发布页上的小演示包只含 [Hello 练习](../examples/README.md)。
 
 1. 双击 [examples/star-notes/index.html](../examples/star-notes/index.html)。在搜索框输入 `观星`，打开第三条「猎户座腰带下的微光」，用页面里的返回按钮回到列表。
 2. 在源码根目录运行 `node examples/star-notes/verify.mjs`。初始版本会报 **0/3** 并以状态码 `1` 退出。这就是要修的问题。
@@ -140,7 +140,7 @@ node examples/contest.mjs
 
 ## English
 
-The [offline guide](https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip) includes the exercise. Open `Liny.html` to try it in your browser. To run it in Liny, use the included `examples` directory or [download the current branch](https://github.com/laolin5564/Liny/archive/refs/heads/main.zip) and extract it. This exercise is separate from the small v2.1.0 Hello demo. It uses a local scripted provider with two fixed patches. It requires Node.js 22.14+ and no provider key.
+The [offline guide](https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip) includes the exercise. Open `Liny.html` to try it in your browser. To run it in Liny, use the included `examples` directory or [download the current branch](https://github.com/laolin5564/Liny/archive/refs/heads/main.zip) and extract it. This exercise is separate from the small v2.1.1 Hello demo. It uses a local scripted provider with two fixed patches. It requires Node.js 22.14+ and no provider key.
 
 1. Open `examples/star-notes/index.html` in a browser. Search for `观星`, select the third result, then go back inside the page. The search and position disappear.
 2. From the source root, run `node examples/star-notes/verify.mjs`. Expect **0/3** and exit code 1. Start `node examples/contest.mjs` and leave it running.

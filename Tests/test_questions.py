@@ -75,6 +75,37 @@ class QuestionsTests(unittest.TestCase):
         result[0]["options"].append("其他")
         self.assertEqual(task, saved)
 
+    def test_display_merges_repeated_options_in_reply_order_across_blocks(self):
+        first = marker("格式？", options=["PDF", "文本"])
+        second = marker(" 格式？ ", options=["文本", "图片"])
+        last = marker("目录？")
+        task = turn(first + "\r\n", text(first, hidden=True), second + "\n" + last)
+        expected = questions.extract(
+            turn(marker("格式？", options=["PDF", "文本", "图片"]), last)
+        )
+        self.assertEqual(questions.extract(task), expected)
+        self.assertTrue(questions.display_blocks(task["blocks"]))
+        shown = "格式？\r\n• PDF\r\n• 文本\r\n• 图片\r\n"
+        self.assertEqual(
+            task["blocks"], [text(shown), text(first, hidden=True), text("目录？")]
+        )
+        self.assertFalse(questions.display_blocks(task["blocks"]))
+        self.assertEqual(
+            questions.display_text(first + "\r\n" + second + "\n" + last),
+            shown + "目录？",
+        )
+
+    def test_only_the_public_trailer_is_replaced(self):
+        sample = marker("示例问题")
+        task = turn("```text", sample, "```", marker("目录？"))
+        self.assertTrue(questions.display_blocks(task["blocks"]))
+        self.assertEqual(
+            task["blocks"], turn("```text", sample, "```", "目录？")["blocks"]
+        )
+        unfinished = turn("```text", sample)
+        self.assertFalse(questions.display_blocks(unfinished["blocks"]))
+        self.assertEqual(unfinished["blocks"][-1], text(sample))
+
     def test_unsupported_or_unfinished_turns_do_not_create_questions(self):
         row = marker("缺少哪个文件？")
         for phase in ("", "queued", "waiting", "run", "receive", "error", "cancelled"):

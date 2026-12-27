@@ -34,7 +34,7 @@ def _window(provider, model):
             size = provider_registry.context_chars(provider, model)
         except (KeyError, ValueError, TypeError):
             pass  # An unlisted model uses the previous fixed budget.
-    if type(size) is not int or size <= 0:
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
         return CONTEXT_CHARS
     return min(size, MAX_CONTEXT_CHARS)
 
@@ -74,18 +74,40 @@ def _visible(rows):
         if not isinstance(row, dict) or row.get("role") not in ("user", "assistant"):
             continue
         text = row.get("text")
+        if row["role"] == "assistant" and isinstance(text, str):
+            text = context_journal.visible_answer(text)
         if isinstance(text, str) and text.strip():
             result.append({"role": row["role"], "text": text})
     return result
+
+
+def _needs_summary(messages, limit):
+    """Check a visible snapshot's first-turn budget without building a digest."""
+    for message in messages:
+        # Match the model's redaction and JSON escaping. A single long reply
+        # can exceed the budget even before escaping, so avoid encoding it.
+        cleaned = context_journal.clean((message,))
+        if not cleaned:
+            continue
+        if len(cleaned[0]["text"]) > limit:
+            return True
+        for line in context_journal.lines(cleaned):
+            if len(line) > limit:
+                return True
+            limit -= len(line) + 1  # Newline only matters if another line follows.
+    return False
 
 
 def _context(messages, limit=None):
     """Return the quoted history and whether it had to be condensed."""
     limit = CONTEXT_CHARS if limit is None else limit
     messages = context_journal.clean(messages)
-    joined = "\n".join(context_journal.lines(messages))
-    if len(joined) <= limit:
-        return joined, False
+    # compact() also quotes its input. Avoid holding two complete encodings
+    # when the visible text alone already exceeds the model's window.
+    if sum(len(m["text"]) for m in messages if m["role"] != "engine") <= limit:
+        joined = "\n".join(context_journal.lines(messages))
+        if len(joined) <= limit:
+            return joined, False
     return context_journal.compact(messages, limit), True
 
 
@@ -96,13 +118,45 @@ def _save(path, value):
     )
     try:
         with temp:
-            json.dump(value, temp, ensure_ascii=False, separators=(",", ":"))
+            # Encode small snapshots in one pass. For longer histories keep
+            # streaming so a second full transcript never has to fit in RAM.
+            remaining = CONTEXT_CHARS
+            for row in value["messages"]:
+                remaining -= len(row["text"]) + 32  # Role and JSON delimiters.
+                if remaining < 0:
+                    json.dump(value, temp, ensure_ascii=False, separators=(",", ":"))
+                    break
+            else:
+                temp.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
             temp.flush()
             os.fsync(temp.fileno())
         # Publish once. Reused ids can never replace the conversation in use.
-        os.link(temp.name, path)
+        try:
+            os.link(temp.name, path)
+        except FileExistsError:
+            return False
+        return True
     finally:
         os.unlink(temp.name)
+
+
+def _load(path):
+    """Use the same visible rows for import receipts and the first turn."""
+    saved = json.loads(path.read_bytes())
+    rows = saved.get("messages")
+    if not isinstance(rows, list):
+        raise ValueError
+    saved["messages"] = _visible(rows)
+    if not saved["messages"]:
+        raise ValueError
+    return saved
+
+
+def _saved_messages(path, identity):
+    saved = _load(path)
+    if any(saved.get(k) != v for k, v in identity.items()):
+        raise ValueError
+    return saved["messages"]
 
 
 def capture(root, transport, request):
@@ -123,22 +177,21 @@ def capture(root, transport, request):
             raise ValueError
         identity = dict(source=source, native=native, project=str(project))
         if path.exists():
-            saved = json.loads(path.read_bytes())
-            if any(saved.get(k) != v for k, v in identity.items()):
-                raise ValueError
-            messages = saved["messages"]
+            messages = _saved_messages(path, identity)
         else:
             messages = _visible(_read(source, native, transport))
             if not messages:
                 event["message"] = "原记录里没有可读取的聊天文字，未创建空对话。"
                 return event
-            _save(path, {**identity, "messages": messages})
+            if not _save(path, {**identity, "messages": messages}):
+                # Another import published while we were reading the source.
+                messages = _saved_messages(_file(root, sid), identity)
         event["imported"] = dict(
             source=source,
             native=native,
             count=len(messages),
             hasAssistant=any(m["role"] == "assistant" for m in messages),
-            partial=_context(messages, _window(source, ""))[1],
+            partial=_needs_summary(messages, _window(source, "")),
         )
     except Exception:  # noqa: BLE001 - never forward raw SQL, SSH output or transcripts
         event["message"] = (
@@ -151,7 +204,7 @@ def capture(root, transport, request):
 
 def validate_binding(root, turn):
     try:
-        record = json.loads(_file(root, turn["sid"]).read_bytes())
+        record = _load(_file(root, turn["sid"]))
         if (
             record["source"] != turn["_importSource"]
             or record["project"] != turn["project"]
@@ -170,10 +223,7 @@ def context(root, turn):
         return ""
     try:
         record = validate_binding(root, turn)
-        messages = _visible(record["messages"])
-        if not messages:
-            raise ValueError
-        text, _ = _context(messages, _window(source, turn.get("model", "")))
+        text, _ = _context(record["messages"], _window(source, turn.get("model", "")))
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         raise RuntimeError("导入记录丢失或与当前项目不符，请检查本机记录。") from exc
     return (

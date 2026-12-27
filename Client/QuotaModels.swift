@@ -20,6 +20,14 @@ struct QuotaWindow: Codable, Equatable, Sendable {
     }
 }
 
+extension QuotaWindow {
+    // Grok may return only a request count. Other providers also use detail for explanatory notes.
+    func balanceText(for provider: String, at now: Date) -> String? {
+        guard !expired(at: now), let text = detail?.trimmed, !text.isEmpty else { return nil }
+        return provider == "deepseek" || text.hasPrefix("剩余 ") ? text : nil
+    }
+}
+
 struct QuotaSnapshot: Codable, Equatable, Sendable {
     let provider: String
     let status: String

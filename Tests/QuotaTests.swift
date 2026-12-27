@@ -50,7 +50,11 @@ enum QuotaTests {
             #"{"provider":"deepseek","status":"ok","checkedAt":1760000000,"windows":[{"label":"人民币","detail":"¥12.34"},{"label":"美元","detail":"$0.00"}]}"#
         let balance = try JSONDecoder().decode(QuotaSnapshot.self, from: Data(raw.utf8))
         precondition(balance.windows.allSatisfy { $0.percent == nil && $0.resetsAt == nil })
-        precondition(balance.windows.compactMap(\.detail) == ["¥12.34", "$0.00"])
+        let amounts = ["¥12.34", "$0.00"]
+        precondition(balance.windows.compactMap(\.detail) == amounts)
+        precondition(balance.windows.compactMap { $0.balanceText(for: balance.provider, at: now) } == amounts)
+        precondition(QuotaWindow(label: "每周", detail: "仅供参考").balanceText(for: "codex", at: now) == nil)
+        precondition(QuotaWindow(label: "人民币", detail: "  ").balanceText(for: "deepseek", at: now) == nil)
 
         calls.removeAll()
         center.setProviders(["codex", "codex", "unknown"], at: now)
@@ -77,6 +81,27 @@ enum QuotaTests {
         precondition(center.snapshots.isEmpty && center.refreshing.isEmpty && calls.count == 4)
         center.setProviders(["grok"], at: now)
         precondition(calls.count == 5 && calls.last == "grok")
-        print("Quota checks passed: IPC, expiry, refresh, provider switches, key replacement and balances")
+
+        // A count-only result must remain visible even when a different window resets.
+        let countOnly = """
+            {"provider":"grok","status":"ok","checkedAt":1760000000,"windows":[
+                {"label":"每日","detail":"剩余 3 次","resetsAt":1760000030},
+                {"label":"每周","detail":" 剩余 0 次 ","resetsAt":1760000090}]}
+            """
+        let grok = try JSONDecoder().decode(QuotaSnapshot.self, from: Data(countOnly.utf8))
+        center.receive(grok, at: now)
+        precondition(grok.windows.allSatisfy { $0.percent == nil })
+        func counts(at date: Date) -> [String] {
+            center.snapshots["grok"]?.windows.compactMap { $0.balanceText(for: "grok", at: date) } ?? []
+        }
+        precondition(counts(at: now) == ["剩余 3 次", "剩余 0 次"])
+        precondition(counts(at: now.addingTimeInterval(30)) == ["剩余 0 次"])
+        center.tick(at: now.addingTimeInterval(31))
+        precondition(calls.count == 6 && center.refreshing == ["grok"])
+        let failed = QuotaSnapshot(provider: "grok", status: "limited", checkedAt: 1_760_000_032, windows: [])
+        center.receive(failed, at: now.addingTimeInterval(32))
+        precondition(counts(at: now.addingTimeInterval(32)) == ["剩余 0 次"])
+        precondition(counts(at: now.addingTimeInterval(90)).isEmpty)
+        print("Quota checks passed: IPC, expiry, refresh, provider switches, key replacement, balances and counts")
     }
 }

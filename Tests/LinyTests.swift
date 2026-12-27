@@ -239,6 +239,9 @@ enum LinyTests {
         ws.startBot(bot)
         precondition(ws.settingsPage == nil && ws.current?.id == botSession)
         try await checkDisabledAgents(ws, bot: bot)
+        let completed = ws.turns[batch[0].sid]!.first!
+        try await checkAnswerReceipts(ws, sample: completed)
+        try checkWakeBatch(ws, completed: completed)
         ws.close()
         print(
             "Liny tests passed: schedules, durable queue, Bot roles, comparison, handoff, reviews, tabs, preview state"
@@ -293,5 +296,101 @@ enum LinyTests {
         precondition(ws.runRoutines(at: skipped.next))
         precondition(ws.library.pending.count == pending.count + 1)
         precondition(ws.library.pending.last?.jid == skipped.nextJobID && ws.library.pending.last?.botID == bot.id)
+    }
+}
+
+private extension LinyTests {
+    static func checkAnswerReceipts(_ ws: Workspace, sample: Turn) async throws {
+        var turn = sample
+        let qid = Identity.new()
+        turn.questions = [ModelQuestion(id: qid, question: "封面用什么颜色？", options: [])]
+        ws.receive(Event(kind: "turn", turn: turn))
+        let question = ws.inboxQuestions.first { $0.id == qid }!
+        let body = ["jid": turn.id, "id": qid, "answer": "雾蓝色", "requestID": Identity.new()]
+        let device = Identity.new()
+        // Observe registrations on the disconnected bridge before injecting out-of-order receipts.
+        @MainActor func nextTicket(excluding previous: String? = nil) async -> String {
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                if let key = ws.pendingAnswers.keys.first(where: { $0 != previous }) { return key }
+                await Task.yield()
+            }
+            preconditionFailure("答复未进入待回执队列")
+        }
+
+        let mac = Task { @MainActor in try await ws.reply(to: question, answer: "栗红色") }
+        let macTicket = await nextTicket()
+        let phone = Task { @MainActor in
+            let result = try await ws.mobile(method: "POST", path: "/answer", body: body, device: device)
+            return result["ok"] as? Bool == true
+        }
+        let phoneTicket = await nextTicket(excluding: macTicket)
+        precondition(ws.pendingAnswers.count == 2)
+        turn.questions?[0].answer = "雾蓝色"
+        ws.receive(Event(kind: "turn", turn: turn))
+        ws.receive(Event(kind: "answerReceipt", message: "", ticket: phoneTicket))
+        ws.receive(Event(kind: "answerReceipt", message: "重复回执", ticket: phoneTicket))
+        precondition(ws.pendingAnswers.count == 1 && ws.pendingAnswers[macTicket] != nil)
+        let rejected = "问题已处理或状态已更新，请刷新。"
+        ws.receive(Event(kind: "answerReceipt", message: rejected, ticket: macTicket))
+        ws.receive(Event(kind: "answerReceipt", message: "", ticket: macTicket))
+        let accepted = try await phone.value
+        precondition(accepted && ws.pendingAnswers.isEmpty)
+        do {
+            try await mac.value
+            preconditionFailure("Mac 抢答不应收到手机的成功回执")
+        } catch let error as DispatchFailure {
+            precondition(error.errorDescription == rejected)
+        }
+        precondition(!ws.inboxQuestions.contains { $0.id == qid })
+        precondition(ws.turns[turn.sid]?.first { $0.id == turn.id }?.questions?.first?.answer == "雾蓝色")
+    }
+
+    static func checkWakeBatch(_ ws: Workspace, completed: Turn) throws {
+        var local = Calendar(identifier: .gregorian)
+        local.timeZone = .current
+        let wake = local.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 10))!
+        let tomorrow = local.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 9))!
+        var legacy = Routine(sid: completed.sid, name: "旧计划", prompt: "查状态", schedule: .interval(minutes: 20))
+        legacy.next = wake.addingTimeInterval(-86400 * 4)
+        var weekday = Routine(
+            sid: ws.current!.id, name: "工作日", prompt: "对照结果", schedule: .weekdays(hour: 9, minute: 0))
+        weekday.next = local.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 9))!
+        weekday.nextJobID = Identity.new()
+        var acknowledged = Routine(
+            sid: completed.sid, name: "已收取", prompt: "不要重发", schedule: .daily(hour: 9, minute: 0))
+        acknowledged.next = weekday.next
+        acknowledged.nextJobID = completed.jid
+        let pending = ws.library.pending
+        let draft = ws.draft
+        ws.library.schedules = [legacy, weekday, acknowledged]
+        precondition(ws.runRoutines(at: wake))
+        let added = Array(ws.library.pending.dropFirst(pending.count))
+        precondition(added.map(\.jid) == [legacy.id, weekday.nextJobID!])
+        precondition(added.map(\.sid) == [legacy.sid, weekday.sid])
+        precondition(ws.routines.map(\.next) == [wake.addingTimeInterval(1200), tomorrow, tomorrow])
+        precondition(ws.routines.prefix(2).allSatisfy { $0.last == wake && $0.nextJobID != nil })
+        precondition(ws.routines[2].nextJobID != completed.jid)
+        let disk = try JSONDecoder().decode(Library.self, from: Data(contentsOf: Identity.libraryURL))
+        precondition(disk.pending == pending + added && disk.schedules == ws.routines)
+        ws.library = disk
+        precondition(!ws.runRoutines(at: wake.addingTimeInterval(1)))
+        precondition(ws.library.pending == disk.pending && ws.routines == disk.schedules && ws.draft == draft)
+        let next = ws.routines[0]
+        precondition(ws.runRoutines(at: next.next))
+        precondition(ws.library.pending.count == disk.pending.count + 1)
+        precondition(ws.library.pending.last?.jid == next.nextJobID && next.nextJobID != legacy.id)
+
+        // A calendar alarm stays at 09:00 across both changes in UTC offset.
+        var eastern = Calendar(identifier: .gregorian)
+        eastern.timeZone = TimeZone(identifier: "America/New_York")!
+        let clock = ISO8601DateFormatter()
+        for (start, end) in [
+            ("2026-03-07T14:00:00Z", "2026-03-08T13:00:00Z"),
+            ("2026-10-31T13:00:00Z", "2026-11-01T14:00:00Z"),
+        ] {
+            let nextDay = acknowledged.schedule.following(clock.date(from: start)!, calendar: eastern)
+            precondition(nextDay == clock.date(from: end)!)
+        }
     }
 }

@@ -94,6 +94,14 @@ def _id(value: str) -> str:
     return value
 
 
+def _reply_line(raw: bytes) -> bytes:
+    # control.pl terminates every acknowledgement with LF. A prefix such as
+    # "uplo" is not a valid response even if SSH reported success.
+    if not raw.endswith(b"\n") or not (line := raw.strip()):
+        raise Offline("Claude 工作进程尚未确认本轮状态，将按原任务编号重新核对。")
+    return line
+
+
 def _run(
     argv: list[str],
     payload: bytes = b"",
@@ -307,6 +315,38 @@ def _seed_receive(basis: Path, stage: Path) -> None:
     stage.mkdir(mode=0o700, exist_ok=True)
 
 
+class _Receive:
+    """One download attempt. Only interrupted transfers hand off a private basis."""
+
+    def __init__(self, dest: Path):
+        self.dest = dest
+        self.expected = ""
+        self.partial: tempfile.TemporaryDirectory | None = None
+
+    @staticmethod
+    def discard(tmp: tempfile.TemporaryDirectory | None) -> None:
+        if tmp is not None:
+            # A missing or replaced basis is never a reason to follow a link.
+            if os.path.islink(tmp.name):
+                os.unlink(tmp.name)
+            try:
+                tmp.cleanup()
+            except NotADirectoryError:
+                # The private directory was replaced with a file. It no
+                # longer belongs to this transfer. Still cancel the remote job.
+                pass
+
+    @staticmethod
+    def reusable(stage: Path) -> bool:
+        if stage.parent.is_symlink() or stage.is_symlink():
+            return False
+        try:
+            with os.scandir(stage) as entries:
+                return next(entries, None) is not None
+        except OSError:
+            return False
+
+
 class ClaudeTransport:
     """One destination for the lifetime of an in-flight job, including retries."""
 
@@ -328,6 +368,10 @@ class ClaudeTransport:
         self._root = str(self._home / _REMOTE) if self.local else f"{target}:{_REMOTE}"
         self._install_lock = threading.Lock()
         self._installed = ""
+        self._publication = 0
+        self._receive_lock = threading.Lock()
+        self._receives: dict[str, _Receive] = {}
+        self._receiving: dict[tuple[str, Path], _Receive] = {}
 
     @property
     def target(self) -> str | None:
@@ -364,17 +408,32 @@ class ClaudeTransport:
             raise ValueError("无法识别 Claude Code 的会话列表。")
         return rows
 
-    def _install(self, refresh: bool = False) -> str:
+    def _install(
+        self,
+        refresh: bool = False,
+        *,
+        existing_job: bool = False,
+        since: int | None = None,
+    ) -> str:
         """Publish a pair of immutable worker scripts. Concurrent client upgrades coexist."""
         if self.target is None:
             raise RuntimeError(_UNCONFIGURED)
         with self._install_lock:
-            if self._installed and not refresh:
+            # Concurrent jobs can discover the same missing worker. Only the
+            # first one needs to upload it for this destination.
+            if self._installed and (
+                not refresh or (since is not None and since != self._publication)
+            ):
                 return self._installed
             files = {
                 name: (_LIB / name).read_bytes() for name in ("control.pl", "worker.pl")
             }
             key = hashlib.sha256(b"\0".join(files.values())).hexdigest()[:24]
+            # Reopening an SSH job usually finds this exact version already
+            # published. _call checks its presence in the operation itself.
+            if existing_job and not self.local and not refresh:
+                self._installed = key
+                return key
             bundle = io.BytesIO()
             with tarfile.open(fileobj=bundle, mode="w:gz") as tar:
                 for name, data in files.items():
@@ -393,10 +452,18 @@ else
   tmp=$(mktemp -d "$lib/.incoming.XXXXXXXX")
   trap '/bin/rm -rf "$tmp"' EXIT
   /usr/bin/tar -xzf - -C "$tmp"
-  /usr/bin/perl -e 'rename($ARGV[0],$ARGV[1]) || -f "$ARGV[1]/worker.pl" || exit(1)' "$tmp" "$lib/{key}"
+  /usr/bin/perl -e '
+    my ($src,$dst)=@ARGV;
+    exit 0 if rename($src,$dst);
+    exit 1 if -l $dst || !-d $dst;
+    for my $name (qw(control.pl worker.pl)) {{
+      link("$src/$name","$dst/$name") || -f "$dst/$name" || exit 1;
+    }}
+  ' "$tmp" "$lib/{key}"
 fi"""
             self._ssh(cmd, bundle.getvalue(), timeout=30)
             self._installed = key
+            self._publication += 1
             return key
 
     def _call(self, op: str, jid: str, *args: str, payload: bytes = b"") -> bytes:
@@ -406,9 +473,17 @@ fi"""
         ):
             raise ValueError("无效的工作进程操作")
         # If the user's cache was removed between connections, republish just this client version.
+        existing_job = op in ("poll", "cancel", "check", "cleanup")
+        publication = None
         for restore in (False, True):
-            key = self._install(restore)
-            cmd = f'ctl="$HOME/{_REMOTE}/lib/{key}/control.pl"; if [ ! -f "$ctl" ]; then cat >/dev/null; echo restore_worker; else exec /usr/bin/perl "$ctl" {shlex.join([op, jid, *args])}; fi'
+            key = self._install(restore, existing_job=existing_job, since=publication)
+            publication = self._publication
+            cmd = (
+                f'ctl="$HOME/{_REMOTE}/lib/{key}/control.pl"; '
+                'if [ ! -f "$ctl" ] || [ ! -f "${ctl%/*}/worker.pl" ]; '
+                "then cat >/dev/null; echo restore_worker; "
+                f'else exec /usr/bin/perl "$ctl" {shlex.join([op, jid, *args])}; fi'
+            )
             out = self._ssh(
                 cmd, payload, timeout=45 if op in ("doctor", "quota") else None
             )
@@ -417,13 +492,8 @@ fi"""
         raise RuntimeError("无法启动 Liny 工作进程。")
 
     def _state(self, op: str, jid: str, *args: str, payload: bytes = b"") -> str:
-        data = (
-            self._call(op, jid, *args, payload=payload)
-            .strip()
-            .decode("ascii", errors="replace")
-        )
-        if not data:
-            raise Offline("Claude 工作进程尚未确认本轮状态，将按原任务编号重新核对。")
+        raw = self._call(op, jid, *args, payload=payload)
+        data = _reply_line(raw).decode("ascii", errors="replace")
         if not _STATUS.fullmatch(data):
             raise RuntimeError("未收到有效的 Claude 任务状态。")
         return data
@@ -431,6 +501,13 @@ fi"""
     def _sync(self, src: str, dst: str) -> None:
         if self.target is None:
             raise RuntimeError(_UNCONFIGURED)
+        # Only a committed job download uses a reusable, private receiver.
+        # --partial is supported by both macOS openrsync and legacy rsync.
+        partial = (
+            not self.local
+            and src.startswith(f"{self._root}/jobs/")
+            and src.endswith("/result/")
+        )
         # Don't use -a: root ownership, devices and special files are not needed for
         # source trees. Files of identical size and timestamp must still be checked.
         _run(
@@ -442,6 +519,7 @@ fi"""
                 "--times",
                 "--checksum",
                 "--delete",
+                *(["--partial"] if partial else []),
                 *(
                     []
                     if self.local
@@ -543,17 +621,16 @@ fi"""
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("无效的进度位置。")
         raw = self._call("poll", jid, str(offset))
-        header, sep, chunk = raw.partition(b"\n")
-        match = re.fullmatch(rb"([a-z_]+) ([0-9]+)", header)
-        if (
-            not (match and sep)
-            or int(match[2]) != offset + len(chunk)
-            or (chunk and not chunk.endswith(b"\n"))
-        ):
+        # Consume one record at a time rather than copying the entire batch
+        # once for partition and again for split. Offsets count wire bytes.
+        stream = io.BytesIO(raw)
+        match = re.fullmatch(rb"([a-z_]+) ([0-9]+)\n", stream.readline())
+        end = offset + len(raw) - stream.tell()
+        if not match or int(match[2]) != end or not raw.endswith(b"\n"):
             raise Offline("没有完整收到任务进度，稍后从原位置继续。")
         frames = []
-        for line in chunk.split(b"\n"):
-            if not line.strip():
+        for line in stream:
+            if line.isspace():
                 continue
             try:
                 event = json.loads(line)
@@ -562,10 +639,10 @@ fi"""
             if not isinstance(event, dict):
                 raise RuntimeError("Claude Code 返回的进度格式无效。")  # noqa: TRY004 - remote protocol fault
             frames.append(event)
-        return match[1].decode("ascii"), int(match[2]), frames
+        return match[1].decode("ascii"), end, frames
 
     def _live_digest(self, jid: str, sid: str) -> str:
-        data = self._call("live_check", jid, sid).strip()
+        data = _reply_line(self._call("live_check", jid, sid))
         if data == b"inactive":
             raise RuntimeError("Claude 已不在本轮开发会话中，未取得运行中的项目副本。")
         if not re.fullmatch(rb"[a-f0-9]{64}", data):
@@ -602,40 +679,112 @@ fi"""
             return actual
 
     def download(self, jid: str, dest: Path) -> None:
-        """Receive a committed complete result via rsync, then atomically publish it."""
+        """Only publish a verified result. Retain partial bytes across SSH loss."""
+        _id(jid)
         dest = Path(dest)
-        if os.path.lexists(dest):
-            raise ValueError("结果目录已存在，未覆盖原有文件。")
-        state, _, expected = (
-            self._call("check", jid)
-            .strip()
-            .decode("ascii", errors="replace")
-            .partition(" ")
-        )
-        if state != "ok" or not re.fullmatch(r"[a-f0-9]{64}", expected):
-            raise RuntimeError(_ERRORS.get(state, "尚未取得本次任务的完整编辑结果。"))
-        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".receive-") as tmp:
-            stage = Path(tmp) / "result"
-            _seed_receive(dest.parent / "base", stage)
-            for _ in range(2):
-                self._sync(
-                    f"{self._root}/jobs/{jid}/result/", str(stage.resolve()) + "/"
-                )
-                if _tree_digest(stage) == expected:
-                    break
-                shutil.rmtree(stage)
-                stage.mkdir(mode=0o700)
-            else:
-                raise RuntimeError("文件校验不一致，已保留工作进程的结果，可重新取回。")
+        dest = dest.parent.resolve() / dest.name
+        attempt = _Receive(dest)
+        key = (jid, dest)
+        # Only the engine's per-job layout reserves a sibling named "stop".
+        managed = dest.name == "result" and dest.parent.name == jid
+
+        def active() -> bool:
+            return self._receiving.get(key) is attempt and not (
+                managed and (dest.parent / "stop").exists()
+            )
+
+        with self._receive_lock:
+            # A second request must not invalidate a running writer, even
+            # when that request targets another directory or later fails.
+            if key in self._receiving:
+                raise RuntimeError("正在向此目录取回本轮结果。")
+            self._receiving[key] = attempt
+            previous = self._receives.pop(jid, None)
+        # The active call owns the directory until rsync exits. A concurrent
+        # cancel/cleanup revokes the attempt without deleting under a writer.
+        tmp = previous.partial if previous else None
+        try:
             if os.path.lexists(dest):
                 raise ValueError("结果目录已存在，未覆盖原有文件。")
-            stage.rename(dest)
+            # A successful worker publishes an immutable result per jid. Keep
+            # the original digest on retry, even if the partial tree vanished.
+            expected = previous.expected if previous and previous.dest == dest else ""
+            if not expected:
+                reply = _reply_line(self._call("check", jid))
+                state, _, expected = reply.decode("ascii", errors="replace").partition(
+                    " "
+                )
+                if state != "ok" or not re.fullmatch(r"[a-f0-9]{64}", expected):
+                    raise RuntimeError(
+                        _ERRORS.get(state, "尚未取得本次任务的完整编辑结果。")
+                    )
+            if tmp:
+                stage = Path(tmp.name) / "result"
+                if previous.dest != dest or not _Receive.reusable(stage):
+                    _Receive.discard(tmp)
+                    tmp = None
+            resumed = tmp is not None
+            if not tmp:
+                dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = tempfile.TemporaryDirectory(dir=dest.parent, prefix=".receive-")
+                stage = Path(tmp.name) / "result"
+                _seed_receive(dest.parent / "base", stage)
+            for retry in (False, True):
+                with self._receive_lock:
+                    if not active():
+                        raise RuntimeError("本次结果取回已停止。")
+                try:
+                    self._sync(f"{self._root}/jobs/{jid}/result/", str(stage) + "/")
+                    if _tree_digest(stage) == expected:
+                        break
+                except Offline:
+                    keep = not self.local and _Receive.reusable(stage)
+                    with self._receive_lock:
+                        if active() and jid not in self._receives:
+                            self._receives[jid] = attempt
+                            attempt.expected = expected
+                            if keep:
+                                attempt.partial, tmp = tmp, None
+                    raise
+                except (OSError, RuntimeError, ValueError):
+                    if retry or not resumed:
+                        raise
+                if retry:
+                    raise RuntimeError(
+                        "文件校验不一致，已保留工作进程的结果，可重新取回。"
+                    )
+                # An unusable delta basis must never block a clean download.
+                _Receive.discard(tmp)
+                tmp = tempfile.TemporaryDirectory(dir=dest.parent, prefix=".receive-")
+                stage = Path(tmp.name) / "result"
+                stage.mkdir(mode=0o700)
+            with self._receive_lock:
+                if not active():
+                    raise RuntimeError("本次结果取回已停止。")
+                if os.path.lexists(dest):
+                    raise ValueError("结果目录已存在，未覆盖原有文件。")
+                stage.rename(dest)
+        finally:
+            with self._receive_lock:
+                if self._receiving.get(key) is attempt:
+                    del self._receiving[key]
+            _Receive.discard(tmp)
+
+    def _discard_receive(self, jid: str) -> None:
+        with self._receive_lock:
+            attempt = self._receives.pop(_id(jid), None)
+            for key in tuple(self._receiving):
+                if key[0] == jid:
+                    del self._receiving[key]
+        if attempt:
+            _Receive.discard(attempt.partial)
 
     def cancel(self, jid: str) -> str:
+        self._discard_receive(jid)
         return self._state("cancel", jid)
 
     def cleanup(self, jid: str) -> None:
+        self._discard_receive(jid)
         if self._state("cleanup", jid) != "removed":
             raise RuntimeError("任务尚未结束，保留任务工作目录。")
 

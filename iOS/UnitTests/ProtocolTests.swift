@@ -112,13 +112,117 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try key.open(one, for: one.id))
     }
 
+    func testTemporaryNoticeKeepsLegacyOutboxAndNewReason() throws {
+        let packet = Data(#"{"status":503,"body":{"retryable":true,"message":"正在恢复。"}}"#.utf8)
+        struct LegacyFailure: Decodable {
+            struct Failure: Decodable { let error: String }
+            let body: Failure
+        }
+        XCTAssertThrowsError(try JSONDecoder().decode(LegacyFailure.self, from: packet))
+        XCTAssertThrowsError(try LinkClient.decodeReply([String: Bool].self, from: packet)) {
+            XCTAssertEqual($0 as? LinkFailure, .temporary("正在恢复。"))
+        }
+    }
+
     func testMacCanReadSpecialDiffPaths() throws {
         let file = "测试/对话 #2 + A&B?%2F.swift"
         let path = try LinkClient.path("/diff", id: "job", file: file)
+        XCTAssertTrue(path.contains("%2B"))
+        XCTAssertFalse(path.contains("+"))
         let parts = try XCTUnwrap(URLComponents(string: path))
         XCTAssertEqual(
             parts.queryItems, [URLQueryItem(name: "id", value: "job"), URLQueryItem(name: "path", value: file)])
         XCTAssertNil(parts.fragment)
+    }
+
+    func testOnlyMatchingTaggedHistoryCanResolveAnOmittedTurnsArray() throws {
+        let tag = "0123456789abcdef0123456789abcdef"
+        let detail = Conversation(session: session("A", project: "a", updated: 1), turns: [])
+        let known = try XCTUnwrap(KnownTurns(detail, tag: tag))
+        for bad in [tag.uppercased(), String(tag.dropLast()), tag + "0", String(repeating: "g", count: 32)] {
+            XCTAssertNil(KnownTurns(detail, tag: bad))
+        }
+        XCTAssertEqual(try LinkClient.sessionPath(id: "A", known: nil), "/session?id=A&details=1")
+        XCTAssertEqual(try LinkClient.sessionPath(id: "B", known: known), "/session?id=B&details=1")
+        XCTAssertEqual(try LinkClient.sessionPath(id: "A", known: known), "/session?id=A&details=1&knownTurns=" + tag)
+        let encoded = String(decoding: try JSONEncoder().encode(detail.session), as: UTF8.self)
+        let json = """
+            {"status":200,"body":{"session":\(encoded),"turnsTag":"\(tag)","turnsUnchanged":true}}
+            """
+        var update = try LinkClient.decodeReply(SessionUpdate.self, from: Data(json.utf8))
+        XCTAssertEqual(try update.resolved(id: "A", known: known), detail)
+        let malformed = """
+            {"status":200,"body":{"session":\(encoded),"turns":null,"turnsTag":"\(tag)","turnsUnchanged":true}}
+            """
+        XCTAssertThrowsError(try LinkClient.decodeReply(SessionUpdate.self, from: Data(malformed.utf8))) {
+            XCTAssertEqual($0 as? LinkFailure, .invalidReply)
+        }
+        let full = #"{"status":200,"body":{"session":\#(encoded),"turns":[]}}"#
+        let complete = try LinkClient.decodeReply(SessionUpdate.self, from: Data(full.utf8))
+        XCTAssertEqual(try complete.resolved(id: "A", known: nil), detail)
+        XCTAssertThrowsError(try update.resolved(id: "A", known: nil))
+        XCTAssertThrowsError(try update.resolved(id: "B", known: known))
+        let other = Conversation(session: session("B", project: "a", updated: 1), turns: [])
+        XCTAssertThrowsError(try update.resolved(id: "A", known: KnownTurns(other, tag: tag)))
+        update.turnsUnchanged = nil
+        XCTAssertThrowsError(try update.resolved(id: "A", known: known))
+        update.turnsUnchanged = true
+        update.turnsTag = String(repeating: "0", count: 32)
+        XCTAssertThrowsError(try update.resolved(id: "A", known: known))
+    }
+
+    func testReplyStatusSelectsTheBodyDecoderAndPreservesRejectionReasons() throws {
+        func decode(_ json: String) throws -> [String: String] {
+            try LinkClient.decodeReply([String: String].self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try decode(#"{"status":200,"body":{"error":"历史记录"}}"#), ["error": "历史记录"])
+        XCTAssertThrowsError(try decode(#"{"status":404,"body":{"error":"已经归档"}}"#)) {
+            XCTAssertEqual($0 as? LinkFailure, .rejected("已经归档"))
+        }
+        for malformed in [#"{"status":200,"body":42}"#, #"{"status":500,"body":{}}"#, #"{"status":302,"body":{}}"#] {
+            XCTAssertThrowsError(try decode(malformed)) { XCTAssertEqual($0 as? LinkFailure, .invalidReply) }
+        }
+    }
+
+    func testPendingEngineReceiptKeepsTheIntentForLaterVerification() {
+        let pending = #"{"status":504,"body":{"pending":true}}"#
+        XCTAssertThrowsError(try LinkClient.decodeReply([String: Bool].self, from: Data(pending.utf8))) {
+            XCTAssertEqual($0 as? LinkFailure, .pendingReceipt)
+        }
+        for status in [408, 429, 500, 503] {
+            let response = #"{"status":\#(status),"body":{"error":"暂时无法取得回执"}}"#
+            XCTAssertThrowsError(try LinkClient.decodeReply([String: Bool].self, from: Data(response.utf8))) {
+                XCTAssertEqual($0 as? LinkFailure, .temporary("暂时无法取得回执"))
+            }
+        }
+    }
+
+    func testOnlyConfirmedProviderSnapshotsCanReuseModels() throws {
+        let tag = String(repeating: "a", count: 32)
+        let provider = Provider(
+            id: "custom", title: "自定义", available: true, message: "", version: "", models: [], defaultModel: nil)
+        var initial = Catalog(
+            projects: [], sessions: [], providers: [provider], bots: [], selected: "", revision: 1, providersTag: tag)
+        let known = try XCTUnwrap(KnownProviders(initial))
+        var update = Catalog(
+            projects: [Project(id: "next", name: "项目")], sessions: [], providers: [], bots: [], selected: "",
+            revision: 2, providersTag: tag, providersUnchanged: true)
+        let decoded = try JSONDecoder().decode(Catalog.self, from: JSONEncoder().encode(update))
+        let result = try decoded.resolved(known: known)
+        XCTAssertEqual(result.projects, update.projects)
+        XCTAssertEqual(result.providers, initial.providers)
+        XCTAssertEqual(KnownProviders(result)?.tag, tag)
+        XCTAssertThrowsError(try update.resolved(known: nil))
+        XCTAssertNil(KnownProviders(update))
+        update.providers = [provider]
+        XCTAssertThrowsError(try update.resolved(known: known))
+        update.providers = []
+        update.providersTag = String(repeating: "b", count: 32)
+        XCTAssertThrowsError(try update.resolved(known: known))
+        update.providersUnchanged = false
+        XCTAssertEqual(try update.resolved(known: known).providers, [])
+        initial.providersTag = "invalid"
+        XCTAssertNil(KnownProviders(initial))
     }
 
     func testDispatchSettingsFollowProjectAndBot() throws {
@@ -167,6 +271,48 @@ final class ProtocolTests: XCTestCase {
                     id: "review", name: "审查", provider: "codex", model: "updated", effort: "low",
                     mode: "ask", auto: false)
             ], selected: selected, revision: 1)
+    }
+
+    func testFastIsPerConversationAndIndependentOfEffort() throws {
+        var previous = session("current", project: "a", updated: 3)
+        previous.codexFast = true
+        var state = catalog([previous])
+        let old = state.providers[1]
+        XCTAssertFalse(old.offersFast(for: previous.target))
+        XCTAssertNil(previous.target.withCodexSpeed(in: state).codexFast)
+
+        let json = """
+            {"id":"codex","title":"ChatGPT","available":true,"message":"","version":"",
+             "models":[{"id":"model-current","title":"A","efforts":["high"]},
+                       {"id":"basic","title":"B","efforts":[],"supportsFast":false}],
+             "defaultModel":"basic","supportsCodexFast":true}
+            """
+        let agent = try JSONDecoder().decode(Provider.self, from: Data(json.utf8))
+        state.providers[1] = agent
+        XCTAssertTrue(agent.offersFast(for: previous.target))
+        XCTAssertFalse(agent.offersFast(for: Target(provider: "codex")))
+        XCTAssertFalse(agent.offersFast(for: state.bots[0].target))
+        let plan = ReplyPlan(session: previous, selection: previous.target, auto: false, catalog: state)
+        let reply = plan.submission(prompt: "继续")
+        XCTAssertEqual(reply.targets[0].codexFast, true)
+        XCTAssertEqual(reply.targets[0].effort, "high")
+        XCTAssertEqual(try JSONDecoder().decode(Submission.self, from: JSONEncoder().encode(reply)), reply)
+
+        var draft = NewTaskDraft(catalog: state)
+        let standard = draft.submission().withCodexSpeed(in: state)
+        XCTAssertEqual(standard.targets[0].codexFast, false)
+        draft.chooseTargets([
+            previous.target, Target(provider: "codex", model: "basic", codexFast: true),
+            Target(provider: "claude", codexFast: true), state.bots[0].target,
+        ])
+        let submission = draft.submission().withCodexSpeed(in: state)
+        let bytes = try JSONEncoder().encode(submission)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let targets = try XCTUnwrap(object["targets"] as? [[String: Any]])
+        XCTAssertEqual(targets[0]["codexFast"] as? Bool, true)
+        XCTAssertEqual(targets[1]["codexFast"] as? Bool, false)
+        XCTAssertNil(targets[2]["codexFast"])
+        XCTAssertNil(targets[3]["codexFast"])
     }
 
     func testNewTaskPrefersMacSelectionOnlyWithinItsProject() {
@@ -416,5 +562,90 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(Receipt(sids: ["A"], jids: ["x"]).initialSession(for: manual))
         let reply = Submission(pid: "a", sid: "A", prompt: "续聊", auto: true, targets: [manual.targets[0]])
         XCTAssertNil(Receipt(sids: ["B"], jids: ["y"]).initialSession(for: reply))
+    }
+}
+
+
+extension ProtocolTests {
+    func testSessionKeepsActiveAttemptEarlierReviewAndTailSeparate() throws {
+        let legacy = """
+            {"id":"s","pid":"p","title":"示例","updated":1,"provider":"demo","model":"test","effort":"",
+             "mode":"ask","auto":false,"botID":"","status":"进行中","running":true,"unread":true,
+             "groupID":"g","attentionReason":"待合并","attentionID":"old"}
+            """
+        let decoder = JSONDecoder()
+        let previous = try decoder.decode(Session.self, from: Data(legacy.utf8))
+        XCTAssertNil(previous.activeID)
+        XCTAssertNil(previous.lastTurnID)
+        XCTAssertNil(previous.lastPhase)
+        var row = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(legacy.utf8)) as? [String: Any])
+        row["activeID"] = "active"
+        row["lastTurnID"] = "next"
+        row["lastPhase"] = "queued"
+        let updated = try decoder.decode(Session.self, from: JSONSerialization.data(withJSONObject: row))
+        XCTAssertEqual(updated.attentionID, "old")
+        XCTAssertEqual(updated.activeID, "active")
+        XCTAssertEqual(updated.lastTurnID, "next")
+        XCTAssertEqual(updated.lastPhase, "queued")
+        XCTAssertTrue(updated.unread)
+    }
+}
+
+
+extension ProtocolTests {
+    func testFullHistoryAcceptsLegacyEmptyResponsesAndRejectsConflictingCounts() throws {
+        let current = session("A", project: "a", updated: 1)
+        let encoded = String(decoding: try JSONEncoder().encode(current), as: UTF8.self)
+        func read(_ fields: String) throws -> [Turn] {
+            let json = """
+                {"status":200,"body":{"session":\(encoded),\(fields)}}
+                """
+            let update = try LinkClient.decodeReply(SessionUpdate.self, from: Data(json.utf8))
+            return try update.resolved(id: "A", known: nil).turns
+        }
+
+        XCTAssertEqual(try read(#""turns":[]"#), [])
+        XCTAssertEqual(try read(#""turns":[],"turnCount":0"#), [])
+        for fields in [
+            #""turns":[],"turnCount":2"#, #""turns":[],"turnCount":null"#,
+            #""turnCount":0"#, #""turnCount":0,"turns":null"#,
+        ] {
+            XCTAssertThrowsError(try read(fields)) {
+                XCTAssertEqual($0 as? LinkFailure, .invalidReply)
+            }
+        }
+    }
+}
+
+
+extension ProtocolTests {
+    func testDiffRepliesKeepTheirOriginalScopeAndExactUTF8Revision() throws {
+        let text = "@@ -8,2 +9,2 @@\r\n 一\r\n-旧\r\n+新👩🏽‍💻\r\n"
+        let file = "甲/A+B #&%2F.swift"
+        let body = [
+            "text": text, "pid": "one", "sid": "source", "jid": "j1", "path": file,
+            "revision": "bcd688496e3faccf71bf1d25e522acfc59607a8df127eb734c7457a121ac62a2",
+        ]
+        func resolved(_ fields: [String: String]) throws -> String {
+            let bytes = try JSONSerialization.data(withJSONObject: ["status": 200, "body": fields] as [String: Any])
+            let patch = try LinkClient.decodeReply(LinkClient.Patch.self, from: bytes)
+            return try patch.resolved(id: "j1", file: file, sid: "source", pid: "one")
+        }
+        XCTAssertEqual(try resolved(["text": text]), text)
+        XCTAssertEqual(try resolved(body), text)
+        for (key, value) in [
+            ("pid", "two"), ("sid", "peer"), ("jid", "j2"), ("path", "乙/A+B #&%2F.swift"),
+            ("revision", String(repeating: "1", count: 64)),
+            ("text", text.replacingOccurrences(of: "新", with: "另")),
+            ("text", text.replacingOccurrences(of: "\r\n", with: "\n")),
+        ] {
+            var changed = body
+            changed[key] = value
+            XCTAssertThrowsError(try resolved(changed)) { XCTAssertEqual($0 as? LinkFailure, .invalidReply) }
+        }
+        let url = try LinkClient.path("/diff", id: "j1", file: file)
+        XCTAssertTrue(url.contains("A%2BB%20"))
+        XCTAssertFalse(url.contains("+"))
+        XCTAssertTrue(url.contains("%252F"))
     }
 }

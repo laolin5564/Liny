@@ -3,8 +3,10 @@ import SwiftUI
 struct ProjectList: View {
     let catalog: Catalog
     let order: ProjectOrder
+    let previousVisit: InboxDigest.Snapshot?
     let compose: (String) -> Void
     @EnvironmentObject private var store: PhoneStore
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var query = ""
     @State private var scope = ConversationScope.all
 
@@ -13,31 +15,44 @@ struct ProjectList: View {
             scope: scope, query: query, pinned: store.pinnedProjects, order: order)
         List {
             SyncIssueRow()
-            QuestionLink()
+            if scope == .all && query.allSatisfy(\.isWhitespace) {
+                InboxChanges(catalog: catalog, previous: previousVisit)
+            } else {
+                QuestionLink()
+            }
             ListControls(
                 query: $query, scope: $scope, counts: results.counts,
-                prompt: "搜索项目、对话或智能体")
+                prompt: "搜索项目、对话标题或智能体")
             if results.rows.isEmpty {
-                NoMatches(scope: $scope, query: $query)
+                NoMatches(scope: $scope, query: $query, total: results.counts.total)
             }
             ForEach(results.rows) { result in
                 let project = result.project
                 if let matches = result.matches {
                     Section {
-                        ForEach(matches) { session in
-                            SessionLink(session: session, catalog: catalog)
-                        }
+                        SessionRows(project: project, sessions: matches, catalog: catalog)
                     } header: {
                         Button {
                             store.path.append(.project(project.id))
                         } label: {
                             HStack(spacing: 8) {
                                 ProjectSymbol(project: project)
-                                Text(project.name).font(.headline).foregroundStyle(Color.primary)
-                                Spacer(minLength: 4)
                                 let label = scope == .all ? "匹配" : scope.rawValue
-                                Text("\(label) \(matches.count) · 共 \(project.counts.total)")
+                                let count = Text("\(label) \(matches.count) · 共 \(project.counts.total)")
                                     .font(.footnote).foregroundStyle(Color.secondary)
+                                let title = Text(project.name).font(.headline).foregroundStyle(Color.primary)
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 4) {
+                                        title.fixedSize()
+                                        Spacer(minLength: 0)
+                                        count.fixedSize()
+                                    }
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        title.lineLimit(typeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                                        count
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                                 DisclosureArrow()
                             }
                             .frame(minHeight: 44).contentShape(Rectangle())
@@ -52,7 +67,9 @@ struct ProjectList: View {
                     ProjectRow(project: project, catalog: catalog) { compose(project.id) }
                 }
             }
-            if catalog.projects.isEmpty && catalog.sessions.isEmpty && scope == .all && query.isEmpty {
+            if catalog.projects.isEmpty && catalog.sessions.isEmpty && scope == .all
+                && query.allSatisfy(\.isWhitespace)
+            {
                 Text("在电脑上用 Liny 打开文件夹，项目就会显示在这里。")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .listRowSeparator(.hidden)
@@ -130,16 +147,18 @@ private struct ProjectRow: View {
                                 }
                             }
                             Text(session.displayTitle).font(.subheadline)
-                                .foregroundStyle(Color.primary.opacity(0.78)).lineLimit(large ? 2 : 1)
+                                .foregroundStyle(Color.primary.opacity(0.78)).lineLimit(large ? nil : 1)
                         }
                         .padding(.vertical, large ? 8 : 0)
                         Spacer(minLength: 2)
                         Text(project.canCompose ? "续聊" : "查看")
                             .font(.subheadline.weight(.medium)).foregroundStyle(.tint).fixedSize()
                     }
-                    .padding(.leading, iconWidth + 12)
+                    .padding(.leading, typeSize.isAccessibilitySize ? 0 : iconWidth + 12)
                     .frame(minHeight: 44).contentShape(Rectangle())
                 }
+                // The rotor can reach this action without first reading the project button.
+                .accessibilityValue(Text(verbatim: project.name))
                 .accessibilityHint("打开这个项目最近更新的对话")
                 .accessibilityIdentifier("project.resume." + project.id)
             }

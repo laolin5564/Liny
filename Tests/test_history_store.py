@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import FakeMini, Probe, engine, uid
+from test_engine import FakeMini, Probe, block_call, engine, uid
 from test_engine_agents import FakeLocal
 import transport
 
@@ -125,6 +125,21 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertFalse(self.client.turns)
         self.assertFalse(list(self.client.runs.iterdir()))
 
+    def test_small_and_streaming_snapshots_keep_the_exact_wire_bytes(self):
+        for length in (2, 3 * store.CONTEXT_CHARS):
+            path = self.root / f"test-{length}.json"
+            value = dict(
+                source="测试",
+                messages=[
+                    dict(role="user", text="\n测试\t🌳" + "x" * length),
+                    dict(role="assistant", text='嵌入 "引号" 与反斜杠 \\'),
+                ],
+            )
+            expected = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+            self.assertTrue(store._save(path, value))
+            self.assertFalse(store._save(path, dict(messages=VISIBLE)))
+            self.assertEqual(path.read_bytes(), expected)
+
     def test_all_sources_are_private_idempotent_snapshots_without_dispatch(self):
         for source in ("codex", "agy", "claude"):
             with self.subTest(source=source):
@@ -178,6 +193,32 @@ class HistoryStoreTests(unittest.TestCase):
                     )
                 self.assert_no_dispatch()
         self.assertEqual(len(list((self.root / "Imported").iterdir())), 3)
+
+    def test_concurrent_import_reuses_only_the_matching_published_snapshot(self):
+        self.codex.return_value = [
+            dict(role="user", text="长" * (store.MAX_CONTEXT_CHARS + 1))
+        ]
+        for change in (
+            {}, {"source": "agy"}, {"native": str(uuid4())}, {"project": str(self.other)}
+        ):
+            with self.subTest(change=change):
+                request = self.request()
+                start = len(self.client.history)
+                with block_call(store.history_codex, "read") as reading:
+                    self.client.command(request)
+                    self.assertTrue(reading.wait(5))
+                    with patch.object(store.history_codex, "read", return_value=VISIBLE):
+                        first = store.capture(self.root, self.mini, request | change)
+                self.client.idle()
+                (second,) = self.client.history[start:]
+                self.assertIn("imported", first)
+                if change:
+                    self.assertIn("message", second)
+                    self.assertNotIn("imported", second)
+                else:
+                    self.assertEqual(second, first)
+                saved = json.loads(self.snapshot(request).read_bytes())
+                self.assertEqual(saved["messages"], VISIBLE)
 
     def test_invalid_identifiers_paths_and_aliases_never_reach_readers(self):
         request = self.request("claude")
@@ -233,6 +274,48 @@ class HistoryStoreTests(unittest.TestCase):
         path.symlink_to(alias)
         with self.assertRaises(ValueError):
             self.client.command(turn)
+        self.assert_no_dispatch()
+
+    def test_reused_snapshot_receipt_and_first_turn_use_the_same_visible_rows(self):
+        request = self.request()
+        self.assertIn("imported", self.capture(request))
+        path = self.snapshot(request)
+        saved = json.loads(path.read_bytes())
+        hidden = [
+            dict(role="tool", text=PRIVATE),
+            dict(role="assistant", text=" "),
+            dict(role="assistant", text=f"<reasoning>{PRIVATE}"),
+        ]
+        for messages in ([], {}, None, hidden):
+            with self.subTest(messages=messages):
+                path.write_text(json.dumps(saved | {"messages": messages}))
+                self.assertIn("message", self.capture(request))
+                with self.assertRaises(ValueError):
+                    self.client.command(self.turn(request))
+                self.assert_no_dispatch()
+
+        path.write_text(json.dumps(saved | {"messages": hidden + VISIBLE[:1]}))
+        imported = self.capture(request)["imported"]
+        self.assertEqual(imported["count"], 1)
+        self.assertFalse(imported["hasAssistant"])
+        text = payload(self.send(self.turn(request)))
+        self.assertIn("原始问题", text)
+        self.assertNotIn(PRIVATE, text)
+        self.codex.assert_called_once()
+
+    def test_import_omits_reasoning_only_messages_and_keeps_public_reply(self):
+        request = self.request()
+        hidden = dict(role="assistant", text=f"<think>{PRIVATE}</think>")
+        self.codex.return_value = [hidden]
+        self.assertIn("message", self.capture(request))
+        self.assertFalse(self.snapshot(request).exists())
+        self.codex.return_value = [
+            VISIBLE[0], hidden, dict(role="assistant", text=hidden["text"] + "\n" + ANSWER)
+        ]
+        imported = self.capture(request)["imported"]
+        self.assertEqual(imported["count"], 2)
+        self.assertTrue(imported["hasAssistant"])
+        self.assertEqual(json.loads(self.snapshot(request).read_bytes())["messages"], VISIBLE)
         self.assert_no_dispatch()
 
     def test_offline_empty_invalid_response_and_failed_publish_do_not_leak(self):
@@ -445,3 +528,124 @@ class ConversationContextTests(unittest.TestCase):
         self.assertEqual(store._window("codex", "other"), store.CONTEXT_CHARS)
         with patch.object(store, "provider_registry", None):
             self.assertEqual(store._window("codex", ""), store.CONTEXT_CHARS)
+
+
+class HistorySourceParityTests(unittest.TestCase):
+    """Feed equivalent native records through each real reader, offline."""
+
+    @staticmethod
+    def write_source(home, layout, native, rows):
+        import sqlite3
+        from contextlib import closing
+        from test_history_agy import _encoded
+        from test_history_claude import frame
+        from test_history_codex import message
+
+        def encode(value):
+            return json.dumps(value, ensure_ascii=False)
+
+        if layout == "agy":
+            folder = home / ".gemini/antigravity"
+            folder.mkdir(parents=True)
+            users, agents = [], []
+            for step, (role, text) in enumerate(rows):
+                if text == PRIVATE:
+                    text = f"<analysis>{text}</analysis>"
+                (users if role == "user" else agents).append((step, text))
+            with closing(sqlite3.connect(folder / "conversation_summaries.db")) as db:
+                db.execute(
+                    "CREATE VIRTUAL TABLE conversations_fts USING fts5 ("
+                    "conversation_id UNINDEXED, chunk_index UNINDEXED,"
+                    "chunk_first_step UNINDEXED, chunk_last_step UNINDEXED,"
+                    "user_step_byte_offsets UNINDEXED, user_body,"
+                    "agent_step_byte_offsets UNINDEXED, agent_body)"
+                )
+                db.execute(
+                    "INSERT INTO conversations_fts VALUES (?,?,?,?,?,?,?,?)",
+                    (native, 0, 0, len(rows) - 1, *_encoded(users), *_encoded(agents)),
+                )
+                db.commit()
+                return "".join(
+                    db.execute("SELECT user_body, agent_body FROM conversations_fts").fetchone()
+                )
+
+        codex = home / ".codex"
+        if layout == "codex-pages":
+            codex.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(codex / "thread_history_10.sqlite")) as db:
+                db.execute(
+                    "CREATE TABLE thread_items(thread_id, rollout_ordinal, item_type, item_json)"
+                )
+                for n, (role, text) in reversed(list(enumerate(rows))):
+                    if role == "user":
+                        item = dict(type="userMessage", content=[dict(type="text", text=text)])
+                    else:
+                        item = dict(type="agentMessage", text=text, hidden=text == PRIVATE)
+                    db.execute(
+                        "INSERT INTO thread_items VALUES (?,?,?,?)",
+                        (native, n, item["type"], encode(item)),
+                    )
+                db.commit()
+                return "".join(raw for (raw,) in db.execute("SELECT item_json FROM thread_items"))
+
+        if layout == "claude":
+            file = home / ".claude/projects/-fixture" / f"{native}.jsonl"
+            items = (
+                frame(role, text, sessionId=native, isMeta=text == PRIVATE) for role, text in rows
+            )
+        else:
+            file = codex / "sessions/2001/01/02" / f"rollout-{native}.jsonl"
+            items = (message(role, text, hidden=text == PRIVATE) for role, text in rows)
+        file.parent.mkdir(parents=True)
+        file.write_text("".join(encode(item) + "\n" for item in items))
+        return file.read_text()
+
+    def test_visible_history_round_trips_even_when_model_context_is_partial(self):
+        body = "甲" * 32768 + "中段蓝鲸🦋" + "乙" * 32768
+        rows = [
+            ("user", "早期问题🌙"),
+            ("assistant", PRIVATE),
+            ("assistant", body),
+            ("user", "再来"),
+            ("user", "再来"),
+            ("assistant", "最新答复"),
+        ]
+        expected = [dict(role=r, text=t) for r, t in rows if t != PRIVATE]
+        for layout in ("claude", "codex-jsonl", "codex-pages", "agy"):
+            source = layout.split("-")[0]
+            with self.subTest(layout=layout), TemporaryDirectory() as temp:
+                home = Path(temp).resolve()
+                root, project = home / "store", home / "项目"
+                project.mkdir()
+                native, sid = str(uuid4()), uid()
+                request = dict(source=source, native=native, sid=sid, project=str(project))
+                file = root / "Imported" / f"{sid}.json"
+                with (
+                    patch.dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex")),
+                    patch.object(store, "_window", return_value=65536),
+                ):
+                    reader = transport.for_target("")  # Only the bundled Perl reader, no SSH.
+                    self.assertNotIn("imported", store.capture(root, reader, request))
+                    self.assertFalse(file.exists(), "missing source created a snapshot")
+
+                    raw = self.write_source(home, layout, native, rows)
+                    for _, text in rows:
+                        self.assertIn(text, raw, "missing from native fixture")
+                    parsed = store._read(source, native, reader)
+                    self.assertNotIn(PRIVATE, str(parsed), "native filtering failed")
+                    self.assertEqual(parsed, expected, "reader lost or reordered public text")
+
+                    receipt = store.capture(root, reader, request)["imported"]
+                    self.assertEqual(receipt["count"], len(expected))
+                    self.assertTrue(receipt["partial"])
+                    turn = dict(request, provider=source, _importSource=source)
+                    context = store.context(root, turn)
+                    self.assertIn("早期问题🌙", context)
+                    self.assertIn("最新答复", context)
+                    self.assertNotIn("中段蓝鲸", context)
+                    self.assertNotIn(PRIVATE, context)
+                    self.assertEqual(
+                        json.loads(file.read_bytes())["messages"],
+                        expected,
+                        "model budget or store filter truncated display text",
+                    )

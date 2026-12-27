@@ -12,17 +12,17 @@ import json
 import re
 import uuid
 
+import agent_routing
 import crew
 import provider_registry
 import questions
 
-LIMIT = 6
 _MARKER = re.compile(r" {0,3}LINY_TEAM[ \t]+(\{.+\})[ \t]*")
 _SPACE = re.compile(r"\s+")
 _HOST = {"host", "主持人", "主持", "我", "自己", "本人"}
 _SOURCE_FIELDS = (
     "sid", "project", "provider", "model", "effort", "mode", "auto",
-    "botID", "botName", "codexAccess",
+    "botID", "botName", "codexAccess", "codexFast",
 )
 
 
@@ -116,7 +116,7 @@ def _normalize(payload, host):
     share = _text(item.get("host"), 2000)
     members, positions = [], {}
     for number, row in enumerate(item["members"], 1):
-        if not isinstance(row, dict) or len(members) == LIMIT:
+        if not isinstance(row, dict):
             continue
         assignment = _text(row.get("assignment"), 2000)
         name = _text(row.get("agent"), 80)
@@ -142,7 +142,7 @@ def _normalize(payload, host):
                 memberID=uuid.uuid4().hex,
                 provider=provider,
                 assignment=assignment,
-                writeScopes=list(dict.fromkeys(scopes))[:12],
+                writeScopes=list(dict.fromkeys(scopes)),
                 dependencies=[n for n in after if isinstance(n, int) and not isinstance(n, bool)],
             )
         )
@@ -157,8 +157,17 @@ def _normalize(payload, host):
     try:
         crew.ancestors(members)
     except ValueError:
+        # Only edges inside a cycle fall back to parallel work. Compute all
+        # paths before editing the graph so the result ignores roster order.
+        reachable = {m["memberID"]: set(m["dependencies"]) for m in members}
+        for via, parents in reachable.items():
+            for deps in reachable.values():
+                if via in deps:
+                    deps.update(parents)
         for member in members:
-            member["dependencies"] = []
+            member["dependencies"] = [
+                dep for dep in member["dependencies"] if member["memberID"] not in reachable[dep]
+            ]
     return dict(task=_text(item.get("task"), 2000), host=share, members=members)
 
 
@@ -188,16 +197,14 @@ def _find(lines):
 
 def display(proposal, host):
     names = provider_registry.names()
+    positions = {m["memberID"]: i for i, m in enumerate(proposal["members"], 1)}
     rows = ["建议分工" + ("：" + proposal["task"] if proposal["task"] else "")]
     for number, member in enumerate(proposal["members"], 1):
         row = f"{number}. {names.get(member['provider'], member['provider'])}：{member['assignment']}"
         if member["writeScopes"]:
             row += "（范围 " + "、".join(member["writeScopes"]) + "）"
         if member["dependencies"]:
-            order = [
-                str(i) for i, other in enumerate(proposal["members"], 1)
-                if other["memberID"] in member["dependencies"]
-            ]
+            order = map(str, sorted(positions[key] for key in member["dependencies"]))
             row += "（接在第 " + "、".join(order) + " 位之后）"
         rows.append(row)
     if proposal["host"]:
@@ -269,6 +276,7 @@ def message(engine, source):
     for member in proposal["members"]:
         preset = presets.get(member["provider"], {})
         row = dict(member, model=preset.get("model", ""), effort=preset.get("effort", ""))
+        row.update(agent_routing.codex_speed(member["provider"], preset))
         if preset.get("codexAccess") is not None:
             row["codexAccess"] = preset["codexAccess"]
         members.append(row)
@@ -314,6 +322,9 @@ def validate_link(engine, turn):
     elif proposal["state"] != "open":
         raise ValueError("这份分工建议已处理，请刷新。")
     _check_members(engine, dict(members=turn.get("_members")))
+    # Only a confirmed start or its replay has a reserved JID. Adjusted drafts own their selections.
+    if proposal["state"] == "started" and source.get("sessionRefs"):
+        turn["sessionRefs"] = source["sessionRefs"]
 
 
 def linked(engine, turn):
@@ -382,8 +393,16 @@ def handle(engine, msg):
             before, after = ("open", "dismissed") if action == "dismiss" else ("dismissed", "open")
             if proposal["state"] == before:
                 proposal["state"] = after
-                turn.pop("_autoTeamPending", None)
-                engine.save(turn)
+                pending = turn.pop("_autoTeamPending", None)
+                try:
+                    engine.save(turn)
+                except OSError:
+                    # A retry must still write the decision, not report a
+                    # successful no-op while the old state remains on disk.
+                    proposal["state"] = before
+                    if pending is not None:
+                        turn["_autoTeamPending"] = pending
+                    raise
             elif proposal["state"] != after:
                 raise ValueError("这份分工建议已处理，请刷新。")
         else:

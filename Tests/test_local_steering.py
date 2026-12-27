@@ -188,6 +188,11 @@ class LocalSteeringTests(unittest.TestCase):
                 self.assertTrue(self.runner.steer(self.jid, first, message("wrong")))
                 self.assertTrue(self.runner.steer(self.jid, second, message("finish")))
                 events = self.wait_step("ok")
+                # An engine can lose the enqueue receipt and replay before polling
+                # the final acknowledgements, after the worker sealed the inbox.
+                self.runner = localrun.LocalRunner(home)
+                self.assertTrue(self.runner.steer(self.jid, second, message("wrong")))
+                self.assertEqual(self.runner.poll(self.jid, 0)[2], events)
                 self.assertEqual(
                     [f for f in events if f["type"] == "steer_ack"],
                     [

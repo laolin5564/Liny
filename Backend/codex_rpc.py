@@ -49,13 +49,25 @@ class Session:
         self.turn = {"input": _inputs(prompt, images)}
         if options.get("effort"):
             self.turn["effort"] = options["effort"]
+        # A per-turn override also resets a global Fast preference when the
+        # composer says Standard. Never change the native thread on resume.
+        if "codexFast" in options:
+            if not isinstance(options["codexFast"], bool):
+                raise PublicError("无法识别 ChatGPT 的快速模式设置。")
+            self.turn["serviceTierForTurn"] = "priority" if options["codexFast"] else "default"
+        self.startup_reply = 0
         self.turn_id = None
+        self.early_turn = None
+        self.early = []
         self.next_steer = 0
         self.steering = None
+        self.steer_unsent = 0
         self.pending = {}
+        self.request_ids = set()
         self.stopping = False
         self.items = {}
         self.usage = Counter()
+        self.usage_totals = set()
         self.done = False
         self.send(
             id=1,
@@ -94,6 +106,8 @@ class Session:
                 "input": inputs,
             },
         )
+        # Later approval replies can share the queue behind this request.
+        self.steer_unsent = len(self.outgoing)
 
     def steer_ack(self, accepted):
         self.stream.emit(
@@ -104,7 +118,8 @@ class Session:
     def response(self, frame):
         rid = frame["id"]
         if isinstance(rid, str) and rid.startswith("steer-"):
-            if self.steering and rid == "steer-" + self.steering:
+            if (self.steering and not self.steer_unsent
+                    and rid == "steer-" + self.steering):
                 result = frame.get("result")
                 self.steer_ack(
                     "error" not in frame
@@ -112,9 +127,16 @@ class Session:
                     and result.get("turnId") == self.turn_id
                 )
             return
+        # Initialization, thread start/resume and turn start are sequential.
+        # A duplicate reply must never submit another copy of the prompt.
+        if self.done or type(rid) is not int or rid != self.startup_reply + 1 or rid > 3:
+            return
+        self.startup_reply = rid
         if "error" in frame:
             if rid == 2 and self.stream.expected:
                 raise PublicError("Codex 未能恢复原会话，请检查本机 Codex 的会话记录。")
+            if rid == 3 and self.turn.get("serviceTierForTurn") == "priority":
+                raise PublicError("ChatGPT 快速模式未能启动，请检查模型、账号或 Codex 版本，也可以切回标准速度。")
             raise PublicError("Codex 未能启动本轮，请检查 CLI 版本、登录和配置。")
         result = frame["result"]
         if rid == 1:
@@ -143,13 +165,17 @@ class Session:
             self.send(id=3, method="turn/start", params=self.turn)
         elif rid == 3:
             self.turn_id = result["turn"]["id"]
+            early, self.early = self.early, []
+            for turn_id, event in early:
+                if turn_id in (None, self.turn_id):
+                    self.event(event)
 
     def show(self):
         head = next(iter(self.pending.values()), None)
         self.stream.emit({"type": "codexApproval", "card": head[0] if head else None})
 
     def request(self, rid, method, params):
-        if rid in self.pending:
+        if self.stopping or rid in self.request_ids:
             return
         mapping = codex_approval.prepare(
             method, params, self.items.get(params.get("itemId"))
@@ -163,6 +189,7 @@ class Session:
         # A server request id is only unique within one connection. Use an opaque
         # one-shot id on disk so delayed replies never affect another approval.
         card["id"] = uuid.uuid4().hex
+        self.request_ids.add(rid)
         self.pending[rid] = (card, answers)
         if len(self.pending) == 1:
             self.show()
@@ -184,12 +211,49 @@ class Session:
             self.pending.clear()
         self.show()
 
+    def visible_message(self, item):
+        return (
+            isinstance(item, dict)
+            and item.get("type") == "agentMessage"
+            and not (self.consult and item.get("phase") == "commentary")
+        )
+
     def event(self, frame):
         method = frame.get("method")
         if not method:
             self.response(frame)
             return
+        if self.done:
+            return
         params = frame.get("params") or {}
+        thread_id = params.get("threadId", params.get("conversationId"))
+        if thread_id is not None and thread_id != self.stream.native:
+            return
+        # Legacy approval requests and resolutions may omit both identifiers.
+        if not thread_id and "id" not in frame and method != "serverRequest/resolved":
+            return
+        turn_id = params.get("turnId")
+        if method in ("turn/started", "turn/completed"):
+            if turn_id not in (None, params["turn"]["id"]):
+                return
+            turn_id = params["turn"]["id"]
+        if not self.turn_id:
+            # Resume can replay a whole older turn. Only the turn/start reply
+            # identifies ours. Preserve the order of any early matching events.
+            if method == "turn/started":
+                self.early_turn = turn_id
+                return
+            # An unscoped resolution follows its requestId, even when an
+            # unrelated replay was the last turn/started notification.
+            if method != "serverRequest/resolved":
+                turn_id = turn_id or self.early_turn
+            if method == "turn/completed" and turn_id == self.early_turn:
+                self.early_turn = None
+            if turn_id or (self.early and method == "serverRequest/resolved"):
+                self.early.append((turn_id, frame))
+                return
+        elif turn_id not in (None, self.turn_id):
+            return
         if "id" in frame:
             if self.consult:
                 # A side question has no interactive approval channel.
@@ -201,14 +265,7 @@ class Session:
             if self.pending.pop(rid, None):
                 self.show()
             return
-        if not self.stream.native or params.get("threadId") != self.stream.native:
-            return
-        if self.turn_id and params.get("turnId") not in (None, self.turn_id):
-            return
-        if method == "turn/started":
-            if not self.turn_id:
-                self.turn_id = params["turn"]["id"]
-        elif not self.turn_id:
+        if not self.turn_id:
             # A resume replays the previous turn's last token count before
             # turn/start is acknowledged. It must not be charged again.
             return
@@ -218,9 +275,7 @@ class Session:
         elif method in ("item/started", "item/completed"):
             item = params["item"]
             done = method == "item/completed"
-            if self.consult and (
-                not done or item["type"] != "agentMessage" or item.get("phase") == "commentary"
-            ):
+            if self.consult and (not done or not self.visible_message(item)):
                 return
             if done:
                 self.items.pop(item["id"], None)
@@ -229,7 +284,13 @@ class Session:
             self.stream.codex_item(item, done)
         elif method == "thread/tokenUsage/updated":
             # last is one model response. total includes previous resumed turns.
-            last = params["tokenUsage"]["last"]
+            usage = params["tokenUsage"]
+            if usage.get("total"):
+                total = json.dumps(usage["total"], sort_keys=True)
+                if total in self.usage_totals:
+                    return
+                self.usage_totals.add(total)
+            last = usage["last"]
             for key in (
                 "inputTokens",
                 "outputTokens",
@@ -239,8 +300,6 @@ class Session:
                 self.usage[key] += last.get(key) or 0
         elif method == "turn/completed":
             turn = params["turn"]
-            if turn["id"] != self.turn_id:
-                return
             (self.work / "steer-open").unlink(missing_ok=True)
             if self.stopping and turn["status"] == "interrupted":
                 # Same terminal state as Stop in the Liny run bar.
@@ -256,6 +315,11 @@ class Session:
             if self.pending:
                 self.pending.clear()
                 self.show()
+            # Some servers omit item/completed or only send a prefix in
+            # deltas. The stream deduplicates identical messages by item id.
+            for item in turn.get("items") or ():
+                if self.visible_message(item):
+                    self.stream.codex_item(item, True)
             self.stream._complete(
                 {
                     "duration_ms": turn.get("durationMs"),
@@ -268,6 +332,39 @@ class Session:
                 }
             )
             self.done = True
+
+
+def _drain_steer(session, fd, incoming, cancelled):
+    """Only consume a reply already on the wire, never wait for a new one."""
+    if not session.steering or session.steer_unsent:
+        return
+    os.set_blocking(fd, False)
+    # Stop on an idle pipe, and bound both reads and parsing if it stays busy.
+    reads_left = 4
+    for _ in range(64):
+        if cancelled():
+            return
+        while (end := incoming.find(b"\n")) < 0:
+            if not reads_left:
+                return
+            reads_left -= 1
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:  # Empty nonblocking pipe or closed connection.
+                return
+            if not chunk:
+                return
+            incoming.extend(chunk)
+        line = incoming[:end]
+        del incoming[: end + 1]
+        try:
+            reply = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(reply, dict) and "method" not in reply and "id" in reply:
+            session.response(reply)
+            if not session.steering:
+                return
 
 
 def run(process, stream, workspace, stage, options, prompt, images, cancelled):
@@ -290,6 +387,8 @@ def run(process, stream, workspace, stage, options, prompt, images, cancelled):
                         count = os.write(key.fd, session.outgoing)
                     except BlockingIOError:
                         continue
+                    if session.steer_unsent:
+                        session.steer_unsent = max(0, session.steer_unsent - count)
                     del session.outgoing[:count]
                     if not session.outgoing:
                         reader.unregister(process.stdin)
@@ -304,5 +403,7 @@ def run(process, stream, workspace, stage, options, prompt, images, cancelled):
                     del incoming[: end + 1]
                     if line.strip():
                         session.event(json.loads(line))
-                    if session.done or cancelled():
+                    if cancelled():
                         return
+                    if session.done:
+                        return _drain_steer(session, key.fd, incoming, cancelled)

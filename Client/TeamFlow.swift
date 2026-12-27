@@ -50,6 +50,158 @@ enum TeamFlow: String, CaseIterable, Codable {
     }
 }
 
+/// The sidebar and tab strip share one entry per task. The underlying sessions
+/// remain independent, including their drafts, retries and ordinary follow-ups.
+struct ConversationTeam: Equatable {
+    let id: String
+    let flow: TeamFlow
+    let members: [String]
+    let primary: String
+    let title: String
+
+    var summary: String { "\(flow.title) · \(members.count) 位成员" }
+
+    struct Focus {
+        let sid: String
+        let activity: SidebarActivity?
+        let status: String?
+    }
+
+    /// Read live state only for visible rows. Waiting dependents shouldn't
+    /// mask the active step, and an unanswered question needs a direct route.
+    @MainActor func focus(in ws: Workspace) -> Focus {
+        enum Priority: Int {
+            case idle, waiting, submitting, failed, offline, running, conflict, rejected, reply, approval
+        }
+        var best = Focus(sid: primary, activity: nil, status: nil)
+        var priority = Priority.idle
+        for sid in members {
+            func consider(_ rank: Priority, _ activity: SidebarActivity, _ status: String? = nil) {
+                guard rank.rawValue > priority.rawValue else { return }
+                best = Focus(sid: sid, activity: activity, status: status ?? activity.rawValue)
+                priority = rank
+            }
+            let running = ws.runningTurn(in: sid)
+            let latest = ws.turns[sid]?.last
+            if let request = ws.sidebarRequest(in: sid) {
+                consider(request.activity == .approval ? .approval : .reply, request.activity)
+            }
+            if let pending = ws.library.pending.last(where: { $0.sid == sid }) {
+                if pending.rejection != nil { consider(.rejected, .failed, "未发出") }
+                else { consider(.submitting, .active, "提交中") }
+            } else if running == nil {
+                if latest?.conflicts.isEmpty == false { consider(.conflict, .conflict) }
+                if latest?.failure == true { consider(.failed, .failed) }
+            }
+            guard let running else { continue }
+            switch running.phase {
+            case "waiting", "queued": consider(.waiting, .active, "等待中")
+            case "offline": consider(.offline, .active, "待重连")
+            default:
+                let status: String?
+                switch running.teamFlow {
+                case .relay: status = running.teamStage
+                case .competition: status = "竞赛中"
+                case .review, .synthesis: status = running.teamStage.map { $0 + "中" }
+                default: status = nil
+                }
+                consider(.running, .active, status)
+            }
+        }
+        return best
+    }
+
+    @MainActor static func index(in ws: Workspace) -> [String: Self] {
+        struct Key: Hashable {
+            let project, group: String
+        }
+        var pending = [String: Submission]()
+        for job in ws.library.pending where job.groupID?.isEmpty == false { pending[job.sid] = job }
+        guard !pending.isEmpty || !ws.latestGroupIDs.isEmpty else { return [:] }
+
+        // Library order is dispatch order. Sorting by completion time would
+        // change the representative and scroll target on every delivery.
+        var groups = [Key: [Conversation]]()
+        for row in ws.library.sessions where !row.archived {
+            guard let group = pending[row.id]?.groupID ?? ws.latestGroupIDs[row.id] else { continue }
+            groups[Key(project: row.pid, group: group), default: []].append(row)
+        }
+        var index = [String: Self]()
+        for (key, rows) in groups where rows.count > 1 {
+            let jobs = rows.map { row -> (flow: TeamFlow, inputs: Int) in
+                if let job = pending[row.id] { return (job.teamFlow ?? .parallel, job.teamInputs?.count ?? 0) }
+                let turn = ws.latestGroupTurn(key.group, in: row.id)
+                return (turn?.teamFlow ?? .parallel, turn?.teamInputs?.count ?? 0)
+            }
+            let flow = jobs[0].flow
+            let slot: Int
+            if flow.hasLead {
+                slot = jobs.firstIndex { $0.inputs >= (flow == .review ? 2 : 1) } ?? 0
+            } else if flow == .relay {
+                slot = jobs.indices.max { jobs[$0].inputs < jobs[$1].inputs } ?? 0
+            } else {
+                slot = 0
+            }
+            let primary = rows[slot]
+            var title = primary.title
+            if primary.titleSource != .manual, flow != .parallel {
+                // A member may have been archived, so the original step number
+                // cannot be inferred from the visible position.
+                let pattern: String
+                switch flow {
+                case .review: pattern = "^(执行|复核|汇总) · "
+                case .relay: pattern = "^第 [0-9]+ 步 · "
+                case .competition: pattern = "^候选 [0-9]+ · "
+                case .synthesis: pattern = "^汇总 · "
+                case .parallel: pattern = ""
+                }
+                title = title.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            }
+            let team = Self(id: key.group, flow: flow, members: rows.map(\.id), primary: primary.id, title: title)
+            for sid in team.members { index[sid] = team }
+        }
+        return index
+    }
+}
+
+struct SidebarRequest: Equatable {
+    let jid: String
+    let activity: SidebarActivity
+
+    init?(_ turn: Turn) {
+        if turn.pendingApproval != nil {
+            activity = .approval
+        } else if turn.needsReply {
+            activity = .reply
+        } else {
+            return nil
+        }
+        jid = turn.id
+    }
+}
+
+enum SidebarActivity: String {
+    case approval = "待批准"
+    case reply = "待回复"
+    case active = "进行中"
+    case conflict = "有冲突"
+    case failed = "未完成"
+
+    init?(latest: Turn?, running: Bool) {
+        if let request = latest.flatMap(SidebarRequest.init) {
+            self = request.activity
+        } else if running {
+            self = .active
+        } else if latest?.conflicts.isEmpty == false {
+            self = .conflict
+        } else if latest?.failure == true {
+            self = .failed
+        } else {
+            return nil
+        }
+    }
+}
+
 struct GroupMember: Identifiable {
     var id: String
     var sid: String
@@ -83,43 +235,76 @@ struct GroupMember: Identifiable {
 }
 
 @MainActor extension Workspace {
-    var currentGroup: String? {
-        outbox.last { !($0.groupID ?? "").isEmpty }?.groupID ?? history.last { !($0.groupID ?? "").isEmpty }?.groupID
+    func selectSidebarConversation(_ sid: String) {
+        select(sid)
+        if library.selected == sid, let target = sidebarRequest(in: sid) { revealTurnID = target.jid }
     }
 
-    func groupMembers(_ group: String, visibleIn scope: Project? = nil) -> [GroupMember] {
+    func selectProjectRow(_ id: String) {
+        guard let team = conversationTeam(id) else { selectSidebarConversation(id); return }
+        let focus = team.focus(in: self)
+        if focus.activity == .approval || focus.activity == .reply {
+            selectSidebarConversation(focus.sid)
+        } else if let selected = library.selected, team.members.contains(selected) {
+            select(selected)
+        } else {
+            select(focus.sid)
+        }
+    }
+
+    var currentGroup: String? {
+        guard let id = library.selected else { return nil }
+        return library.pending.last { $0.sid == id && !($0.groupID ?? "").isEmpty }?.groupID ?? latestGroupIDs[id]
+    }
+
+    // A context menu can open a group in another project without selecting it.
+    func groupSelection(_ group: String, in sid: String) -> GroupSelection? {
+        guard !group.isEmpty, let row = conversation(sid) else { return nil }
+        return GroupSelection(groupID: group, pid: row.pid)
+    }
+
+    func groupMembers(_ selection: GroupSelection) -> [GroupMember] {
+        guard let scope = project(selection.pid) else { return [] }
+        return groupMembers(selection.groupID, visibleIn: scope)
+    }
+
+    private func groupMembers(_ group: String, visibleIn scope: Project) -> [GroupMember] {
+        guard !group.isEmpty else { return [] }
         let pending = Dictionary(grouping: library.pending.filter { $0.groupID == group }, by: \.sid)
         // Groups use one session per participant. A manual retry keeps that
         // session, and the newest submitted attempt wins over late old events.
         var members = library.sessions.compactMap { s -> GroupMember? in
-            if let scope, s.archived || s.pid != scope.id { return nil }
+            if s.archived || s.pid != scope.id { return nil }
             if let p = pending[s.id]?.last {
-                if let scope, !scope.matchesFolder(p.project) { return nil }
+                guard scope.matchesFolder(p.project) else { return nil }
                 return GroupMember(
                     id: p.id, sid: s.id, name: p.botName ?? AgentInfo.short(p.agent), agent: p.agent,
                     status: p.rejection == nil ? "正在提交" : "未发出", waiting: p.rejection == nil,
                     issue: p.rejection ?? "", assignment: p.assignment, flow: p.teamFlow,
                     verificationCommand: p.verificationCommand, pending: p)
             }
-            guard let t = turns[s.id]?.last(where: { $0.groupID == group }) else { return nil }
-            if let scope, !scope.matchesFolder(t.project) { return nil }
+            guard let t = latestGroupTurn(group, in: s.id) else { return nil }
+            guard scope.matchesFolder(t.project) else { return nil }
             return GroupMember(
                 id: t.id, sid: s.id, name: t.person, agent: t.agent,
                 status: t.done && !t.needsReply && !t.files.isEmpty ? t.mergeTitle : t.title, waiting: !t.done,
                 issue: t.error.isEmpty ? t.mergeError : t.error, turn: t, stage: t.teamStage,
                 assignment: t.assignment, flow: t.teamFlow, verificationCommand: t.verificationCommand)
         }
-        for index in members.indices where members[index].flow == .competition {
-            members[index].stage = TeamFlow.competition.stage(at: index, count: members.count)
+        for index in members.indices where members[index].flow == .competition || members[index].pending != nil {
+            members[index].stage = members[index].flow?.stage(at: index, count: members.count)
         }
         return members
     }
 
     /// Include earlier attempts, excluding ordinary follow-ups in the same sessions.
-    func teamAttempts(_ group: String) -> [Turn] {
-        guard !group.isEmpty else { return [] }
-        return groupMembers(group).flatMap { member in
-            (turns[member.sid] ?? []).filter { $0.groupID == group }
+    func teamAttempts(_ selection: GroupSelection) -> [Turn] {
+        guard let scope = project(selection.pid) else { return [] }
+        return groupMembers(selection.groupID, visibleIn: scope).flatMap { member in
+            groupJobIDs(selection.groupID, in: member.sid).compactMap { jid -> Turn? in
+                guard let item = indexedTurn(jid, in: member.sid), scope.matchesFolder(item.project) else { return nil }
+                return item
+            }
         }
     }
 
@@ -129,7 +314,13 @@ struct GroupMember: Identifiable {
         -> (ids: [String], action: String?, hint: String?)?
     {
         guard turn.done, turn.recoverable != true, let group = turn.groupID, !group.isEmpty else { return nil }
-        let members = visible ?? groupMembers(group)
+        let members: [GroupMember]
+        if let visible {
+            members = visible
+        } else {
+            guard let selection = groupSelection(group, in: turn.sid) else { return nil }
+            members = groupMembers(selection)
+        }
         guard members.first(where: { $0.sid == turn.sid })?.id == turn.id else { return nil }
         if turn.teamFlow == .competition {
             guard turn.runningCheck == nil,
@@ -142,11 +333,11 @@ struct GroupMember: Identifiable {
         let sourceIDs = Set(inputs)
         var sources = [String: Turn]()
         for member in members where !inputs.isEmpty {
-            guard let original = turns[member.sid]?.first(where: {
-                $0.groupID == group && $0.project == turn.project && sourceIDs.contains($0.id)
+            guard let original = groupJobIDs(group, in: member.sid).first(where: {
+                sourceIDs.contains($0) && indexedTurn($0, in: member.sid)?.project == turn.project
             }) else { continue }
             guard let latest = member.turn, latest.project == turn.project, latest.done else { return nil }
-            sources[original.id] = latest
+            sources[original] = latest
         }
         let rows = inputs.compactMap { sources[$0] }
         guard inputs.count == rows.count else { return nil }
@@ -181,8 +372,19 @@ struct GroupMember: Identifiable {
     func teamRetryLabel(_ turn: Turn) -> String? { teamRetryPlan(turn)?.action }
     func teamRetryHint(_ turn: Turn) -> String? { teamRetryPlan(turn)?.hint }
 
-    func retryTeam(_ turn: Turn) {
-        do { try enqueueTeamRetry(turn) } catch { tell(error.localizedDescription) }
+    func retryTeam(_ turn: Turn, in selection: GroupSelection? = nil) {
+        guard let current = indexedTurn(turn.id, in: turn.sid), current.groupID == turn.groupID else { return }
+        if let selection, current.groupID != selection.groupID || conversation(turn.sid)?.pid != selection.pid {
+            return
+        }
+        do { try enqueueTeamRetry(current) } catch { tell(error.localizedDescription) }
+    }
+
+    func retryTeamSubmission(_ request: Submission, in selection: GroupSelection) {
+        guard let current = groupMembers(selection).first(where: { $0.sid == request.sid })?.pending,
+            current.id == request.id, current.rejection != nil
+        else { return }
+        retry(current)
     }
 
     func phoneRetryTeam(_ turn: Turn) throws {
@@ -193,7 +395,7 @@ struct GroupMember: Identifiable {
         // transaction that saves the new job. A lost reply cannot cause a second rerun.
         let visible = groupMembers(group, visibleIn: project)
         guard let current = visible.first(where: { $0.sid == turn.sid && $0.id == turn.id })?.turn,
-            localOps[turn.id] == nil
+            localOps[turn.id] == nil, !current.phoneAwaitingContinuation
         else { throw DispatchFailure("这一步的状态已更新，请刷新后查看。") }
         try enqueueTeamRetry(current, visible: visible)
     }
@@ -208,7 +410,7 @@ struct GroupMember: Identifiable {
         let botID = turn.botID.flatMap { $0.isEmpty ? nil : $0 }
         let options = Options(
             mode: turn.mode, model: turn.model, effort: turn.effort, auto: turn.auto, provider: turn.agent,
-            botID: botID, codexAccess: turn.codexAccess)
+            botID: botID, codexAccess: turn.codexAccess, codexFast: turn.codexFast)
         if botID != nil, bot(options)?.options.agent != turn.agent {
             throw DispatchFailure("Bot 配置已更改，请重新选择成员。")
         }
@@ -245,8 +447,8 @@ extension Turn {
 }
 
 extension Turn {
-    fileprivate var teamHasResult: Bool {
-        guard phase == "done", !needsReply else { return false }
+    var teamHasResult: Bool {
+        guard phase == "done", interrupted != true, !needsReply else { return false }
         if questionOnly == true && files.isEmpty && written.isEmpty && conflicts.isEmpty { return false }
         return !files.isEmpty || !written.isEmpty || !conflicts.isEmpty
             || blocks.contains {
@@ -319,7 +521,7 @@ extension Turn {
     var runningCheck: CandidateCheck? { verifications?.last(where: { $0.state == "running" }) }
 
     var canVerify: Bool {
-        phase == "done" && runningCheck == nil && (teamFlow == .competition || !files.isEmpty)
+        phase == "done" && runningCheck == nil && (goal != nil || teamFlow == .competition || !files.isEmpty)
     }
 
     func verifyRequest(command: String) -> [String: String]? {
@@ -450,38 +652,56 @@ struct CompetitionComparison {
         guard members.contains(where: { $0.sid == session.id }) else { return nil }
         let flow = members.compactMap { $0.turn?.teamFlow ?? $0.pending?.teamFlow }.first ?? .parallel
         let now = Date.now.timeIntervalSince1970
-        let rows = members.map { member -> [String: Any] in
+        // A handoff references an exact attempt, including a prior attempt of a
+        // member who has since retried. Index only visible inputs during the usage scan.
+        let inputs = members.map { $0.turn?.teamInputs ?? $0.pending?.teamInputs ?? [] }
+        let referenced = Set(inputs.joined())
+        var inputOwners = [String: String]()
+        var rows = members.map { member -> [String: Any] in
             let turn = member.turn
-            let status = turn.map { $0.pendingApproval == nil ? phoneTurnStatus($0) : "待批准" } ?? member.status
+            let status = turn.map { item in
+                if item.pendingApproval != nil { return "待批准" }
+                if item.needsReply { return "等我回答" }
+                if item.phoneAwaitingContinuation { return "已答复，等待接续" }
+                return phoneTurnStatus(item)
+            } ?? member.status
+            let pendingStage = member.flow == .competition ? nil : member.pending?.phoneStage
             var row: [String: Any] = [
                 "id": member.id, "sid": member.sid, "name": member.name,
-                "stage": member.stage ?? member.pending?.phoneStage ?? "并行",
+                "stage": pendingStage ?? member.stage ?? "并行",
                 "status": status,
+                "phase": turn?.phase ?? (member.waiting ? "pending" : "rejected"),
+                "needsReply": turn?.needsReply == true || turn?.pendingApproval != nil,
                 "running": member.waiting, "delivered": turn?.teamHasResult == true,
                 "model": turn?.shortModel ?? member.pending?.model ?? "",
             ]
             if let role = member.assignment { row["assignment"] = role.teamExcerpt }
             if !member.issue.isEmpty { row["issue"] = member.issue.teamExcerpt }
             if let turn {
-                row["timing"] = turn.teamTiming(at: now)
+                row["timing"] = TeamUsageSummary.timing(turn, at: now)
                 row["verification"] = turn.verifications?.last?.phoneValue
                 row["snapshot"] = turn.teamSnapshot.map { String($0.prefix(8)) }
                 row["preview"] = turn.phoneResult
                 if let notice = turn.teamNotice, !status.contains(notice) {
-                    row["notice"] = notice
+                    row["notice"] = "当时" + notice
                 }
                 if turn.recoverable == true, turn.phase == "error", localOps[turn.id] == nil {
                     row["recoverable"] = true
-                } else if localOps[turn.id] == nil, let plan = teamRetryPlan(turn, visible: members) {
+                } else if localOps[turn.id] == nil, !turn.phoneAwaitingContinuation,
+                    let plan = teamRetryPlan(turn, visible: members)
+                {
                     row["retry"] = plan.action
                     row["hint"] = plan.hint
                 }
             }
             // A member retains one provider across retries. Exclude unrelated
             // follow-ups in that session and never add totals across providers.
+            if referenced.contains(member.id) { inputOwners[member.id] = member.sid }
             var usage = UsageTotals()
-            for item in turns[member.sid] ?? []
-            where item.groupID == group && project.matchesFolder(item.project) && item.agent == member.agent {
+            for jid in groupJobIDs(group, in: member.sid) {
+                guard let item = indexedTurn(jid, in: member.sid), project.matchesFolder(item.project),
+                    item.agent == member.agent else { continue }
+                if referenced.contains(item.id) { inputOwners[item.id] = member.sid }
                 usage.add(item)
             }
             if usage.tasks > 0 {
@@ -489,6 +709,20 @@ struct CompetitionComparison {
                 row["attempts"] = usage.tasks
             }
             return row
+        }
+        for (index, member) in members.enumerated() {
+            // Missing is a fact recorded when the brief was built. A running
+            // dependency is not missing, and a later delivery cannot change that brief.
+            let missing = Set(member.turn?.teamMissing ?? [])
+            var inputSIDs = [String]()
+            var missingSIDs = [String]()
+            for jid in inputs[index] {
+                guard let sid = inputOwners[jid], sid != member.sid else { continue }
+                inputSIDs.append(sid)
+                if missing.contains(jid) { missingSIDs.append(sid) }
+            }
+            rows[index]["inputSIDs"] = inputSIDs
+            rows[index]["missingSIDs"] = missingSIDs
         }
         var result: [String: Any] = ["id": group, "flow": flow.rawValue, "members": rows]
         if flow == .competition {
@@ -515,6 +749,10 @@ private extension Submission {
 }
 
 private extension Turn {
+    // A clarification ends the model turn but continues through /answer.
+    // A reserved response may arrive one event after the answered question.
+    var phoneAwaitingContinuation: Bool { needsReply || responseJID?.isEmpty == false }
+
     var phoneResult: String? {
         // The last visible reply usually contains the conclusion. Don't join the
         // entire transcript on each poll or send tool calls, notes or instructions.
@@ -536,12 +774,19 @@ private extension String {
 
 private extension UsageTotals {
     var phoneUsage: String {
-        guard reported > 0 else { return running > 0 ? "等待用量数据" : "未上报用量" }
-        var lines = [
-            "输入 \(UsageSummary.exact(input)) · 输出 \(UsageSummary.exact(output))",
-            "缓存读 \(UsageSummary.exact(cacheRead)) · 缓存写 \(UsageSummary.exact(cacheWrite))",
-        ]
+        let pending = tasks - reported - unreported
+        if reported == 0, pending == 0 { return "未上报用量" }
+        if reported == 0, unreported == 0 { return "等待用量数据" }
+        var lines = [String]()
+        if reported > 0 {
+            func field(_ metric: UsageMetric) -> String {
+                metric.rawValue + " " + metric.display(self, compact: false)
+            }
+            lines.append(field(.input) + " · " + field(.output))
+            lines.append(field(.read) + " · " + field(.write))
+        }
         if unreported > 0 { lines.append("\(unreported) 次未上报用量") }
+        if pending > 0 { lines.append("\(pending) 次等待用量数据") }
         return lines.joined(separator: "\n")
     }
 }

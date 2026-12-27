@@ -125,6 +125,54 @@ class ParallelSnapshotTest(unittest.TestCase):
     def test_added_path_is_rejected(self):
         self.reject_during_copy(lambda path: path.with_name("added").write_text("new"))
 
+    def test_nested_repository_appearing_during_copy_is_rejected(self):
+        folder = self.a / "src" / "view"
+        folder.mkdir(parents=True)
+        for i in range(3):
+            (folder / f"{i}.txt").write_text(str(i))
+        self.reject_during_copy(
+            lambda _: (folder.parent / ".git").mkdir(exist_ok=True)
+        )
+
+    def test_successive_captures_do_not_share_source_or_each_other(self):
+        original = self.a / "sum.txt"
+        stamp = original.stat()
+        changes.capture(self.a, self.base)
+        original.write_text("Z\n")
+        os.utime(original, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        second = self.base.parent.parent / "1/base"
+        changes.capture(self.a, second)
+        self.assertEqual((self.base / "sum.txt").read_text(), "A\n")
+        self.assertEqual((second / "sum.txt").read_text(), "Z\n")
+        (second / "sum.txt").write_text("new\n")
+        self.assertEqual(original.read_text(), "Z\n")
+        self.assertEqual((self.base / "sum.txt").read_text(), "A\n")
+
+    def test_bulk_copy_failure_cleans_scratch_and_allows_fresh_retry(self):
+        folder = self.a / "src" / "nested"
+        folder.mkdir(parents=True)
+        for i in range(300):
+            (folder / f"{i:03d}").write_text(str(i))
+        copy = mk._copy
+
+        def interrupt(source, target, mode):
+            if source.name == "001":
+                raise OSError("copy interrupted")
+            copy(source, target, mode)
+
+        with patch.object(mk, "_copy", interrupt), self.assertRaisesRegex(
+            OSError, "copy interrupted"
+        ):
+            changes.capture(self.a, self.base)
+        self.assertEqual(list(self.base.parent.iterdir()), [])
+        (folder / "001").write_text("new")
+        report = changes.capture(self.a, self.base)
+        self.assertEqual(report["files"], 301)
+        for source in folder.iterdir():
+            target = self.base / "src" / "nested" / source.name
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            self.assertFalse(target.samefile(source))
+
     def test_branch_change_is_rejected(self):
         mk._git(self.a, "init", "--template=", "-q")
         self.reject_during_copy(

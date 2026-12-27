@@ -122,6 +122,14 @@ class Server:
         self.dead = False
         self.lifecycle = threading.Lock()
         self.eof = threading.Event()
+        self.revision = 0
+        self.listed_revision = None
+        self.names = set()
+        self.stopped = False
+
+    @property
+    def current(self):
+        return not self.dead and self.listed_revision == self.revision
 
     def _read(self, pipe):
         try:
@@ -130,9 +138,14 @@ class Server:
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
-                if isinstance(row, dict) and "id" in row:
+                if not isinstance(row, dict):
+                    continue
+                if "id" in row:
                     self.answers.put(row)
+                elif row.get("method") == "notifications/tools/list_changed":
+                    self.revision += 1
         finally:
+            self.dead = True
             pipe.close()
             self.eof.set()
             self.answers.put(None)
@@ -142,6 +155,7 @@ class Server:
             self.process.stdin.write(packet({"jsonrpc": "2.0", **data}))
             self.process.stdin.flush()
         except (OSError, ValueError) as exc:
+            self.dead = True
             raise ToolError("工具服务连接已关闭。") from exc
 
     def _request(self, method, params, timeout=10):
@@ -169,7 +183,12 @@ class Server:
                 )
                 self._send({"id": row["id"], **reply})
                 continue
-            if row.get("id") != self.sequence:
+            ident = row["id"]
+            if (
+                not isinstance(ident, int)
+                or isinstance(ident, bool)
+                or ident != self.sequence
+            ):
                 continue
             if "error" in row or not isinstance(row.get("result"), dict):
                 raise ToolError("工具请求失败，请检查参数和服务状态。")
@@ -179,6 +198,8 @@ class Server:
         with self.lock:
             if self.dead:
                 raise ToolError("服务已关闭。")
+            if self.process is not None:
+                return self._list_tools()
             env = dict(os.environ)
             env["PATH"] = os.pathsep.join(
                 [
@@ -211,33 +232,40 @@ class Server:
                 {"protocolVersion": VERSION, "capabilities": {}, "clientInfo": INFO},
             )
             self._send({"method": "notifications/initialized", "params": {}})
-            tools, cursors, params = [], set(), {}
-            while True:
-                page = self._request("tools/list", params)
-                for tool in page["tools"]:
-                    if not isinstance(tool, dict) or not isinstance(
-                        tool.get("name"), str
-                    ):
-                        continue
-                    # Peekaboo's separate model agents require their own provider account.
-                    if self.config["id"] == "desktop" and tool["name"] in (
-                        "agent",
-                        "analyze",
-                    ):
-                        continue
-                    tools.append(tool)
-                cursor = page.get("nextCursor")
-                if not cursor or cursor in cursors:
-                    if self.config["id"] == "desktop" and VISION and VISION.is_file():
-                        tools.append(READ_SCREEN)
-                    return tools
-                params = {"cursor": cursor}
-                cursors.add(cursor)
+            return self._list_tools()
+
+    def _list_tools(self):
+        revision = self.revision
+        tools, cursors, params = [], set(), {}
+        while True:
+            page = self._request("tools/list", params)
+            for tool in page["tools"]:
+                if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                    continue
+                # Peekaboo's separate model agents require their own provider account.
+                if self.config["id"] == "desktop" and tool["name"] in (
+                    "agent",
+                    "analyze",
+                ):
+                    continue
+                tools.append(tool)
+            cursor = page.get("nextCursor")
+            if not cursor or cursor in cursors:
+                if self.config["id"] == "desktop" and VISION and VISION.is_file():
+                    tools.append(READ_SCREEN)
+                self.names = {t["name"] for t in tools}
+                self.listed_revision = revision
+                return tools
+            params = {"cursor": cursor}
+            cursors.add(cursor)
 
     def call(self, name, arguments, timeout=None):
         with self.lock:
             if self.dead:
-                raise ToolError("工具服务已断开。")
+                raise ToolError("工具服务已断开，请重新获取工具列表。")
+            # A previously resolved call may have waited behind another request.
+            if self.listed_revision != self.revision or name not in self.names:
+                raise ToolError("工具清单已更新，请重新获取工具列表。")
             if self.config["id"] == "desktop" and name == "read_screen" and VISION:
                 try:
                     output = subprocess.run(
@@ -260,6 +288,8 @@ class Server:
             if (
                 self.config["id"] == "browser"
                 and name != "browser_snapshot"
+                and "browser_snapshot" in self.names
+                and self.current
                 and not result.get("isError")
                 and any(
                     "[Snapshot](.playwright-mcp/" in p.get("text", "")
@@ -279,9 +309,11 @@ class Server:
     def close(self):
         with self.lifecycle:
             self.dead = True
-            proc = self.process
-        if proc is None:
-            return
+            if self.process is not None and not self.stopped:
+                self._stop(self.process)
+                self.stopped = True
+
+    def _stop(self, proc):
         with contextlib.suppress(OSError):
             proc.stdin.close()
         # An npm/wrapper process may exit before its child releases stdout.
@@ -392,8 +424,8 @@ def check(root, key):
         Server(config, cwd)
     ) as client:
         try:
-            names = sorted({t["name"] for t in client.start()})
-            info["names"] = sorted(_alias(config, name) for name in names)
+            names = {t["name"] for t in client.start()}
+            info["names"] = sorted(alias for alias, _ in _aliases(config, names, {}))
             info.update(
                 ok=bool(names),
                 message="连接成功" if names else "已连接，服务没有提供工具。",
@@ -432,6 +464,20 @@ def _alias(config, name):
     return clean
 
 
+def _aliases(config, names, owners):
+    # Removing a repeated prefix can turn e.g. echo and browser_echo into
+    # the same name. Never reassign an advertised alias within a turn.
+    for name in sorted(names):
+        owner = (config["id"], name)
+        base = alias = _alias(config, name)
+        salt = 0
+        while owners.setdefault(alias, owner) != owner:
+            salt += 1
+            suffix = hashlib.sha256(packet([*owner, salt])).hexdigest()[:8]
+            alias = base[:39] + "_" + suffix
+        yield alias, name
+
+
 class _Channel(socketserver.StreamRequestHandler):
     def handle(self):
         try:
@@ -462,8 +508,11 @@ class Session:
         if builtin is not None:
             client, spec = builtin
             self.catalog[spec["name"]] = (client, spec["name"], spec)
+        self.owners = {name: (None, name) for name in self.catalog}
+        self.listed = None
         self.lock = threading.Lock()
-        self.loading = None
+        self.loading = {}
+        self.closed = False
 
     def __enter__(self):
         self.directory = tempfile.TemporaryDirectory(
@@ -479,6 +528,11 @@ class Session:
         return self
 
     def __exit__(self, *_):
+        with self.lock:
+            self.closed = True
+            self.catalog.clear()
+            self.owners.clear()
+            self.listed = None
         self.listener.shutdown()
         self.listener.server_close()
         for client in self.clients:
@@ -511,30 +565,76 @@ class Session:
             + " call 工具名 'JSON对象' 调用。项目修改仍在副本内。"
         )
 
-    def _load(self, client):
+    def _load(self, index, discovery):
+        client = self.clients[index]
         try:
-            tools = client.start()
+            if discovery and client.dead:
+                # Keep each connection's reader, request IDs and queue together.
+                client.close()
+                with self.lock:
+                    if self.closed:
+                        return
+                    client = self.clients[index] = Server(client.config, client.cwd)
+            tools = {tool["name"]: tool for tool in client.start()}
+            if not client.current and not client.dead:
+                # A list_changed notification raced the initial listing.
+                # Refresh discovery only, never repeat a tools/call request.
+                tools = {tool["name"]: tool for tool in client.start()}
             with self.lock:
-                for tool in tools:
-                    name = tool["name"]
-                    alias = _alias(client.config, name)
-                    self.catalog[alias] = (client, name, {**tool, "name": alias})
+                if self.closed or not client.current:
+                    return
+                self.catalog.update(
+                    {
+                        alias: (client, name, {**tools[name], "name": alias})
+                        for alias, name in _aliases(client.config, tools, self.owners)
+                    }
+                )
+                self.listed = None
         except (OSError, ToolError, AttributeError, ValueError, TypeError, KeyError):
             # One missing optional program must not prevent the others from loading.
-            return
+            client.close()
+        finally:
+            with self.lock:
+                self.loading.pop(index)
 
-    def _prepare(self):
+    def _forget(self, client):
+        self.catalog = {k: v for k, v in self.catalog.items() if v[0] is not client}
+        self.listed = None
+
+    def _prepare(self, name=None):
         with self.lock:
-            if self.loading is None:
-                self.loading = [
-                    threading.Thread(target=self._load, args=(c,), daemon=True)
-                    for c in self.clients
-                ]
-                for thread in self.loading:
-                    thread.start()
+            if self.closed:
+                return
+            entry = self.catalog.get(name)
+            if entry:
+                client = entry[0]
+                if not isinstance(client, Server) or client.current or client.dead:
+                    return
+            for index, client in enumerate(self.clients):
+                if index in self.loading or client.current:
+                    continue
+                # Reconnect only on discovery. Never replay a failed tools/call.
+                if client.dead and name is not None:
+                    continue
+                if client.listed_revision is not None:
+                    self._forget(client)
+                thread = threading.Thread(
+                    target=self._load, args=(index, name is None), daemon=True
+                )
+                self.loading[index] = thread
+                thread.start()
+            if not self.loading:
+                return
+            pending = list(self.loading.values())
         deadline = time.monotonic() + 10.2
-        for thread in self.loading:
+        for thread in pending:
             thread.join(timeout=max(0, deadline - time.monotonic()))
+        if name is None:
+            # A previously healthy peer may have exited while another was loading.
+            with self.lock:
+                for client in self.clients:
+                    if not client.current and client.listed_revision is not None:
+                        self._forget(client)
 
     def respond(self, row):
         if "id" not in row:
@@ -551,14 +651,22 @@ class Session:
         elif method == "ping":
             result = {}
         elif method in ("tools/list", "tools/call"):
-            self._prepare()
-            with self.lock:
-                tools = dict(self.catalog)
             if method == "tools/list":
-                result = {"tools": [tools[k][2] for k in sorted(tools)]}
+                self._prepare()
+                with self.lock:
+                    if self.listed is None:
+                        self.listed = [self.catalog[k][2] for k in sorted(self.catalog)]
+                    result = {"tools": self.listed.copy()}
             else:
-                entry = tools.get(params["name"])
-                if not entry or not isinstance(params.get("arguments", {}), dict):
+                name = params.get("name")
+                entry = None
+                if isinstance(name, str) and isinstance(
+                    params.get("arguments", {}), dict
+                ):
+                    self._prepare(name)
+                    with self.lock:
+                        entry = self.catalog.get(name)
+                if not entry:
                     return {
                         **reply,
                         "error": {

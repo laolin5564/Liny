@@ -11,11 +11,13 @@ import contextlib
 import json
 import re
 import shutil
+import threading
 import time
 import uuid
 
 import agent_merge
 import agent_routing
+import answer_queue
 import changes
 import crew
 import crew_feed
@@ -46,6 +48,7 @@ def _member(item):
     if not all(isinstance(v, str) for v in member.values()):
         raise ValueError("协作成员的模型或分工格式有误。")
     member.update(crew.fields(item))
+    member.update(agent_routing.codex_speed(member["provider"], item))
     if item.get("codexAccess") is not None:
         member["codexAccess"] = item["codexAccess"]
     return member
@@ -281,13 +284,22 @@ def _history(engine, parent, member):
     return history_store.conversation_context(recipient, prior, include_own=True)
 
 
-def _prerequisites(parent, rec):
-    if not rec["member"]["dependencies"]:
-        return []
-    return next(deps for job, deps in crew.order(parent["_children"]) if job is rec)
+def _shared_history(engine, parent, member):
+    """Build the common quotation once, off the scheduler lock, for same-model peers."""
+    lock = threading.Lock()
+    text = None
+
+    def read():
+        nonlocal text
+        with lock:
+            if text is None:
+                text = _history(engine, parent, member)
+            return text
+
+    return read
 
 
-def task_input(engine, parent, rec, planner):
+def task_input(engine, parent, rec, planner, prerequisites, history=None):
     member = rec["member"]
     if planner:
         roster = [
@@ -330,7 +342,7 @@ def task_input(engine, parent, rec, planner):
             dependencies = [
                 dict(memberID=dep["member"]["memberID"], assignment=records[dep["jid"]]["body"],
                      reply=records[dep["jid"]]["detail"], changedPaths=records[dep["jid"]].get("changedPaths", []))
-                for dep in _prerequisites(parent, rec)
+                for dep in prerequisites
             ]
             prior = crew.prior_context(engine.turns, parent, member)
             warning = records[rec["jid"]].get("scopeWarning", "")
@@ -359,7 +371,8 @@ def task_input(engine, parent, rec, planner):
         if dependencies:
             text += "\n前置工作已完成，其改动已纳入你的起始副本。请在此基础上继续。前置回报仅供参考。\n"
             text += json.dumps(dependencies, ensure_ascii=False)
-    return text + "\n" + _history(engine, parent, member) + "\n以下为用户原始需求。"
+    quotation = history() if history else _history(engine, parent, member)
+    return text + "\n" + quotation + "\n以下为用户原始需求。"
 
 
 def _mode(parent, member):
@@ -377,14 +390,58 @@ class DependencyError(ValueError):
     """A prerequisite failed or cannot become part of a consumer's input."""
 
 
+class CheckpointError(ValueError):
+    """The existing worker cannot be safely resumed or replaced."""
+
+
+def _started(card):
+    # Before the first worker save, a card is either ready or waiting for a peer.
+    return (
+        card["state"] != "busy" or bool(card.get("updates"))
+        or card.get("crewStatus") in {"执行中", "正在停止", "接收改动", "等待重连"}
+    )
+
+
 def _checkpoint(engine, parent, rec):
-    child = json.loads((engine.runs / rec["jid"] / "agent.json").read_bytes())
+    try:
+        child = json.loads((engine.runs / rec["jid"] / "agent.json").read_bytes())
+    except FileNotFoundError as exc:
+        raise CheckpointError("找不到成员执行记录，未自动重发。") from exc
+    except (OSError, ValueError, RecursionError) as exc:
+        raise CheckpointError("无法读取成员执行记录，未自动重发。") from exc
+    planner = (parent.get("_planner") or {}).get("jid") == rec["jid"]
     if (
-        child.get("_parent") != parent["jid"]
-        or child["jid"] != rec["jid"]
-        or child["sid"] != rec["sid"]
+        not isinstance(child, dict) or child.get("_parent") != parent["jid"]
+        or child.get("jid") != rec["jid"] or child.get("sid") != rec["sid"]
+        or ("provider" in child and child["provider"] != rec["member"]["provider"])
+        or child.get("_planning", planner) is not planner
     ):
-        raise ValueError("协作任务的记录与本轮不匹配。")
+        raise CheckpointError("成员执行记录与本轮不匹配，未自动重发。")
+    if (
+        child.get("phase") not in ("done", "cancelled", "error", "upload", "run", "offline", "receive", "stopping")
+        or (child["phase"] not in END and child.get("_step") not in ("upload", "poll", "receive"))
+        or not isinstance(child.get("blocks"), list)
+        or not all(isinstance(b, dict) and isinstance(b.get("kind"), str)
+                   and isinstance(b.get("body"), str) for b in child["blocks"])
+        or not isinstance(child.get("files", []), list)
+        or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in child.get("files", []))
+    ):
+        raise CheckpointError("成员执行记录不完整，未自动重发。")
+    # A completed card is a second receipt. A stale or contradictory worker
+    # file must neither relaunch its job nor replace that receipt on recovery.
+    with engine.stateLock:
+        card = next((b for b in parent["blocks"] if b["id"] == rec["jid"]), None)
+    if card and card["state"] != "busy":
+        if child["phase"] not in END:
+            raise CheckpointError("成员执行记录早于已保存的结果，未自动重发。")
+        if card["state"] == "stopped" and child["phase"] != "cancelled":
+            raise CheckpointError("成员执行记录与已保存的停止状态不一致，未自动重发。")
+        if card["state"] == "ok":
+            answer, paths = _delivery(child)
+            if child["phase"] != "done" or answer != card["detail"] or paths != card.get("changedPaths", paths):
+                raise CheckpointError("成员执行记录与已保存的结果不一致，未自动重发。")
+    if planner:
+        child.setdefault("_planning", True)
     return child
 
 
@@ -395,13 +452,13 @@ def _assemble(engine, parent, stage, records, children):
         c["jid"]: c for c in children if c["phase"] == "done" and c.get("files")
     }
     if not editing:
-        base = stage / "base"
-        if base.exists():
-            shutil.rmtree(base)
-        shutil.copytree(original, base, symlinks=True)
+        agent_merge.copy_original(original, stage / "base")
         return {}
+    # A previously completed descendant may still have a valid diff. Keep
+    # unavailable ancestors as unsatisfied dependencies to avoid orphan edits.
+    required = editing.keys() | {c["jid"] for c in children if c.get("_checkpointError")}
     needs = {
-        r["jid"]: [d["jid"] for d in deps if d["jid"] in editing]
+        r["jid"]: [d["jid"] for d in deps if d["jid"] in required]
         for r, deps in crew.order(records) if r["jid"] in editing
     }
     reports = agent_merge.combine(
@@ -414,11 +471,13 @@ def _assemble(engine, parent, stage, records, children):
     return dict(zip(needs, reports, strict=True))
 
 
-def _open_child(engine, parent, rec, planner, factory):
+def _open_child(engine, parent, rec, planner, factory, prerequisites, history=None):
     stage = engine.runs / rec["jid"]
-    stage.mkdir(mode=0o700, exist_ok=True)
-    if (stage / "agent.json").is_file():
+    with engine.stateLock:
+        card = None if planner else next(b for b in parent["blocks"] if b["id"] == rec["jid"])
+    if (card and _started(card)) or (stage / "agent.json").exists():
         return _checkpoint(engine, parent, rec)
+    stage.mkdir(mode=0o700, exist_ok=True)
     member = rec["member"]
     msg = dict(
         member,
@@ -430,7 +489,7 @@ def _open_child(engine, parent, rec, planner, factory):
         prompt=parent["prompt"],
         attachments=parent["attachments"],
         memoryRefs=parent.get("memoryRefs", []),
-        instruction=task_input(engine, parent, rec, planner),
+        instruction=task_input(engine, parent, rec, planner, prerequisites, history),
     )
     child = factory(msg, engine.root)
     engine.bind_sources(child, parent)
@@ -447,10 +506,16 @@ def _open_child(engine, parent, rec, planner, factory):
         ),
         sessionRefs=parent.get("sessionRefs", []),
     )
-    with engine.stateLock:
-        deps = [] if planner else _prerequisites(parent, rec)
-    upstream = [_checkpoint(engine, parent, dep) for dep in deps]
-    reports = _assemble(engine, parent, stage, deps, upstream)
+    # A stop can arrive while a worker is building a long prompt. Skip the
+    # project copy without discarding a previously persisted job on restart.
+    if not planner and (stage / "stop").exists():
+        with engine.stateLock:
+            return _waiting_end(engine, parent, rec)
+    try:
+        upstream = [_checkpoint(engine, parent, dep) for dep in prerequisites]
+    except CheckpointError as exc:
+        raise DependencyError("前置任务的执行记录无法核对，未派发这项分工。") from exc
+    reports = _assemble(engine, parent, stage, prerequisites, upstream)
     for report in reports.values():
         if report["error"] or report["conflicts"]:
             raise DependencyError("前置任务的改动无法同时合并，未派发这项分工。" + report["error"])
@@ -470,6 +535,16 @@ def _output(child):
     )
 
 
+def _delivery(child):
+    paths = [f["path"] for f in child.get("files", [])]
+    answer = _output(child)
+    if not paths and crew_mail.messages_only(child, answer):
+        return "", paths
+    if not answer and paths:
+        answer = "已修改 " + "、".join(paths)
+    return answer, paths
+
+
 _RESEND = "下轮可在「协作」中单独重发这项分工。"
 
 
@@ -478,14 +553,23 @@ def _checkpoint_card(parent, child):
         return False
     card = next(b for b in parent["blocks"] if b["id"] == child["jid"])
     old = card.copy()
+    if child.get("_checkpointError"):
+        reason = child["error"]
+        if card["state"] == "busy":
+            card.update(state="error", detail=card.get("detail") or reason)
+        if card.get("mergeState") in ("pending", "merged") or (
+            card.get("changedPaths") and card.get("mergeState") not in ("blocked", "conflict", "error")
+        ):
+            card.update(mergeState="blocked", mergeDetail="改动未并入主持人副本。")
+        card["crewStatus"] = "恢复失败"
+        if reason not in card.get("mergeDetail", ""):
+            card["mergeDetail"] = card.get("mergeDetail", "") + reason
+        return old != card
     if child.get("liveModel"):
         card["name"] = child["liveModel"]
     phase = child["phase"]
     if phase == "done":
-        paths = [f["path"] for f in child.get("files", [])]
-        answer = _output(child)
-        if not answer and paths:
-            answer = "已修改 " + "、".join(paths)
+        answer, paths = _delivery(child)
         card.update(
             state="ok" if answer else "error",
             detail=answer or "成员未返回文字答复或文件改动。" + _RESEND,
@@ -525,35 +609,34 @@ def _checkpoint_card(parent, child):
     return old != card
 
 
-def progress(engine, child):
+def _save_progress(engine, parent):
+    # The worker checkpoint is authoritative. A failed parent refresh must
+    # not overwrite that checkpoint or abort independent jobs.
+    try:
+        engine.save(parent)
+    except OSError:
+        engine.push(parent)
+        engine.publish({"kind": "problem", "message": "协作进度暂未保存，成员状态以各自的执行记录为准。"})
+
+
+def progress(engine, child, *, save_parent=True):
     with engine.stateLock:
         parent = engine.turns[child["_parent"]]
         if parent["_step"] != "delegate":
             return
         dirty = _checkpoint_card(parent, child)
-        if not child.get("_planning"):
+        if not child.get("_planning") and (child["blocks"] or parent.get("crewMessages")):
             rec = next(r for r in parent["_children"] if r["jid"] == child["jid"])
             dirty |= crew_mail.exchange(engine, parent, child, rec["member"])
-        # Simultaneous approval requests share the host's existing UI slot.
-        approvals = parent.setdefault("_childApprovals", {})
-        old = parent.get("codexApproval")
-        if child.get("codexApproval") and child["phase"] == "run":
-            approvals[child["jid"]] = child["codexApproval"]
-        else:
-            approvals.pop(child["jid"], None)
-        current = next(iter(approvals.values()), None)
-        if current:
-            parent["codexApproval"] = current
-        else:
-            parent.pop("codexApproval", None)
-        if dirty or old != current:
-            engine.save(parent)
+        dirty |= answer_queue.update_child_approval(parent, child)
+        if save_parent and dirty:
+            _save_progress(engine, parent)
 
 
-def _work(engine, parent, rec, planner, factory, outcomes):
+def _work(engine, parent, rec, planner, factory, outcomes, prerequisites, history=None):
     child = None
     try:
-        child = _open_child(engine, parent, rec, planner, factory)
+        child = _open_child(engine, parent, rec, planner, factory, prerequisites, history)
         if child["phase"] not in END:
             with engine.stateLock:
                 engine.child_jobs[child["jid"]] = child
@@ -583,14 +666,23 @@ def _work(engine, parent, rec, planner, factory, outcomes):
                 phase="error",
                 blocks=[],
             )
-        engine.update(
-            child, "error", error=str(exc) or "协作任务无法执行。", ended=time.time(),
-            _dependencyFailure=isinstance(exc, DependencyError),
-        )
+        if isinstance(exc, CheckpointError):
+            # Never overwrite an unreadable or foreign checkpoint. The parent's
+            # existing receipt remains the only available copy of the reply.
+            child.update(_checkpointError=True, error=str(exc), ended=time.time())
+            progress(engine, child)
+        else:
+            engine.update(
+                child, "error", error=str(exc) or "协作任务无法执行。", ended=time.time(),
+                _dependencyFailure=isinstance(exc, DependencyError),
+            )
     finally:
         with engine.stateLock:
             engine.child_jobs.pop(rec["jid"], None)
-            outcomes[rec["jid"]] = child
+            # Shutdown also returns from engine.run, with the worker still
+            # resumable. Never turn that return into a failed prerequisite.
+            if not engine.close.is_set():
+                outcomes[rec["jid"]] = child
             engine.interrupt[parent["jid"]].set()
             engine.interrupt.pop(rec["jid"], None)
 
@@ -614,9 +706,16 @@ def stop(engine, parent, member=None):
         roster = parent["_children"]
         if parent.get("_planner") and not parent.get("_planned"):
             roster = [parent["_planner"]]
+        # A late click must not recreate an already retired interrupt.
+        finished = {b["id"] for b in parent["blocks"] if b["kind"] == "subagent" and b["state"] != "busy"}
         for rec in roster:
-            if member is None or rec["jid"] == member:
-                _stop(engine, rec["jid"])
+            jid = rec["jid"]
+            if jid not in finished and (member is None or jid == member):
+                _stop(engine, jid)
+                if member is not None:
+                    # A waiting member has no worker thread to wake the scheduler.
+                    engine.interrupt[parent["jid"]].set()
+                    return
 
 
 def control(engine, msg):
@@ -671,52 +770,70 @@ def control(engine, msg):
                 parent["crewMessages"].pop()
             raise
         if crew_mail.pump(engine, parent):
-            engine.save(parent)
+            try:
+                engine.save(parent)
+            except OSError:
+                # The outbox and request ID are already durable. Sending a refusal
+                # now could make a phone enqueue a second copy under a new ID.
+                engine.push(parent)
+                engine.publish({"kind": "problem", "message": "成员请求已受理，送达状态暂未保存，无需重发。"})
         else:
             engine.push(parent)
         engine.interrupt[jid].set()
 
 
-def _waiting_end(engine, parent, rec, error=""):
+def _waiting_end(engine, parent, rec, error="", *, save_parent=True):
     """Persist a stopped/blocked member even though no provider job was started."""
     stage = engine.runs / rec["jid"]
     stage.mkdir(mode=0o700, exist_ok=True)
     child = dict(
         jid=rec["jid"], sid=rec["sid"], _parent=parent["jid"], blocks=[],
-        _step="done", phase="cancelled", _dependencyFailure=bool(error),
+        _step="done", phase="error" if error else "cancelled", _dependencyFailure=bool(error),
+        ended=time.time(), error=error,
     )
-    engine.update(child, "error" if error else "cancelled", ended=time.time(), error=error)
+    # Keep each child durable. Publish the whole blocked chain in one parent update.
+    engine.save(child, announce=False)
+    progress(engine, child, save_parent=save_parent)
     engine.interrupt.pop(rec["jid"], None)
     return child
 
 
 def _batch(engine, parent, group, planner, factory):
-    # The live roster can grow until the same lock closes the intake. Dispatch
-    # each ready job immediately, without waiting for unrelated siblings.
+    # The live roster can grow until the same lock closes the intake.
     launched, outcomes = set(), {}
+    ids, pending = {}, []
     due = 0.0
     while not engine.close.is_set():
+        ready = []
         with engine.stateLock:
-            if len(outcomes) == len(group):
-                if not planner:
-                    parent["_crewClosing"] = True
-                return [outcomes[r["jid"]] for r in group]
-            states = {
-                b["memberID"]: b["state"] for b in parent["blocks"]
-                if b["kind"] == "subagent"
-            }
-            ids = {r["member"]["memberID"]: r["jid"] for r in group}
-            stopping = (engine.stage(parent) / "stop").exists()
-            for rec in group:
+            # An in-flight worker can return as the engine is winding down.
+            # Leave the roster and its waiting dependents intact for restore.
+            if engine.close.is_set():
+                return None
+            if len(ids) != len(group):
+                ids = {r["member"]["memberID"]: r["jid"] for r in group}
+                cards_by_id = {
+                    b["memberID"]: b for b in parent["blocks"] if b["kind"] == "subagent"
+                }
+                # Topological order lets a cancellation or failure reach every
+                # descendant in this pass, even for a reverse-ordered roster.
+                pending = [(r, deps) for r, deps in crew.order(group) if r["jid"] not in launched]
+            stopping = bool(pending) and (engine.stage(parent) / "stop").exists()
+            waiting = []
+            resolved = False
+            for rec, prerequisites in pending:
                 jid, member = rec["jid"], rec["member"]
-                if jid in launched:
-                    continue
                 stage = engine.runs / jid
-                stopped = stopping or (stage / "stop").exists()
-                if not planner and not (stage / "agent.json").is_file():
+                if (
+                    not planner and not _started(cards_by_id[member["memberID"]])
+                    and not (stage / "agent.json").exists()
+                ):
+                    stopped = stopping or (stage / "stop").exists()
                     failed = [
                         key for key in member["dependencies"]
-                        if ids[key] in outcomes and states[key] != "ok"
+                        if ids[key] in outcomes and (
+                            cards_by_id[key]["state"] != "ok" or outcomes[ids[key]].get("_checkpointError")
+                        )
                     ]
                     if stopped or failed:
                         why = ""
@@ -726,20 +843,41 @@ def _batch(engine, parent, group, planner, factory):
                                 for i, r in enumerate(group, 1) if r["member"]["memberID"] in failed
                             )
                             why = f"前置成员 {names} 未完成任务，未派发这项分工。"
-                        outcomes[jid] = _waiting_end(engine, parent, rec, why)
+                        outcomes[jid] = _waiting_end(engine, parent, rec, why, save_parent=False)
                         launched.add(jid)
-                        states[member["memberID"]] = "stopped" if stopped else "error"
+                        resolved = True
                         continue
                     if not all(ids[key] in outcomes for key in member["dependencies"]):
+                        waiting.append((rec, prerequisites))
                         continue
                 launched.add(jid)
-                engine.background(_work, engine, parent, rec, planner, factory, outcomes)
+                ready.append((rec, prerequisites))
+            pending = waiting
+            if resolved:
+                _save_progress(engine, parent)
+            if len(outcomes) == len(group):
+                if not planner:
+                    parent["_crewClosing"] = True
+                return [outcomes[r["jid"]] for r in group]
             if not planner and time.monotonic() >= due:
                 due = time.monotonic() + crew_feed.INTERVAL
                 if crew_feed.refresh(parent, engine.child_jobs):
                     # Display only. The child's checkpoint already holds every step.
                     engine.push(parent)
-        engine.pause(parent["jid"], 0.15)
+        # Reserve jobs under the lock, but let the first thread start preparing
+        # its copy while the scheduler creates the remaining independent workers.
+        histories = {}
+        for rec, prerequisites in ready:
+            member = rec["member"]
+            key = member["provider"], member["model"]
+            if key not in histories:
+                histories[key] = _shared_history(engine, parent, member)
+            engine.background(
+                _work, engine, parent, rec, planner, factory, outcomes, prerequisites, histories[key]
+            )
+        # Completion, roster changes and stops all signal the parent interrupt.
+        # Only live card refresh needs a periodic wakeup.
+        engine.pause(parent["jid"], crew_feed.INTERVAL if planner else max(0.0, due - time.monotonic()))
     return None
 
 
@@ -951,13 +1089,14 @@ def cleanup(engine, turn):
         if not rec:
             continue
         child_stage = engine.runs / rec["jid"]
-        checkpoint = child_stage / "agent.json"
-        if checkpoint.is_file():
-            child = json.loads(checkpoint.read_bytes())
-            if child.get("_step") == "receive" and child.get("phase") == "error":
-                continue  # preserve the runner's output as well as the local base
+        try:
+            child = _checkpoint(engine, turn, rec)
+        except CheckpointError:
+            continue  # Keep unmatched or damaged records and their artifacts intact.
+        if child.get("_step") == "receive" and child.get("phase") == "error":
+            continue  # preserve the runner's output as well as the local base
         with contextlib.suppress(Exception):
-            engine.route(child if checkpoint.is_file() else rec["member"]).cleanup(rec["jid"])
+            engine.route(child).cleanup(rec["jid"])
         with contextlib.suppress(Exception):
             if (child_stage / "result").exists():
                 changes.compact(child_stage)

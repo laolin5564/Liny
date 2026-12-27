@@ -18,6 +18,7 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
+import agent_routing
 import answer_queue
 import changes
 import competition
@@ -58,11 +59,20 @@ def validate_id(s):
 
 def atomic_json(path, data):
     tmp = path.with_name("." + path.name + "." + uuid.uuid4().hex)
-    with tmp.open("x", encoding="utf8") as handle:
-        json.dump(data, handle, ensure_ascii=False, separators=(",", ":"))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    # A checkpoint can contain hundreds of blocks. Encode in one pass instead
+    # of calling the text writer once per JSON token while holding stateLock.
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    handle = tmp.open("x", encoding="utf8")
+    try:
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def new_turn(msg, root):
@@ -139,6 +149,7 @@ def new_turn(msg, root):
         "prompt": prompt.strip(),
         "provider": provider,
         **({"codexAccess": access} if provider == "codex" else {}),
+        **agent_routing.codex_speed(provider, msg),
         "botName": msg.get("botName", ""),
         "botID": msg.get("botID", ""),
         "groupID": msg.get("groupID", ""),
@@ -201,6 +212,8 @@ class Engine:
         self.probing = {key: threading.Lock() for key in providers.local_ids()}
         self.publish = emit
         self.turns = {}
+        self._sessions = defaultdict(dict)
+        self._replaying_journals = set()
         self.child_jobs = {}
         self.steer_parents = {}
         self.stateLock = threading.RLock()
@@ -215,7 +228,7 @@ class Engine:
         self.deleting = set()
         self.stage_users = defaultdict(int)
         self.restored = False
-        self.interrupt = defaultdict(threading.Event)
+        self.interrupt = defaultdict(localrun.Interrupt)
         self.close = threading.Event()
         self.checks = competition.Checks(self)
 
@@ -317,11 +330,15 @@ class Engine:
         try:
             if provider not in self.enabled:
                 return
-            info = providers.probe(
-                provider, transport=self.transport,
-                key=self.deepseek_key if provider == "deepseek" else "",
-                **({"profile": self.profiles[provider]} if provider in self.profiles else {}),
-            )
+            try:
+                info = providers.probe(
+                    provider, transport=self.transport,
+                    key=self.deepseek_key if provider == "deepseek" else "",
+                    **({"profile": self.profiles[provider]} if provider in self.profiles else {}),
+                )
+            except Exception:  # A broken provider cannot leave the whole initial selection pending.
+                info = dict(id=provider, title=provider, available=False, authState="unknown",
+                            models=[], version="", message="未能检查客户端状态，请刷新连接后重试。")
             if self.probing.get(provider) is lock and provider in self.enabled:
                 self.publish({"kind": "provider", "providerInfo": info})
         finally:
@@ -341,6 +358,16 @@ class Engine:
     def stage(self, t):
         return self.runs / t["jid"]
 
+    def _register(self, t):
+        self.turns[t["jid"]] = t
+        self._sessions[t["sid"]][t["jid"]] = t
+
+    def _session_rows(self, sid):
+        # Before restore, callers can seed turns directly without a replay.
+        if not self.restored:
+            return (row for row in self.turns.values() if row["sid"] == sid)
+        return self._sessions.get(sid, {}).values()
+
     def save(self, t, announce=True):
         with self.stateLock:
             if t.get("_parent"):
@@ -354,18 +381,45 @@ class Engine:
                 if t["phase"] in END and self.restored:
                     self.journal(t["sid"])
 
-    def journal(self, sid):
+    def journal(self, sid, *, replay=False, clear_empty=False):
         with self.stateLock:
-            if sid in self.deleted_sessions:
+            if sid in self.deleted_sessions or (replay and sid not in self._replaying_journals):
                 return
+            if not replay:
+                self._replaying_journals.discard(sid)
             rows = [
-                t for t in self.turns.values()
-                if t["sid"] == sid and t["phase"] in END and self.visible(t)
+                t for t in self._session_rows(sid)
+                if t["phase"] in END and self.visible(t)
             ]
-            if not rows:
+            if not rows and not clear_empty:
                 return
-            rows.sort(key=lambda item: item["started"])
-            self.publish({"kind": "journal", "sid": sid, "journal": context_journal.brief(rows)})
+        rows.sort(key=lambda item: item["started"])
+        summary = context_journal.brief(rows)
+        with self.stateLock:
+            # A live answer, verification or merge may have published a newer
+            # summary while an old conversation was being condensed.
+            if sid in self.deleted_sessions or self.close.is_set():
+                return
+            if replay and sid not in self._replaying_journals:
+                return
+            self.publish({"kind": "journal", "sid": sid, "journal": summary})
+
+    def _replay_journals(self, sessions):
+        # One reader drains the initial summaries. The command loop and
+        # independent queues can run as soon as the ordered turns are ready.
+        for sid in sessions:
+            if self.close.is_set():
+                return
+            try:
+                self.journal(sid, replay=True)
+            except (KeyError, AttributeError, TypeError, ValueError, RuntimeError):
+                # A stale replay failure is no more relevant than its stale summary.
+                with self.stateLock:
+                    if sid in self._replaying_journals and not self.close.is_set():
+                        self.publish({"kind": "problem", "message": "一份会话进展未能生成，原记录已保留。"})
+            finally:
+                with self.stateLock:
+                    self._replaying_journals.discard(sid)
 
     @staticmethod
     def visible(t):
@@ -410,6 +464,11 @@ class Engine:
             return
         t["recoverable"] = t["phase"] == "error" and t["_step"] in {"merge", "receive"}
         row = {k: v for k, v in t.items() if not k.startswith("_")}
+        if (member := answer_queue.approval_member(t)) and any(
+            block["kind"] == "subagent" and block["id"] == member for block in row.get("blocks", ())
+        ):
+            # Expose only the visible step ID, never the other workers' pending cards.
+            row["approvalMemberJID"] = member
         if t.get("_planError"):
             row["blocks"] = subagents.plan_warning_blocks(t)
         row["canStop"] = self.can_stop(t)
@@ -480,7 +539,7 @@ class Engine:
 
         self.background(run)
 
-    def restore(self):
+    def restore(self, *, background_journals=False):
         records = []
         for file in self.runs.glob("*/turn.json"):
             try:
@@ -527,6 +586,10 @@ class Engine:
                 )):
                     raise ValueError("任务所属智能体无法识别。")
                 data["provider"] = provider or "claude"
+                # Older automatic replies copied the previous turn's images.
+                # Normalize on read, before publishing history or resuming queued work.
+                if data.get("questionSource") or (data.get("goal") or {}).get("previousJID"):
+                    data["attachments"] = answer_queue.continuation_attachments(data)
                 if data["phase"] not in END:
                     self.bind_sources(data)
                 records.append(data)
@@ -555,8 +618,9 @@ class Engine:
             if parent and parent["sid"] == t["sid"] and self.can_promote(t):
                 self.remove_promoted(t)
                 continue
-            self.turns[t["jid"]] = t
+            self._register(t)
             self.checks.restore(t)
+            goals.refresh_completed(t)
             self.push(t)
             if t["phase"] not in END:
                 self.queues[t["sid"]].append(t)
@@ -579,10 +643,18 @@ class Engine:
         answer_queue.restore(self)
         team_proposal.restore(self)
         goals.restore(self)
-        self.publish({"kind": "ready", "capabilities": providers.catalog()})
-        for sid in {row["sid"] for row in records}:
-            self.journal(sid)
-        for sid in list(self.queues):
+        with self.stateLock:
+            sessions = [sid for sid in reversed(self._sessions) if sid not in self.deleted_sessions]
+            self._replaying_journals.update(sessions)
+            self.publish({"kind": "ready", "capabilities": providers.catalog()})
+            queues = list(self.queues)
+        # Direct callers can still read all summaries on return. The IPC
+        # server starts serving input without waiting for the full digest.
+        if sessions and background_journals:
+            self.background(self._replay_journals, sessions)
+        else:
+            self._replay_journals(sessions)
+        for sid in queues:
             self.kick(sid)
 
     def enqueue(self, msg, *, replying_to=None, continuing=None):
@@ -634,10 +706,7 @@ class Engine:
             if sid in self.deleted_sessions:
                 raise ValueError("对话已删除。")
             team_proposal.validate_link(self, t)
-            if any(
-                v["sid"] == sid and v["project"] != t["project"]
-                for v in self.turns.values()
-            ):
+            if any(v["project"] != t["project"] for v in self._session_rows(sid)):
                 raise ValueError("原会话所属的项目路径已改变，请在新目录开启新对话。")
             if t.get("teamInputs"):
                 sources = team_flow.sources_for(t, self.turns)
@@ -654,11 +723,17 @@ class Engine:
                 raise ValueError("竞赛成员需要使用相同项目与验收命令。")
             self.stage(t).mkdir(mode=0o700, exist_ok=True)
             self.save(t)
-            self.turns[jid] = t
+            self._register(t)
             team_proposal.linked(self, t)
             if replying_to and continuing:
                 goals.status(continuing, "retrying", "已收到答复，继续原目标。", nextJID=jid)
-                self.save(continuing)
+                try:
+                    self.save(continuing)
+                except OSError:
+                    # Both the reply and its child are durable. A secondary
+                    # update to the old card must not strand the queued child.
+                    self.push(continuing)
+                    self.publish({"kind": "problem", "message": "答复已入队，原目标进度保存失败，无需重发。"})
             self.queues[sid].append(t)
             self.kick(sid)
 
@@ -684,6 +759,8 @@ class Engine:
                 raise ValueError("该消息已不在队列中。")
             item = frames.block(mid, "steer", request["prompt"], state="pending")
             item["attachments"] = request["attachments"]
+            if request.get("memoryRefs"):
+                item["memoryRefs"] = request["memoryRefs"]
             parent["blocks"].append(item)
             try:
                 self.save(parent, announce=False)
@@ -694,6 +771,7 @@ class Engine:
             if promoted:
                 queue.remove(request)
                 del self.turns[mid]
+                self._sessions[request["sid"]].pop(mid, None)
                 self.remove_promoted(request)
             self.push(parent)
             self.interrupt[target].set()
@@ -715,6 +793,8 @@ class Engine:
                     "prompt": item["body"], "attachments": item["attachments"],
                     "project": t["project"], "_base": self.stage(t) / "base",
                 })
+                if note := project_memory.context(item):
+                    user["message"]["content"].insert(0, {"type": "text", "text": note})
                 accepted = runner.steer(t["jid"], item["id"], user)
                 error = "当前任务已结束，未能送达引导。"
             except self.transport.Offline:
@@ -735,28 +815,45 @@ class Engine:
                 self.background(self.run_queue, sid)
 
     def run_queue(self, sid):
-        while not self.close.is_set():
+        try:
+            while not self.close.is_set():
+                with self.stateLock:
+                    if not self.queues[sid]:
+                        return
+                    t = self.queues[sid][0]
+                try:
+                    self.run(t)
+                except Exception as exc:  # noqa: BLE001 - isolate failures to this turn
+                    if self.close.is_set():
+                        return
+                    self.fail_queued_turn(t, exc)
+                finally:
+                    with self.stateLock:
+                        self.queues[sid].pop(0)
+                        self.interrupt.pop(t["jid"], None)
+                        if t.get("teamFlow"):
+                            self.team_changed.notify_all()
+        finally:
             with self.stateLock:
-                if not self.queues[sid]:
-                    self.active.discard(sid)
-                    self.team_changed.notify_all()
-                    return
-                t = self.queues[sid][0]
+                self.active.discard(sid)
+                self.team_changed.notify_all()
+                # A send can race the empty check, or cleanup itself can fail.
+                if not self.close.is_set():
+                    self.kick(sid)
+
+    def fail_queued_turn(self, t, exc):
+        with self.stateLock:
             try:
-                self.run(t)
-            except Exception as exc:  # noqa: BLE001 - finish the failed turn and continue its queue
-                if self.close.is_set():
-                    return
-                self.update(
-                    t, "error", error=str(exc) or type(exc).__name__, ended=time.time()
-                )
-                if not t.get("_attempted"):
-                    self.discard_transient(t)
-            with self.stateLock:
-                self.queues[sid].pop(0)
-                self.interrupt.pop(t["jid"], None)
-                if t.get("teamFlow"):
-                    self.team_changed.notify_all()
+                self.update(t, "error", error=str(exc) or type(exc).__name__, ended=time.time())
+            except OSError as write_error:
+                # update already set the terminal state. Do not recreate a deleted stage.
+                self.push(t)
+                self.publish({
+                    "kind": "problem", "jid": t["jid"],
+                    "message": f"本轮失败记录未保存。{write_error}",
+                })
+        if not t.get("_attempted"):
+            self.discard_transient(t)
 
     def pause(self, jid, duration):
         ev = self.interrupt[jid]
@@ -778,7 +875,7 @@ class Engine:
             self.update(t, "merge", _step="merge", error="")
             return True
 
-    def receive(self, t):
+    def receive(self, t, runner):
         stage = self.stage(t)
         stop = stage / "stop"
         if stop.exists():
@@ -788,7 +885,9 @@ class Engine:
         try:
             dest = stage / "result"
             if not dest.exists() and not stop.exists():
-                self.route(t).download(t["jid"], dest)
+                # The worker can outlive a change of the default host. Keep
+                # the connection that owns this job's interrupted receiver.
+                runner.download(t["jid"], dest)
             if stop.exists():
                 return False
             # The host received the combined tree. The review and undo cover
@@ -865,8 +964,10 @@ class Engine:
                 self.finish_cancel(t)
                 return False
             rows = []
-            for parent in sources:
-                source = team_flow.resolved(parent, self.turns)
+            # A clarification may have changed an earlier result while a later
+            # member was working. Recheck the entire chain under the same lock
+            # as the snapshot so an old review cannot endorse a newer answer.
+            for source in team_flow.sources_for(t, self.turns):
                 if source["sid"] in self.deleted_sessions and answer_queue.pending(source):
                     source = dict(source, phase="cancelled", blocks=[], files=[], written=[], conflicts=[])
                 rows.append(team_flow.public_source(source))
@@ -937,8 +1038,8 @@ class Engine:
         # Keep only references in checkpoints, never copies of injected prompts.
         with self.stateLock:
             prior = [
-                v for v in self.turns.values()
-                if v["sid"] == t["sid"] and v["project"] == t["project"]
+                v for v in self._session_rows(t["sid"])
+                if v["project"] == t["project"]
                 and v["started"] < t["started"]
             ]
         missing = []
@@ -974,8 +1075,8 @@ class Engine:
             return {"enabled": False}
         with self.stateLock:
             prior = [
-                v for v in self.turns.values()
-                if v["sid"] == t["sid"] and v["project"] == t["project"]
+                v for v in self._session_rows(t["sid"])
+                if v["project"] == t["project"]
                 and v["started"] < t["started"] and v["phase"] == "done"
             ]
         # A bare "ask it again" only refers to a real reply in the preceding
@@ -998,6 +1099,7 @@ class Engine:
         wait = 1.0
         runner = self.route(t)
         local = runner is self.runners
+        quiet_polls = 0
         while not self.close.is_set():
             try:
                 step = t["_step"]
@@ -1010,9 +1112,11 @@ class Engine:
                     # A not-yet-dispatched turn has no remote job to cancel.
                     if step != "prepare" and t.get("_attempted"):
                         status = runner.cancel(jid)
-                        if status in {"ok", "cancelled"}:
-                            # Read the last events (especially system.init), but
-                            # retain the stop if the mini had finished editing.
+                        # A failure can win the race with cancel. Its stream
+                        # still holds the native session ID and any final output.
+                        # Polling a prepared job could launch it; missing jobs
+                        # have no stream to drain.
+                        if status and status not in {"missing", "prepared"}:
                             self.update(t, "stopping", _step="poll", _draining=True)
                             continue
                     self.finish_cancel(t)
@@ -1099,6 +1203,7 @@ class Engine:
                         )
                         if t["provider"] == "codex":
                             options["codexAccess"] = t.get("codexAccess", "full")
+                            options.update(agent_routing.codex_speed(t["provider"], t))
                             if t.get("_parent") and t["mode"] == "ask":
                                 options["consult"] = True
                         elif t["provider"] == "deepseek":
@@ -1189,7 +1294,7 @@ class Engine:
                     status, offset, batch = runner.poll(jid, t["_offset"])
                     running = status in {"starting", "running", "pending"}
                     with self.stateLock:
-                        for frame in batch:
+                        for frame in frames.coalesce_deltas(batch):
                             if not isinstance(frame, dict):
                                 continue
                             if t.get("provider") == "codex" and frame.get("type") == "codexApproval":
@@ -1204,7 +1309,17 @@ class Engine:
                     if running:
                         if tunnel and not t.get("_draining"):
                             tunnel.ensure()
-                        self.pause(jid, 0.22 if batch else 0.67)
+                        delay = 0.22 if batch else 0.67
+                        if not local and not t.get("_draining"):
+                            # A worker often publishes init just before its first words.
+                            # Keep streaming batches coalesced and long idle polls sparse.
+                            quiet_polls = 0 if batch else min(quiet_polls + 1, 4)
+                            if not t["blocks"] or not batch:
+                                delay = (0.080, 0.075, 0.170, 0.340, 0.670)[quiet_polls]
+                        if not (local and localrun.wait_for_progress(
+                            stage, offset, batch, self.interrupt[jid], delay
+                        )):
+                            self.pause(jid, delay)
                     elif status == "ok" and not t.get("_remoteError") and t["_result"]:
                         if t["mode"] == "ask":
                             self.complete(t)
@@ -1232,7 +1347,7 @@ class Engine:
                         self.discard_transient(t)
                         return
                 elif step == "receive":
-                    if not self.receive(t):
+                    if not self.receive(t, runner):
                         self.finish_cancel(t)
                         return
                     if t.get("_parent"):
@@ -1331,9 +1446,11 @@ class Engine:
             with self.stateLock:
                 t.pop("_localCommand", None)
                 try:
+                    goals.refresh_completed(t)
                     self.save(t)
                 except (OSError, ValueError, TypeError) as exc:
                     t["mergeError"] = f"合并记录未保存，请核对本机文件。{exc}"
+                    goals.refresh_completed(t)
                     self.push(t)
                     self.publish(
                         {"kind": "problem", "jid": t["jid"], "message": t["mergeError"]}
@@ -1404,7 +1521,7 @@ class Engine:
         with self.stateLock:
             if sid in self.deleted_sessions:
                 return
-            if any(t["sid"] == sid for t in self.turns.values()):
+            if any(self._session_rows(sid)):
                 self.publish({"kind": "importHistory", "ticket": sid, "message": "该对话已存在。"})
                 return
         event = history_store.capture(self.root, self.transport, msg)
@@ -1417,6 +1534,7 @@ class Engine:
             if sid in self.deleting:
                 return
             self.deleted_sessions.add(sid)
+            self._replaying_journals.discard(sid)
             # Cancel queued items first so none can run as the head winds down.
             for t in reversed(list(self.queues.get(sid, []))):
                 self.command({"op": "cancel", "jid": t["jid"]})
@@ -1450,6 +1568,7 @@ class Engine:
             session_delete.purge(self.root, sid, jobs.values())
             with self.stateLock:
                 self.queues.pop(sid, None)
+                self._sessions.pop(sid, None)
                 for jid in jobs:
                     self.turns.pop(jid, None)
                     self.interrupt.pop(jid, None)
@@ -1551,10 +1670,7 @@ class Engine:
                 raise ValueError("对话已删除。")
             if op == "codexApproval":
                 card = t.get("codexApproval")
-                target = next(
-                    (key for key, value in t.get("_childApprovals", {}).items() if value == card),
-                    jid,
-                )
+                target = answer_queue.approval_member(t) or jid
                 if (
                     (t.get("provider") != "codex" and target == jid)
                     or t["phase"] != "run"
@@ -1615,6 +1731,10 @@ class Engine:
                     self.update(t, "queued", _queuedAt=time.time(), error="", ended=0)
                     self.queues[t["sid"]].append(t)
                     self.kick(t["sid"])
+                    # A previously visible error is no longer a finished turn.
+                    # Retire its replay and clear a prior single-turn summary too.
+                    if self.restored and self.visible(t):
+                        self.journal(t["sid"], clear_empty=True)
             else:
                 raise ValueError("当前状态无法执行这项操作")
 
@@ -1622,6 +1742,7 @@ class Engine:
         self.close.set()
         self.checks.shutdown()
         with self.stateLock:
+            self._replaying_journals.clear()
             self.team_changed.notify_all()
             active = list(self.macbook)
         for jid in active:
@@ -1645,15 +1766,46 @@ def main():
     args.store.mkdir(parents=True, exist_ok=True)
     exclusive = (args.store / ".engine-lock").open("a")
     output_lock = threading.Lock()
+    replay = bytearray()
+    buffer_size = 64 * 1024
+    first_turn = True
+    ready = False
+
+    def write_all(data):
+        # In unbuffered mode a blocking pipe can still return a short write.
+        while data:
+            count = sys.stdout.buffer.write(data)
+            if not count:
+                raise BrokenPipeError
+            if count == len(data):
+                return
+            data = memoryview(data)[count:]
 
     def send(obj):
+        nonlocal first_turn, ready
         payload = (
             json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             + b"\n"
         )
         with output_lock:
             try:
-                sys.stdout.buffer.write(payload)
+                # Keep the first result immediate, then pack adjacent history
+                # lines even with python -u. No control or live frame is delayed.
+                if not ready:
+                    if obj["kind"] == "turn":
+                        if not first_turn and len(payload) < buffer_size:
+                            replay.extend(payload)
+                            if len(replay) < buffer_size:
+                                return
+                            payload = b""
+                        first_turn = False
+                    elif obj["kind"] == "ready":
+                        ready = True
+                    if replay:
+                        write_all(replay)
+                        replay.clear()
+                if payload:
+                    write_all(payload)
                 sys.stdout.buffer.flush()
             except BrokenPipeError:
                 os._exit(0)
@@ -1665,13 +1817,13 @@ def main():
         return 2
     engine = Engine(args.store, transport, send)
     if args.managed:
-        # Apply the Keychain value and switches before any recovered queue can dispatch.
+        # Apply the client's in-memory credentials and switches before resuming the queue.
         config = json.loads(sys.stdin.buffer.readline())
         if config.get("op") != "configureAgents":
             return 1
         engine.configure_agents(config)
         del config
-    engine.restore()
+    engine.restore(background_journals=True)
     try:
         for raw in sys.stdin.buffer:
             msg = {}

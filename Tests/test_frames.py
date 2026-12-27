@@ -119,6 +119,39 @@ class FrameTest(unittest.TestCase):
     def bodies(self):
         return [b["body"] for b in self.turn["blocks"] if b["kind"] == "text"]
 
+    def test_poll_deltas_match_each_checkpoint_without_mutating_raw_frames(self):
+        self.feed(message_start("m"), delta(0, "开头"))
+        self.turn["blocks"].append(frames.block("s", "steer", "继续", state="pending"))
+        batched = json.loads(json.dumps(self.turn))
+        tool = {"type": "tool_use", "id": "cmd", "name": "Bash", "input": {}}
+        polls = [
+            ([delta(0, "一"), delta(0, "二"), delta(1, "其他"), delta(0, "三")], 3),
+            ([delta(0, "四")], 1),
+            ([
+                delta(0, "五"), {"type": "steer_ack", "id": "s", "accepted": True},
+                delta(0, "六"), start(2, tool), partial(2, '{"com'), partial(2, 'mand":"'),
+            ], 5),
+            ([
+                partial(2, "echo "), partial(2, '📘"}'), stop(2),
+                tool_output("cmd", "完成"), message_start("next"),
+                delta(0, "新"), delta(0, "消息"),
+            ], 5),
+        ]
+        for batch, count in polls:
+            original = json.dumps(batch)
+            self.feed(*batch)
+            merged = list(frames.coalesce_deltas(batch))
+            self.assertEqual(len(merged), count)
+            self.assertEqual(json.dumps(batch), original)
+            for frame in merged:
+                frames.reduce_frame(batched, frame)
+            batched = json.loads(json.dumps(batched))
+            self.assertEqual(batched, self.turn)
+        self.assertEqual(self.bodies(), ["开头一二三四五六", "其他", "新消息"])
+        self.assertEqual(
+            batched["blocks"][3], frames.block("cmd", "tool", "echo 📘", "Bash", "ok", "完成")
+        )
+
     def test_sdk_deltas_completed_assistant_result_and_usage(self):
         self.feed(
             {
@@ -334,6 +367,26 @@ class FrameTest(unittest.TestCase):
             (b["name"], b["body"], b["detail"]), ("Grep", "search term", "found")
         )
 
+    def test_server_web_errors_do_not_become_success_on_finish_or_replay(self):
+        for name in ("web_search", "web_fetch"):
+            tool = {"type": "server_tool_use", "name": name, "id": name, "input": {}}
+            error = {
+                "type": name + "_tool_result",
+                "tool_use_id": name,
+                "content": {
+                    "type": name + "_tool_result_error",
+                    "error_code": "unavailable",
+                    "debug": "not-saved",
+                },
+            }
+            self.feed(start(0, tool), start(1, error), assistant("m", tool, error))
+        frames.finish_blocks(self.turn, True)
+        self.assertEqual(len(self.turn["blocks"]), 2)
+        for item in self.turn["blocks"]:
+            self.assertEqual(item["state"], "error")
+            self.assertIn("unavailable", item["detail"])
+        self.assertNotIn("not-saved", json.dumps(self.turn))
+
     def test_bash_command_is_complete_in_deltas_and_assistant_replay(self):
         command = "cd /session/workspace/项目\n" + ("echo 编译\n" * 200) + "exit 0"
         tool = {"type": "tool_use", "id": "cmd", "name": "Bash", "input": {}}
@@ -412,6 +465,10 @@ class FrameTest(unittest.TestCase):
         self.assertIn("折叠", step["detail"])
         target = folder / (step["outputID"] + ".txt")
         self.assertEqual(target.read_text(encoding="utf-8"), "错" * 4097)
+        self.feed(tool_output("b", "not-saved"), stage=self.root)
+        corrected = self.turn["blocks"][1]
+        self.assertEqual((corrected["state"], corrected["detail"]), ("ok", ""))
+        self.assertNotIn("outputID", corrected)
 
     def test_output_write_failure_leaves_no_partial_or_dangling_reference(self):
         tool = {"type": "tool_use", "id": "t", "name": "Bash", "input": {}}
@@ -464,6 +521,31 @@ class FrameTest(unittest.TestCase):
         self.assertIn("first", self.turn["_remoteError"])
         self.assertIn("second", self.turn["_remoteError"])
         self.assertFalse(self.turn["_initialized"])
+
+    def test_failed_subtype_without_flag_does_not_enable_resume(self):
+        self.feed({
+            "type": "result", "subtype": "error_during_execution",
+            "session_id": self.native, "errors": "启动失败", "usage": "unavailable",
+        })
+        self.assertEqual(self.turn["_remoteError"], "启动失败")
+        self.assertFalse(self.turn["_initialized"])
+        self.assertEqual(self.bodies(), [])
+
+    def test_assistant_error_without_content_and_unavailable_counters(self):
+        self.feed({"type": "assistant", "error": "model_unavailable", "message": {}})
+        self.assertEqual(self.turn["_remoteError"], "model_unavailable")
+
+    def test_bad_optional_counters_do_not_lose_an_answer(self):
+        self.feed({
+            "type": "result", "result": "已完成", "session_id": self.native,
+            "duration_ms": -1, "num_turns": "2",
+            "usage": {"input_tokens": "unknown", "output_tokens": 8,
+                      "cache_read_input_tokens": {}, "cache_creation_input_tokens": 2**64},
+        })
+        self.assertEqual(self.bodies(), ["已完成"])
+        self.assertEqual((self.turn["duration"], self.turn["steps"]), (0, 2))
+        self.assertEqual((self.turn["inputTokens"], self.turn["outputTokens"]), (0, 8))
+        self.assertEqual((self.turn["cachedTokens"], self.turn["writeTokens"]), (0, 0))
 
     def attachment(self, kind, path):
         return {
@@ -536,6 +618,62 @@ class FrameTest(unittest.TestCase):
         self.turn["attachments"] = [self.attachment("reference", ignored)]
         with self.assertRaises(ValueError):
             frames.user_frame({**self.turn, "_base": self.base})
+
+    def test_diagnostics_are_clean_before_every_checkpoint_and_public_event(self):
+        secret = "SYNTHETIC_A020_012345"
+        raw = "Authentication failed. Authorization: Bearer " + secret
+        events = (
+            dict(type="result", subtype="error_during_execution", errors=[raw]),
+            dict(type="result", is_error=True, result="Bearer " + secret),
+            dict(type="result", is_error=True, errors={"Authorization": "Basic " + secret}),
+            dict(type="result", is_error=True, errors=['{"x-api-key": "' + secret + '"}']),
+            dict(type="assistant", error=raw, message={}),
+            dict(type="assistant", error="model_auth_error", message={"content": [text(raw)]}),
+            dict(type="user", error={"message": raw}, message={}),
+            dict(type="result", is_error=True, result=f"https://u:{secret}@example.invalid"),
+            # Truncating to 1600 before redaction would leave the start of this value.
+            dict(type="result", is_error=True, result="x" * 1588 + " Bearer " + secret),
+        )
+        public = []
+        app = engine.Engine(
+            self.root / "客户端", object(),
+            lambda event: public.append(json.dumps(event, ensure_ascii=False)),
+        )
+        stage = app.stage(self.turn)
+        stage.mkdir()
+        for index, event in enumerate(events):
+            with self.subTest(index=index):
+                turn = json.loads(json.dumps(self.turn))
+                original = json.dumps(event)
+                frames.reduce_frame(turn, event, stage)
+                self.assertEqual(json.dumps(event), original)
+                app.update(turn, "run")
+                self.assertNotIn(secret[:4], (stage / "turn.json").read_text())
+                error = frames.reason("model_auth_error", turn["_remoteError"])
+                app.update(turn, "error", error=error)
+                self.assertIn("登录", error)
+                self.assertNotIn(secret[:4], (stage / "turn.json").read_text())
+                self.assertNotIn(secret[:4], "".join(public))
+                self.assertIn("登录", public[-1])
+        self.assertNotIn(secret, frames.reason("model_auth_error", raw))
+        self.feed(dict(type="result", result=raw))
+        self.assertEqual(self.bodies(), [raw])
+
+    def test_failed_tool_and_consult_diagnostics_are_clean(self):
+        secret = "SYNTHETIC_A020_012345"
+        raw = "错" * 5000 + "\nAuthorization: Bearer " + secret
+        self.feed(
+            assistant("m", {"type": "tool_use", "id": "cmd", "name": "Bash", "input": {}}),
+            tool_output("cmd", raw, failed=True),
+            stage=self.root,
+        )
+        key = self.turn["blocks"][0]["outputID"]
+        data = (self.root / "ToolOutput" / (key + ".txt")).read_text()
+        self.assertTrue(data.startswith("错" * 5000))
+        self.assertNotIn(secret, data)
+        self.turn["provider"] = "deepseek"
+        self.feed(dict(type="consult", id="q", question="示例", state="error", answer=raw))
+        self.assertNotIn(secret, json.dumps(self.turn))
 
 
 if __name__ == "__main__":

@@ -70,7 +70,11 @@ enum UsageTests {
         testGroups()
         testTrend()
         testDaylightSaving()
+        testReports()
+        testDayInspection()
         testNumbers()
+        testTokenLimits()
+        testTeamUsage()
         print("Usage tests passed")
     }
 
@@ -103,6 +107,13 @@ enum UsageTests {
         expect(totals.input == 107 && totals.output == 25, "input and output, negatives ignored")
         expect(totals.cacheRead == 300 && totals.cacheWrite == 40, "cache is separate from input")
         expect(summary([turn("x", read: 1)]).totals.reported == 1, "cache only counts as reported")
+        var partial = turn("partial", provider: "deepseek", input: 44, output: 12)
+        partial.interrupted = true
+        partial.merge = "preview"
+        let attempt = summary([partial])
+        expect(attempt.totals.failed == 1 && attempt.totals.succeeded == 0, "an interrupted preview is a failed run")
+        expect(attempt.days.last?.totals == attempt.totals, "preview usage stays on its day")
+        expect(attempt.agents.first?.models.first?.totals.output == 12, "keep partial token reports")
     }
 
     static func testOldRecords() throws {
@@ -224,12 +235,156 @@ enum UsageTests {
         expect(result.days.map(\.totals.tasks) == [1, 0, 0, 0, 1, 0, 0], "calendar days across a clock change")
     }
 
+    static func testReports() {
+        let reports = UsageReports()
+        var source = library()
+        var rows = ["s1": [turn("a", input: 50), turn("b", at: at(12, 24), input: 20)]]
+        func check(
+            _ range: UsageRange = .all, project: String? = nil, date: Date = now, zone: Calendar = local,
+            line: Int = #line
+        ) {
+            let report = reports.summary(
+                library: source, turns: rows, range: range, project: project, now: date, calendar: zone)
+            let fresh = UsageSummary(
+                library: source, turns: rows, range: range, project: project, now: date, calendar: zone)
+            expect(report.totals == fresh.totals && report.agents == fresh.agents, "stale totals", line: line)
+            expect(report.days == fresh.days && report.outsideTrend == fresh.outsideTrend, "stale trend", line: line)
+            expect(report.projects == fresh.projects, "stale project list", line: line)
+        }
+        check()
+        check(.today)
+        rows["s1"]![0].steps = 12
+        check()
+        rows["s1"]![0].inputTokens = 5
+        check(.today)
+        check()
+        rows["s1"]![0].interrupted = true
+        check()
+        rows["s1"]![0].liveModel = " New "
+        check()
+        rows["s1"]![1].started = at(12, 25)
+        check()
+        rows["s1"]![1].phase = "cancelled"
+        check()
+        check(.today)
+        check(.today, date: date(12, 26, 0, in: local))
+        check(.today, date: date(12, 26, 0, in: local), zone: calendar("America/New_York"))
+        check(project: "/work/Alpha")
+        source.sessions[0].pid = "pb"
+        check(project: "/work/Alpha")
+        source.projects[2].hidden = false
+        check(project: "/work/Alpha")
+        check(project: "/work/Beta")
+        rows.removeAll()
+        check(project: "/work/Beta")
+    }
+
+    static func testDayInspection() {
+        // The chart and its selected-day table use separate caches. Include
+        // both occurrences of 01:30 when clocks move back on 1 November.
+        let zone = calendar("America/New_York")
+        let midnight = date(11, 1, 0, in: zone).timeIntervalSince1970
+        let today = date(11, 3, 10, in: zone)
+        let source = library()
+        let rows = [
+            "s1": [
+                turn("first", at: midnight + 5400, provider: "claude", output: 10),
+                turn("second", at: midnight + 9000, provider: "codex", output: 20),
+                turn("next", at: midnight + 25 * 3600, output: 100),
+            ],
+            "s2": [turn("other project", "s2", at: midnight, output: 500)],
+            "s3": [turn("archived", "s3", at: midnight + 25 * 3600 - 1, input: 5)],
+        ]
+        let period = UsageReports()
+        let detail = UsageReports()
+        let week = period.summary(
+            library: source, turns: rows, range: .week, project: "/work/Alpha", now: today, calendar: zone)
+        for day in week.days {
+            let report = detail.summary(
+                library: source, turns: rows, range: .today, project: "/work/Alpha", now: day.date, calendar: zone)
+            expect(report.totals == day.totals, "date selection matches the chart, including empty days")
+            if day.date.timeIntervalSince1970 == midnight {
+                expect(report.totals.tasks == 3 && report.totals.output == 30, "all 25 hours, same project")
+                expect(report.agents.map(\.id) == ["claude", "codex"], "show both agents on the selected date")
+            }
+        }
+        expect(week.totals.tasks == 4 && week.totals.output == 130, "whole period keeps the next day")
+    }
+
     static func testNumbers() {
         let cases = [
             (0, "0"), (999, "999"), (9_999, "9,999"), (10_000, "1.0万"), (12_399, "1.2万"),
             (99_999_999, "9999.9万"), (100_000_000, "1.0亿"), (1_260_000_000, "12.6亿"),
+            (1_000_000_000_000, "1.0万亿"), (Int.max, "9.2×10¹⁸"),
         ]
         for (value, text) in cases { expect(UsageSummary.short(value) == text, "short \(value)") }
         expect(UsageSummary.exact(12_345_678) == "12,345,678", "exact")
+    }
+
+    static func testTeamUsage() {
+        var first = turn("first", at: 10, input: 6)
+        first.ended = 16
+        first.responseJID = "answer"
+        var answer = turn("answer", at: 17, phase: "error", read: 9)
+        answer.questionSource = first.jid
+        answer.ended = 19
+        var peer = turn("peer", "s2", at: 12, provider: "codex", output: 2)
+        peer.ended = 20
+        var retry = turn("retry", at: 25, phase: "run")
+        let group = TeamUsageSummary([first, answer, retry, peer])
+        expect(group.retries == 1 && group.replies == 1, "clarifications are included but not retries")
+        expect(group.elapsed(at: 29) == 14, "overlap and nested work count once, idle time excluded")
+        expect(group.elapsed(at: 30) == 15, "running interval uses the current tick")
+        retry.phase = "done"
+        expect(TeamUsageSummary([peer, retry]).elapsed(at: 40) == nil, "no inferred end on finished records")
+        expect(TeamUsageSummary.timing(retry, at: 40) == "耗时未记录", "missing timing is explicit")
+        retry.ended = 22
+        expect(TeamUsageSummary([retry]).elapsed(at: 40) == nil, "reversed clocks")
+        retry.ended = 29
+        retry.accepted = 26
+        expect(TeamUsageSummary.timing(retry, at: 40) == "启动前 1 秒   启动后 3 秒", "valid timing")
+        retry.started = .infinity
+        expect(TeamUsageSummary.timing(retry, at: 40) == "耗时未记录", "invalid start")
+        expect(TeamUsageSummary([]).elapsed(at: 40) == nil, "missing group")
+        var totals = UsageTotals()
+        totals.add(answer)
+        expect(UsageMetric.input.display(totals) == "—" && UsageMetric.write.display(totals) == "—", "partial fields")
+        expect(UsageMetric.read.display(totals) == "9", "cache-only usage")
+        totals.add(turn("max", read: .max))
+        expect(UsageMetric.read.display(totals, compact: false).hasPrefix("超过 "), "overflow in exact labels")
+        expect(UsageMetric.read.display(totals).hasPrefix(">"), "overflow in short labels")
+    }
+
+    static func testTokenLimits() {
+        let full = turn("full", input: .max, output: .max, read: .max, write: .max)
+        let exact = summary([full, turn("zero", input: .min)])
+        expect(exact.totals.overflowed.isEmpty, "an exact maximum plus a negative correction stays exact")
+        expect(UsageMetric.input.description(exact.totals) == "输入 9,223,372,036,854,775,807 Token", "exact maximum")
+        let extra = turn("extra", input: 1, read: .max)
+        let mixed = summary([full, extra, turn("empty")])
+        expect(
+            mixed.totals.overflowed == [.input, .read], "overflow flags are independent and survive zero additions")
+        expect(mixed.totals.input == .max && mixed.totals.cacheRead == .max, "saturate both large counters")
+        expect(UsageMetric.read.description(mixed.totals).contains("超过"), "overflow is a lower bound")
+        let capped = summary([full, extra, turn("more", output: 1, write: 1)])
+        expect(capped.totals.overflowed == [.input, .output, .read, .write], "all token sums can overflow")
+        expect(capped.totals.output == .max && capped.totals.cacheWrite == .max, "no wraparound")
+        expect(capped.totals.tasks == 3 && capped.totals.reported == 3, "still count tasks normally")
+        expect(capped.days.last?.totals == capped.totals, "daily overflow")
+        expect(capped.agents.first?.totals == capped.totals, "per-agent overflow")
+        expect(capped.agents.first?.models.first?.totals == capped.totals, "per-model overflow")
+
+        let axis = UsageAxis(days: mixed.days, metric: .input)
+        expect(axis.levels == [0, Double(Int.max / 2), Double(Int.max)], "huge axis uses floating coordinates")
+        expect(axis.label(at: Double(Int.max)) == ">9.2×10¹⁸", "top label preserves overflow")
+        expect(axis.label(at: Double(Int.max / 2)) == "4.6×10¹⁸", "midpoint is not an overflow")
+        let split = summary([full, turn("yesterday", at: at(12, 24), input: 1)])
+        let daily = UsageAxis(days: split.days, metric: .input)
+        expect(split.totals.overflowed == [.input] && !daily.overflowed, "range overflow does not affect daily peak")
+        expect(daily.label(at: Double(Int.max)) == "9.2×10¹⁸", "exact maximum has no overflow marker")
+        expect(UsageAxis(days: split.days, metric: .tasks).levels == [0, 1], "one task per day")
+        let partial = summary([turn("partial", input: 12)])
+        expect(UsageMetric.output.description(partial.totals) == "没有记录到输出用量", "legacy missing or zero field")
+        expect(UsageAxis(days: partial.days, metric: .output).levels == [0], "empty metric has a single zero tick")
     }
 }

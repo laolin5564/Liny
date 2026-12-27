@@ -12,58 +12,103 @@ import hashlib
 import json
 import os
 import re
+from itertools import groupby
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 PREVIEW_LENGTH = 4096
+_FOLDED = "\n…（已折叠剩余输出）"
+_NONSPACE = re.compile(r"\S")
+_CREDENTIAL_FIELD = re.compile(
+    r"(?:authorization|cookie|api[_-]?key|(?:access|auth|refresh)[_-]?token|\btoken|"
+    r"secret(?:[_-]?key)?|password|passwd|密码|口令|密钥|令牌)[\\\"']*\s*[:=：]"
+    r"|\bbearer\s+",
+    re.I,
+)
+
+
+def _diagnostic(value) -> str:
+    """Sanitize a failure before either a private checkpoint or a public event."""
+    from context_journal import HIDDEN, redact
+
+    text = str(value)
+    # Header values can be short, quoted or multiline. Do not guess where the
+    # credential ends. Keep the preceding explanation and the error category.
+    marker = _CREDENTIAL_FIELD.search(text)
+    if marker:
+        text = text[:marker.start()] + HIDDEN
+    return redact(text)
+
+
+def _encoded_image(path: Path, item: dict) -> tuple[str, str]:
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        raise ValueError(f"图片格式不正确，请重新添加 {item['name']}")
+    # Release the original bytes before allocating the ASCII string.
+    data = base64.b64encode(data)
+    return mime, data.decode("ascii")
+
+
+def _attachment_text(path: Path, item: dict) -> str:
+    try:
+        body = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError(
+            f"无法将 {item['name']} 作为文本读取。图片请直接粘贴。"
+        ) from e
+    if "\x00" in body:
+        raise ValueError(
+            "外部二进制文件不能当作文本附件。请把它放入项目或转成图片。"
+        )
+    return body
 
 
 def user_frame(turn: dict) -> dict:
     parts = []
     refs = []
-    root = Path(turn["project"])
+    # Reuse only immutable payloads within this one frame. Keep each occurrence.
+    images = {}
+    files = {}
+    root = None
     for item in turn["attachments"]:
         p = Path(item["path"])
         if item["kind"] == "image":
-            data = p.read_bytes()
-            if data.startswith(b"\x89PNG\r\n\x1a\n"):
-                mime = "image/png"
-            elif data.startswith(b"\xff\xd8\xff"):
-                mime = "image/jpeg"
-            else:
-                raise ValueError(f"图片格式不正确，请重新添加 {item['name']}")
+            if p not in images:
+                images[p] = _encoded_image(p, item)
+            mime, encoded = images[p]
             parts.append(
                 {
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": mime,
-                        "data": base64.b64encode(data).decode("ascii"),
+                        "data": encoded,
                     },
                 }
             )
-        elif item["kind"] == "reference":
-            rel = p.resolve().relative_to(root.resolve())
+            continue
+        if refs:
+            refs.append("\n\n")
+        if item["kind"] == "reference":
+            if root is None:
+                root = Path(turn["project"]).resolve()
+            rel = p.resolve().relative_to(root)
             if not (Path(turn["_base"]) / rel).exists():
                 raise ValueError(f"{rel} 不在这次项目快照中，请检查路径和忽略规则。")
             refs.append(f"项目中的文件或文件夹：{rel}")
         elif item["kind"] == "file":
-            try:
-                body = p.read_text(encoding="utf-8-sig")
-            except UnicodeDecodeError as e:
-                raise ValueError(
-                    f"无法将 {item['name']} 作为文本读取。图片请直接粘贴。"
-                ) from e
-            if "\x00" in body:
-                raise ValueError(
-                    "外部二进制文件不能当作文本附件。请把它放入项目或转成图片。"
-                )
-            refs.append(f"附上的文本文件 {item['name']}\n{body}\n（文件结束）")
+            if p not in files:
+                files[p] = _attachment_text(p, item)
+            refs.extend((f"附上的文本文件 {item['name']}\n", files[p], "\n（文件结束）"))
         else:
             raise ValueError("无法识别的附件类型")
     if refs:
-        parts.append({"type": "text", "text": "\n\n".join(refs)})
+        parts.append({"type": "text", "text": "".join(refs)})
     parts.append(
         {"type": "text", "text": turn["prompt"].strip() or "请查看我附上的内容。"}
     )
@@ -82,7 +127,21 @@ def block(key, kind, body="", name="", state="ok", detail=""):
 
 
 def clip(text: str, length=PREVIEW_LENGTH) -> str:
-    return text if len(text) <= length else text[:length] + "\n…（已折叠剩余输出）"
+    return text if len(text) <= length else text[:length] + _FOLDED
+
+
+def _output_preview(raw: str) -> str:
+    """Equivalent to clip(raw.strip()) without copying a long output to trim it."""
+    if len(raw) <= PREVIEW_LENGTH:
+        return raw.strip()
+    first = _NONSPACE.search(raw)
+    if first is None:
+        return ""
+    start = first.start()
+    end = start + PREVIEW_LENGTH
+    if _NONSPACE.search(raw, end):
+        return raw[start:end] + _FOLDED
+    return raw[start:end].rstrip()
 
 
 def _save_output(stage: Path, text: str) -> str | None:
@@ -201,7 +260,25 @@ def _normal_block(t, b, index, complete, stage):
     elif kind in {"tool_result", "web_search_tool_result", "web_fetch_tool_result"}:
         for item in reversed(t["blocks"]):
             if item["kind"] == "tool" and item["id"] == b.get("tool_use_id"):
-                item["state"] = "error" if b.get("is_error") else "ok"
+                content = b.get("content")
+                web_error = (
+                    kind in {"web_search_tool_result", "web_fetch_tool_result"}
+                    and isinstance(content, dict)
+                    and content.get("type") == kind + "_error"
+                )
+                failed = web_error or b.get("is_error")
+                item["state"] = "error" if failed else "ok"
+                # A corrected result can hide its output (e.g. a successful Write).
+                # Do not keep an earlier failure's preview or full-output link.
+                item["detail"] = ""
+                item.pop("outputID", None)
+                if web_error:
+                    label = "网页搜索失败" if kind == "web_search_tool_result" else "网页读取失败"
+                    code = content.get("error_code")
+                    if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,80}", code):
+                        label += f"（{code}）"
+                    item["detail"] = label
+                    break
                 if item["name"] in {
                     "Bash",
                     "mcp__liny__macbook_exec",
@@ -210,12 +287,15 @@ def _normal_block(t, b, index, complete, stage):
                     "Read",
                     "WebSearch",
                     "WebFetch",
-                } or b.get("is_error") or ((t.get("provider") == "deepseek" or t.get("_customAPI")) and b.get("outputID")):
-                    raw = strings(b.get("content"))
-                    detail = raw.strip()
-                    item["detail"] = clip(detail)
-                    item.pop("outputID", None)
+                } or failed or ((t.get("provider") == "deepseek" or t.get("_customAPI")) and b.get("outputID")):
+                    raw = strings(content)
                     saved = b.get("outputID")
+                    if failed:
+                        clean = _diagnostic(raw)
+                        if clean != raw:
+                            # The provider's original output could still contain the secret.
+                            raw, saved = clean, None
+                    item["detail"] = _output_preview(raw)
                     if (
                         (t.get("provider") == "deepseek" or t.get("_customAPI")) and stage is not None
                         and isinstance(saved, str) and re.fullmatch(r"[0-9a-f]{32}", saved)
@@ -228,20 +308,72 @@ def _normal_block(t, b, index, complete, stage):
                         key = _save_output(stage, raw)
                         if key:
                             item["outputID"] = key
-                        elif len(detail) > PREVIEW_LENGTH:
+                        elif len(item["detail"]) > PREVIEW_LENGTH:
                             item["detail"] = (
-                                detail[:PREVIEW_LENGTH] + "\n…（剩余输出未保存）"
+                                item["detail"][:PREVIEW_LENGTH] + "\n…（剩余输出未保存）"
                             )
                 break
+
+
+def _delta_key(frame):
+    if not isinstance(frame, dict) or frame.get("type") != "stream_event":
+        return None
+    event = frame.get("event")
+    if not isinstance(event, dict) or event.get("type") != "content_block_delta":
+        return None
+    delta = event.get("delta")
+    if not isinstance(delta, dict):
+        return None
+    if delta.get("type") == "text_delta":
+        field = "text"
+    elif delta.get("type") == "input_json_delta":
+        field = "partial_json"
+    else:
+        return None
+    if isinstance(delta.get(field), str):
+        return str(event.get("index", 0)), field
+    return None
+
+
+def coalesce_deltas(batch: list[dict]):
+    """Join adjacent appends only within one already received poll checkpoint."""
+    if len(batch) < 2:
+        yield from batch
+        return
+    for key, group in groupby(batch, _delta_key):
+        if key is None:
+            yield from group
+            continue
+        first = next(group)
+        event = first["event"]
+        field = key[1]
+        parts = [event["delta"][field]]
+        for frame in group:
+            parts.append(frame["event"]["delta"][field])
+        if len(parts) == 1:
+            yield first
+        else:
+            delta = {**event["delta"], field: "".join(parts)}
+            yield {**first, "event": {**event, "delta": delta}}
+
+
+def _count(value) -> int:
+    """Optional counters must not discard a valid final answer or error."""
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return count if 0 <= count < 2**63 else 0
 
 
 def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
     """Mutate a turn to reflect exactly one complete frame, never an event fragment."""
     kind = frame.get("type")
     if kind == "consult" and t.get("provider") == "deepseek":
+        answer = frame.get("answer", "")
         put(t, block(
             frame["id"], "consult", frame["question"], frame.get("model", ""),
-            frame["state"], frame.get("answer", ""),
+            frame["state"], _diagnostic(answer) if frame["state"] == "error" else answer,
         ))
     elif kind == "steer_ack":
         for b in t["blocks"]:
@@ -331,6 +463,8 @@ def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
             and message.get("model") != "<synthetic>"
         ):
             t["liveModel"] = str(message["model"])
+        if frame.get("error"):
+            t["_remoteError"] = _diagnostic(frame["error"])
         content = message.get("content")
         if not isinstance(content, list):
             return
@@ -346,13 +480,15 @@ def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
                 continue
             if b.get("type") == "text":
                 body = b.get("text") or ""
+                shown = _diagnostic(body) if frame.get("error") else body
+                normalized = body.strip()
                 visible = [
                     x
                     for x in t["blocks"]
                     if x["kind"] == "text" and x["id"].startswith(t["_mid"] + "/")
                 ]
                 existing = next(
-                    (x for x in visible if x["body"].strip() == body.strip()), None
+                    (x for x in visible if x["body"].strip() == normalized), None
                 )
                 if not existing:
                     existing = next(
@@ -366,32 +502,33 @@ def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
                         None,
                     )
                 if existing:
-                    existing["body"] = body
+                    existing["body"] = shown
                     continue
                 # Completed messages without partials must be rendered too.
-                if not body.strip():
+                if not normalized:
                     continue
                 put(
                     t,
                     block(
                         str(frame.get("uuid") or (t["_mid"] + "-final")) + "/" + str(i),
                         "text",
-                        body,
+                        shown,
                     ),
                 )
             else:
                 _normal_block(t, b, i, True, stage)
-        if frame.get("error"):
-            t["_remoteError"] = str(frame["error"])
     elif kind == "result":
         t["_result"] = True
         if not frame.get("queued_turn_count"):
             t["_inputClosed"] = True
         t["native"] = str(frame.get("session_id") or t["native"])
-        if frame.get("is_error") or frame.get("subtype", "success") != "success":
+        failed = frame.get("is_error") or frame.get("subtype", "success") != "success"
+        if failed:
             errors = frame.get("errors") or []
+            if not isinstance(errors, list):
+                errors = [errors]
             t["_remoteError"] = clip(
-                str(
+                _diagnostic(
                     frame.get("result")
                     or "; ".join(str(x) for x in errors)
                     or t.get("_remoteError")
@@ -410,14 +547,16 @@ def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
                 if answer != previous:
                     key = "answer" if not any(b["id"] == "answer" for b in t["blocks"]) else f"answer-{len(t['blocks'])}"
                     put(t, block(key, "text", answer))
-        usage = frame.get("usage") or {}
-        t["inputTokens"] = int(usage.get("input_tokens") or 0)
-        t["outputTokens"] = int(usage.get("output_tokens") or 0)
-        t["cachedTokens"] = int(usage.get("cache_read_input_tokens") or 0)
-        t["writeTokens"] = int(usage.get("cache_creation_input_tokens") or 0)
-        t["duration"] = int(frame.get("duration_ms") or 0)
-        t["steps"] = int(frame.get("num_turns") or 0)
-        if t["native"] and not frame.get("is_error"):
+        usage = frame.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        t["inputTokens"] = _count(usage.get("input_tokens"))
+        t["outputTokens"] = _count(usage.get("output_tokens"))
+        t["cachedTokens"] = _count(usage.get("cache_read_input_tokens"))
+        t["writeTokens"] = _count(usage.get("cache_creation_input_tokens"))
+        t["duration"] = _count(frame.get("duration_ms"))
+        t["steps"] = _count(frame.get("num_turns"))
+        if t["native"] and not failed:
             t["_initialized"] = True
 
 
@@ -463,4 +602,5 @@ def reason(code, raw=""):
     if "no conversation found" in raw.lower():
         return "Claude Code 的原会话记录已失效。请从这条消息开始新对话。"
     msg = errors.get(code, "Claude Code 执行失败（" + code + "）")
-    return msg + (" " + raw if raw and raw != code else "")
+    # Resumed jobs may have an unsanitized diagnostic from an older version.
+    return _diagnostic(msg + (" " + raw if raw and raw != code else ""))

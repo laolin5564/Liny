@@ -236,6 +236,14 @@ class TeamFlowTests(unittest.TestCase):
         self.assertFalse(self.mini.cancellations or self.local.cancellations)
         self.assertEqual(self.local.attempts, [queued])
 
+    def test_relay_receives_images_once_even_when_the_recipient_asks_a_question(self):
+        image, document = dict(id=uid(), kind="image"), dict(id=uid(), kind="file")
+        source = dict(blocks=[dict(kind="steer", state="sent", attachments=[image, document])])
+        turn = dict(attachments=[])
+        self.assertEqual(engine.team_flow.attachments_for(turn, [source]), [image, document])
+        reply = dict(attachments=[document], questionSource=uid())
+        self.assertEqual(engine.team_flow.attachments_for(reply, [source]), [document])
+
     def test_only_acknowledged_guidance_and_its_attachments_reach_the_next_member(self):
         source = self.member("codex", flow="relay")
         accepted, rejected = uid(), uid()
@@ -330,6 +338,26 @@ class TeamFlowTests(unittest.TestCase):
         self.client.idle()
         self.assertFalse(self.mini.attempts)
 
+    def test_interrupted_preview_stays_available_but_is_not_a_completed_delivery(self):
+        author = self.send(self.member("codex", flow="review"), answer="仅完成一半")
+        self.client.idle()
+        source = self.client.turns[author]
+        source.update(
+            interrupted=True, merge="preview", error="请求中断",
+            files=[dict(path="partial.bin", binary=True, kind="added", plus=0, minus=0)],
+        )
+        self.client.save(source)
+        self.client.stop()
+        self.start()
+        self.client.restore()
+        reviewer = self.send(self.member("claude", author, flow="review"))
+        self.client.idle()
+        self.assertEqual(self.phase(reviewer), "error")
+        self.assertFalse(self.mini.attempts)
+        self.assertEqual(self.phase(author), "done")
+        self.assertEqual(self.client.turns[author]["files"], source["files"])
+        self.assertEqual(self.local.attempts, [author])
+
     def test_review_fans_out_after_producer_and_joins_independent_results(self):
         author = self.member("codex", flow="review", mode="edit", auto=False)
         self.local.edits[author["jid"]]["one.txt"] = b"change-not-in-project\n"
@@ -411,6 +439,104 @@ class TeamFlowTests(unittest.TestCase):
             with self.subTest(deps=deps), self.assertRaises(ValueError):
                 self.client.command(self.member("claude", *deps, flow="relay"))
         self.assertFalse(self.mini.attempts)
+
+    def test_only_unprepared_members_can_follow_a_later_clarification(self):
+        for flow in ("review", "relay"):
+            with self.subTest(flow=flow):
+                author = self.member("codex", flow=flow)
+                reply = dict(author, jid=uid(), questionSource=author["jid"])
+                author["responseJID"] = reply["jid"]
+                reader = self.member("agy", author["jid"], flow=flow)
+                lead = self.member("claude", author["jid"], reader["jid"], flow=flow)
+                turns = {row["jid"]: row for row in (author, reply, reader)}
+                self.assertEqual(engine.team_flow.sources_for(lead, turns), [reply, reader])
+
+                # The reader already received the old version before the answer.
+                reader["_teamBrief"] = "原始交接"
+                with self.assertRaises(ValueError):
+                    engine.team_flow.sources_for(lead, turns)
+                self.assertEqual(reader["teamInputs"], [author["jid"]])
+
+                updated = self.member("agy", reply["jid"], flow=flow, sid=reader["sid"])
+                turns[updated["jid"]] = dict(updated, _teamBrief="更新后的交接")
+                lead["teamInputs"] = [reply["jid"], updated["jid"]]
+                self.assertEqual(
+                    engine.team_flow.sources_for(lead, turns), [reply, turns[updated["jid"]]]
+                )
+
+    def test_five_member_review_resumes_after_author_quota_exhaustion(self):
+        author = self.member("codex", flow="review", mode="edit", auto=False)
+        partial = dict(type="assistant", message=dict(
+            id="draft", content=[dict(type="text", text="无效的半截初稿")]
+        ))
+        quota = dict(type="result", is_error=True, result="模拟执行者额度耗尽")
+        self.local.frames[author["jid"]].append(
+            ("interrupted", 200, [init(author["sid"]), partial, quota])
+        )
+        failed = self.send(author, hold=True)
+        self.client.event(failed, "run")
+        readers = [self.member(p, failed, flow="review") for p in ("claude", "agy", "grok")]
+        blocked = [self.send(r) for r in readers]
+        lead = self.member("codex", failed, *blocked, flow="review")
+        old = self.send(lead)
+        for jid in [*blocked, old]:
+            self.waiting(jid)
+        del self.local.hold_from[failed]
+        self.client.idle()
+        self.assertEqual(self.phase(failed), "error")
+        self.assertIn("额度耗尽", self.client.turns[failed]["error"])
+        self.assertTrue(any(b["body"] == "无效的半截初稿" for b in self.client.turns[failed]["blocks"]))
+        for jid in [*blocked, old]:
+            self.assertIn(self.phase(jid), {"error", "cancelled"})
+            self.assertNotIn("_teamBrief", self.client.turns[jid])
+
+        retry = dict(author, jid=uid())
+        self.local.edits[retry["jid"]]["one.txt"] = b"new-candidate\n"
+        current = self.send(retry, answer="补交候选甲")
+        self.client.idle()
+        self.assertEqual(self.phase(current), "done")
+        self.assertEqual(self.local.attempts, [failed, current])
+        self.assertFalse(self.mini.attempts)
+        with self.assertRaises(ValueError):
+            self.client.command(dict(lead, jid=uid(), teamInputs=[current, *blocked]))
+
+        # Only the previously blocked steps receive new IDs. Hold the first
+        # reviewer across a restart so completion order differs from input order.
+        reviews = [dict(r, jid=uid(), teamInputs=[current]) for r in readers]
+        answers = ["独立复核甲", "独立复核乙", "独立复核丙"]
+        ids = [self.send(r, answer=a, hold=i == 0) for i, (r, a) in enumerate(zip(reviews, answers))]
+        self.client.event(ids[0], "run")
+        for jid in ids[1:]:
+            self.client.event(jid, "done")
+        summary = dict(lead, jid=uid(), teamInputs=[current, *ids])
+        final = self.send(summary, answer="完整汇总")
+        self.waiting(final)
+        self.client.stop()
+        self.start()
+        self.client.restore()
+        for msg in [retry, *reviews, summary]:
+            self.client.command(msg)
+        self.waiting(final)
+        del self.mini.hold_from[ids[0]]
+        self.client.idle()
+
+        self.assertEqual(self.mini.attempts, [ids[0]])
+        self.assertCountEqual(self.local.attempts, [failed, current, *ids[1:], final])
+        for jid in [*ids, final]:
+            row = self.client.turns[jid]
+            self.assertEqual(row["phase"], "done", row["error"])
+            self.assertEqual(row["teamInputs"], [current, *ids] if jid == final else [current])
+            self.assertEqual(row["teamMissing"], [])
+            body = self.text(jid)
+            self.assertEqual(body.count("补交候选甲"), 1)
+            self.assertEqual(body.count("+new-candidate"), 1)
+            self.assertNotIn("无效的半截初稿", body)
+            for answer in answers:
+                self.assertEqual(body.count(answer), 1 if jid == final else 0)
+        positions = [self.text(final).index(a) for a in answers]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(self.client.turns[old]["teamInputs"], [failed, *blocked])
+        self.assertEqual((self.project / "one.txt").read_text(), "original\n")
 
 
 if __name__ == "__main__":

@@ -34,19 +34,24 @@ private func pendingChanges(_ status: String) -> Bool {
     ["待合并", "撤回未完成"].contains(status) || status.contains("冲突") || status.contains("待处理")
 }
 
+extension Turn {
+    var hasLegacyReview: Bool {
+        !running && !status.isEmpty && status != "已完成" && (localOp ?? "").isEmpty && pendingChanges(status)
+    }
+}
+
 extension Conversation {
     var earlierReview: (id: String, reason: String)? {
         if let reason = session.attentionReason {
-            guard !reason.isEmpty, let id = session.attentionID, turns.dropLast().contains(where: { $0.id == id })
-            else { return nil }
+            guard !reason.isEmpty, let id = session.attentionID, let index = timeline.position(of: id),
+                index < timeline.count - 1 else { return nil }
             return (id, reason)
         }
         // A legacy Mac sends the individual statuses once the user opens the thread.
         // Never fetch other conversations in the background to discover these.
-        let older = turns.dropLast().last {
-            !$0.running && ($0.localOp ?? "").isEmpty && pendingChanges($0.status)
-        }
-        return older.map { ($0.id, $0.status) }
+        guard let index = timeline.legacyReview else { return nil }
+        let turn = timeline[index]
+        return (turn.id, turn.status)
     }
 }
 

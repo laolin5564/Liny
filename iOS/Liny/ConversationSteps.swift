@@ -1,9 +1,17 @@
 import SwiftUI
 
 extension PhoneStore {
-    func appendDraft(_ text: String, sid: String) {
+    func appendDraft(_ text: String, sid: String, reviewTarget: Target? = nil) {
         let previous = replyDrafts[sid] ?? ""
-        replyDrafts[sid] = previous.isEmpty ? text : previous + "\n\n" + text
+        // Only seed an untouched draft. Its saved target survives a poll or a relaunch.
+        if let reviewTarget, previous.isEmpty, draftRevision(.reply(sid)) == nil, optionsForReply(sid) == nil,
+            let session = conversation?.session, session.id == sid
+        {
+            replyOptions[sid] = ReplyOptions(target: reviewTarget, auto: reviewTarget.auto ?? session.auto)
+        }
+        let appended = previous.isEmpty ? text : previous + "\n\n" + text
+        replyDrafts[sid] = appended
+        replySelections[sid] = NSRange(location: appended.utf16.count, length: 0)
     }
 }
 
@@ -16,13 +24,13 @@ struct SteeringNote: View {
             Text(verbatim: step.body).textSelection(.enabled)
                 .padding(.horizontal, 13).padding(.vertical, 9)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
-            HStack {
+            VStack(alignment: .trailing, spacing: 4) {
                 switch step.state {
                 case "sent":
                     Label("已引导", systemImage: "checkmark").accessibilityIdentifier("steer.sent")
-                case "error":
+                case "error", "failed":
                     Label(step.detail?.nonempty ?? "未能送达引导", systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.red).textSelection(.enabled)
                     RestorePrompt(sid: sid, text: step.body)
                 default: Label("正在引导", systemImage: "clock")
                 }
@@ -67,7 +75,8 @@ struct GuestReply: View {
 
     // Two members can share a platform and a model. Use the same numbers everywhere.
     private var crewLabels: [String: String] {
-        store.catalog?.crewLabels(turn.steps?.filter { $0.kind == "subagent" } ?? []) ?? [:]
+        guard step.kind == "subagent" else { return [:] }
+        return store.catalog?.crewLabels(turn.steps?.filter { $0.kind == "subagent" } ?? []) ?? [:]
     }
 
     private func label(for member: String, in labels: [String: String]) -> String {
@@ -87,10 +96,19 @@ struct GuestReply: View {
             }
             .font(.footnote).accessibilityIdentifier("guest.merge." + step.id)
         }
-        if let detail = step.checkDetail?.nonempty, expanded || step.checkState != "none" {
-            Label(detail, systemImage: step.checkState == "passed" ? "checkmark.circle" : "list.clipboard")
+        let issue: String? =
+            switch step.checkState {
+            case "failed": "联合验收未通过"
+            case "error": "未能执行联合验收"
+            case "interrupted": "联合验收中断"
+            default: nil
+            }
+        if let detail = step.checkDetail?.nonempty ?? issue, expanded || step.checkState != "none" {
+            let symbol = step.checkState == "passed" ? "checkmark.circle" : "list.clipboard"
+            Label(detail, systemImage: issue == nil ? symbol : "exclamationmark.triangle")
                 .font(.footnote)
-                .foregroundStyle(["error", "failed", "interrupted"].contains(step.checkState ?? "") ? Color.orange : Color.secondary)
+                .foregroundStyle(issue == nil ? Color.secondary : Color.orange)
+                .lineLimit(expanded ? nil : 2).textSelection(.enabled)
                 .accessibilityIdentifier("guest.check." + step.id)
         }
         if let warning = step.scopeWarning?.nonempty {
@@ -112,35 +130,58 @@ struct GuestReply: View {
         }
     }
 
+    private func heading(_ title: String, status: String, failed: Bool) -> some View {
+        let identity = Text(verbatim: title).fontWeight(.medium).foregroundStyle(.primary)
+        let model = step.name == name ? nil : step.name?.nonempty
+        let state = Text(status).foregroundStyle(failed ? Color.red : Color.secondary)
+        return HStack(spacing: 7) {
+            AgentIcon(provider: provider, model: step.name ?? "")
+            // Keep member numbers and the outcome legible when a long model name competes for space.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) {
+                    identity
+                    if let model {
+                        Text(verbatim: model).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    state
+                }.lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline) {
+                        identity.truncationMode(.middle)
+                        Spacer(minLength: 0)
+                        state.layoutPriority(1)
+                    }
+                    if let model {
+                        Text(verbatim: model).font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(expanded ? nil : 1).truncationMode(.middle)
+                    }
+                }.padding(.vertical, 5)
+            }
+            Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption.bold())
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+    }
+
     var body: some View {
         let labels = crewLabels
         let known = store.catalog?.providers.contains { $0.id == provider } == true
         let title = known ? labels[step.id] ?? name : name
-        let status = step.executionLabel
-        let failed = step.executionState == "error"
+        let failed = ["error", "failed"].contains(step.executionState ?? "")
+        let status = failed ? "未完成" : step.executionLabel
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 4) {
                 Button {
                     expanded.toggle()
                 } label: {
-                    HStack(spacing: 7) {
-                        AgentIcon(provider: provider, model: step.name ?? "")
-                        Text(title).fontWeight(.medium).foregroundStyle(.primary)
-                        if let model = step.name?.nonempty, model != name {
-                            Text(model).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
-                        }
-                        Spacer(minLength: 0)
-                        Text(status).foregroundStyle(failed ? Color.red : Color.secondary)
-                            .layoutPriority(1)
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption.bold())
-                    }
-                    .font(.subheadline).lineLimit(1)
-                    .frame(minHeight: 40).contentShape(Rectangle())
+                    heading(title, status: status, failed: failed)
                 }
-                .accessibilityHint(expanded ? "收起" : "查看分工和原回复")
+                .accessibilityHint(expanded ? "收起" : (failed ? "查看分工和失败详情" : "查看分工和原回复"))
                 .accessibilityIdentifier("guest.expand." + step.id)
                 if step.canStop == true {
                     Button {
+                        guard !stopping else { return }
                         stopping = true
                         error = ""
                         Task {
@@ -150,8 +191,13 @@ struct GuestReply: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "stop.circle").font(.title3).foregroundStyle(.red)
-                            .frame(width: 42, height: 44)
+                        Group {
+                            if stopping {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "stop.circle").font(.title3).foregroundStyle(.red)
+                            }
+                        }.frame(width: 44, height: 44)
                     }
                     .disabled(stopping)
                     .accessibilityLabel("停止 \(title) 的子任务")
@@ -166,20 +212,24 @@ struct GuestReply: View {
                     .textSelection(.enabled)
             }
             crewDetails(labels)
-            if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(.red) }
+            if !error.isEmpty && step.canStop == true {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+            }
             MemberActions(step: step, turn: turn, sid: sid, name: title)
             if let response = step.response?.nonempty {
                 if expanded {
                     Divider()
                     HStack {
-                        Text(failed ? "详情" : "原回复").foregroundStyle(.secondary)
+                        Text(failed ? "失败详情" : "原回复").foregroundStyle(.secondary)
                         Spacer()
-                        CopyButton(value: response, title: "复制原回复")
+                        CopyButton(value: response, title: failed ? "复制失败详情" : "复制原回复")
                         ReplyMenu(text: response, sid: sid)
                     }.font(.footnote)
                     AnswerText(text: response).equatable()
                 } else if failed {
                     Text(verbatim: response).font(.footnote).foregroundStyle(.red).lineLimit(3).truncationMode(.head)
+                        .accessibilityIdentifier("guest.failure." + step.id)
                 }
             }
         }

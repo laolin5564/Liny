@@ -74,10 +74,12 @@ import Foundation
         precondition(ws.historyImport == nil && ws.discoveryOpen && ws.library.sessions.count == 3)
         precondition(ws.current?.id == sid && ws.draft.text == "新草稿")
         precondition(ws.historyCopy(a, in: other.path) != sid)
+        ws.findOpen = true
         ws.beginHistory([c], into: nil)
         let third = HistoryOrigin(source: "claude", native: c.native, count: 1, partial: false, hasAssistant: false)
         ws.receive(Event(kind: "importHistory", ticket: ws.historyImport!.ticket, imported: third))
         precondition(ws.current?.imported == third && ws.currentProject?.path == Identity.chat.path)
+        precondition(!ws.findOpen, "The old find panel must not cover the newly selected draft")
         precondition(ws.options.mode == .ask && ws.options.agent == "claude")
         precondition(ws.save())
         let saved = try Data(contentsOf: Identity.libraryURL)
@@ -87,8 +89,35 @@ import Foundation
         precondition(library.pending.isEmpty && ws.turns.isEmpty)
         let legacy = try JSONDecoder().decode(Conversation.self, from: JSONEncoder().encode(Conversation(pid: "demo")))
         precondition(legacy.imported == nil)
+        try checkPartialHistory(root: root)
         print(
             "History import passed · project choice, partial failures, deduplication, transcript, draft, resume source and recovery"
         )
+    }
+}
+
+extension HistoryImportTests {
+    // partial describes the model's context. All public rows must reach the transcript.
+    private static func checkPartialHistory(root: URL) throws {
+        let answer = String(repeating: "甲", count: 32768) + "中段蓝鲸🦋" + String(repeating: "乙", count: 32768)
+        let expected = [
+            ImportedMessage(role: .user, text: "早期问题🌙"), ImportedMessage(role: .assistant, text: answer),
+            ImportedMessage(role: .user, text: "再来"), ImportedMessage(role: .user, text: "再来"),
+            ImportedMessage(role: .assistant, text: "最新答复"),
+        ]
+        for source in ["claude", "codex", "agy"] {
+            let sid = Identity.new()
+            let origin = HistoryOrigin(
+                source: source, native: UUID().uuidString.lowercased(), count: expected.count,
+                partial: true, hasAssistant: true)
+            let snapshot: [String: Any] = [
+                "source": source, "native": origin.native,
+                "messages": expected.map { ["role": $0.role.rawValue, "text": $0.text] },
+            ]
+            let data = try JSONSerialization.data(withJSONObject: snapshot)
+            try data.write(to: root.appendingPathComponent("Imported").appendingPathComponent(sid + ".json"))
+            let loaded = try ImportedTranscript.read(root: root, sid: sid, origin: origin)
+            precondition(loaded == expected, "导入的历史消息不完整或顺序不符")
+        }
     }
 }

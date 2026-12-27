@@ -14,6 +14,10 @@ if [[ "$(basename "$sourceApp")" != "Liny.app" || ! -d "$sourceApp/Contents" ]];
 fi
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$sourceApp/Contents/Info.plist")" == "cn.laolin.minicode" ]]
 python3 -B "$signer" verify "$sourceApp" ${flags[@]+"${flags[@]}"}
+stamp="$sourceApp/Contents/Resources/Source.sha256"
+if [[ "$mode" == release && -f "$stamp" ]]; then
+  python3 -B "$(dirname "$signer")/release_source.py" verify "$stamp" "$(dirname "$signer")/.."
+fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/minicode-zip.XXXXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "$sourceApp" "$tmp/Liny.zip"

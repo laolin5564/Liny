@@ -153,17 +153,56 @@ def extract(turn: dict) -> list[dict]:
     return records(jid, _trailer(text.splitlines(), allow_plain=True))
 
 
-def records(jid, rows):
+def _grouped(rows):
+    """Use the same first-seen question and option order on screen and in replies."""
     unique = {}
-    for _, (question, choices) in rows:
-        unique.setdefault(question, []).extend(choices)
+    for index, (question, choices) in rows:
+        positions, options = unique.setdefault(question, ([], {}))
+        positions.append(index)
+        options.update(dict.fromkeys(choices))
+    return unique
+
+
+def records(jid, rows):
     results = []
-    for question, choices in unique.items():
-        options = list(dict.fromkeys(choices))
+    for question, (_, choices) in _grouped(rows).items():
+        options = list(choices)
         identity = json.dumps([jid, question, options], separators=(",", ":")).encode()
         key = hashlib.sha256(identity).hexdigest()[:32]
         results.append({"id": key, "question": question, "options": options})
     return results
+
+
+def _display_lines(lines):
+    grouped = _grouped(_trailer(lines))
+    for question, (positions, options) in grouped.items():
+        index = positions[0]
+        raw = lines[index]
+        ending = raw[len(raw.rstrip("\r\n")) :]
+        lines[index] = (ending or "\n").join(
+            [question, *("• " + item for item in options)]
+        ) + ending
+        for duplicate in positions[1:]:
+            lines[duplicate] = ""
+    return bool(grouped)
+
+
+def display_blocks(blocks):
+    """Render the public trailer once, retaining block boundaries and earlier examples."""
+    visible = public_blocks(blocks)
+    if not any("LINY_QUESTION" in block["body"] for block in visible):
+        return False
+    lines, ends = [], []
+    for block in visible:
+        lines.extend(block["body"].splitlines(keepends=True))
+        ends.append(len(lines))
+    if not _display_lines(lines):
+        return False
+    offset = 0
+    for block, end in zip(visible, ends):
+        block["body"] = "".join(lines[offset:end])
+        offset = end
+    return True
 
 
 def display_text(body: str) -> str:
@@ -172,12 +211,7 @@ def display_text(body: str) -> str:
     if "LINY_QUESTION" not in body:
         return body
     lines = body.splitlines(keepends=True)
-    for index, (question, options) in _trailer(lines):
-        raw = lines[index]
-        ending = raw[len(raw.rstrip("\r\n")) :]
-        lines[index] = (ending or "\n").join(
-            [question, *("• " + item for item in options)]
-        ) + ending
+    _display_lines(lines)
     return "".join(lines)
 
 

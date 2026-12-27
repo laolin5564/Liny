@@ -54,13 +54,15 @@ struct CheckCommandField: View {
 struct CompetitionView: View {
     @EnvironmentObject private var ws: Workspace
     @Environment(\.dismiss) private var dismiss
-    let group: String
+    let group: GroupSelection
     let members: [GroupMember]
     @State private var selected: String?
     @State private var command: String
     @State private var showingUsage = false
+    @State private var showAnswer = false
+    @State private var revealSuggestion = false
 
-    init(group: String, members: [GroupMember]) {
+    init(group: GroupSelection, members: [GroupMember]) {
         self.group = group
         self.members = members
         let latest = Set(members.compactMap { $0.turn?.verifications?.last?.command })
@@ -74,7 +76,10 @@ struct CompetitionView: View {
         let suggested = members.first { $0.id == comparison.recommendedID }
         let focus = members.first { $0.sid == selected } ?? suggested ?? members.first
         let size = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1180, height: 800)
-        VStack(alignment: .leading, spacing: 11) {
+        let width = min(size.width - 64, 930)
+        let height = min(size.height - 70, 662)
+        let listHeight = min(CGFloat(members.count) * 66, max(62, height - 464))
+        VStack(alignment: .leading, spacing: height < 620 ? 7 : 10) {
             header(turns, comparison: comparison)
             if let prompt = turns.first?.prompt, !prompt.isEmpty {
                 Text(verbatim: prompt).font(.system(size: 13)).lineLimit(1)
@@ -82,13 +87,17 @@ struct CompetitionView: View {
             }
             HStack(spacing: 7) {
                 if let suggested {
-                    Label("建议先看 " + (suggested.stage ?? suggested.name), systemImage: "checkmark.seal")
-                        .fontWeight(.semibold).foregroundStyle(Ink.green)
+                    Button {
+                        if selected == suggested.sid { revealSuggestion.toggle() } else { selected = suggested.sid }
+                    } label: {
+                        Label("建议先看 " + (suggested.stage ?? suggested.name), systemImage: "checkmark.seal")
+                            .fontWeight(.semibold).foregroundStyle(Ink.green)
+                    }.buttonStyle(.plain).fixedSize().help("定位到" + suggested.label)
                 }
                 Text(comparison.explanation).foregroundStyle(Ink.muted)
             }.font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 12) {
-                CheckCommandField(command: $command, project: turns.first?.project ?? ws.currentProject?.path)
+                CheckCommandField(command: $command, project: ws.project(group.pid)?.path)
                 let requests = turns.compactMap { $0.verifyRequest(command: command) }
                 Button("统一验收（\(requests.count)）") { ws.sendCheckRequests(requests) }
                     .buttonStyle(SoftStyle()).disabled(requests.isEmpty).opacity(requests.isEmpty ? 0.5 : 1)
@@ -96,20 +105,33 @@ struct CompetitionView: View {
                     .accessibilityIdentifier("competition.verifyAll")
             }
             DividerLine()
-            ScrollView {
-                VStack(spacing: 4) {
-                    ForEach(members) { member in
-                        CompetitionRow(member: member, chosen: member.sid == focus?.sid) { selected = member.sid }
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(members, id: \.sid) { member in
+                            CompetitionRow(member: member, chosen: member.sid == focus?.sid, compact: width < 800) {
+                                selected = member.sid
+                            }
+                        }
                     }
                 }
-            }.frame(height: min(CGFloat(members.count) * 66, size.height < 760 ? 140 : 198))
+                .onChange(of: focus?.sid, initial: true) { _, sid in
+                    guard let sid else { return }
+                    // A new verification can change the recommendation while someone reads a result.
+                    selected = sid
+                    reader.scrollTo(sid)
+                }
+                .onChange(of: revealSuggestion) { _, _ in
+                    if let suggested { reader.scrollTo(suggested.sid) }
+                }
+            }.frame(height: listHeight)
             DividerLine()
             if let focus {
                 candidateDetails(focus).id(focus.id)
             }
             Spacer(minLength: 0)
         }.padding(20)
-            .frame(width: min(size.width - 64, 930), height: min(size.height - 70, 662))
+            .frame(width: width, height: height)
             .background(Ink.canvas).tint(Ink.accent)
     }
 
@@ -123,43 +145,62 @@ struct CompetitionView: View {
             Button("用量与耗时") { showingUsage.toggle() }
                 .buttonStyle(SoftStyle()).disabled(turns.isEmpty)
                 .popover(isPresented: $showingUsage) { TeamUsageDetails(attempts: ws.teamAttempts(group)) }
-            Menu("手动交接…") { TransferTargets(turns: finished) }
+            Menu("手动交接…") { TransferTargets(turns: finished, group: group) }
                 .disabled(finished.isEmpty || ws.enabledIDs.isEmpty).fixedSize()
             Button("完成") { dismiss() }.buttonStyle(SoftStyle()).keyboardShortcut(.cancelAction)
         }
     }
 
     @ViewBuilder private func candidateDetails(_ member: GroupMember) -> some View {
+        let hasChecks = member.turn?.verifications?.isEmpty == false
         HStack(spacing: 9) {
-            Text(member.label).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+            Text(member.label).font(.system(size: 14, weight: .semibold)).lineLimit(1).help(member.label)
             if let assignment = member.assignment, !assignment.isEmpty {
-                Text(assignment).lineLimit(1).foregroundStyle(Ink.muted).help(assignment)
+                Text(assignment).lineLimit(1).foregroundStyle(Ink.muted).help(assignment).layoutPriority(-1)
             }
             Spacer()
+            if hasChecks {
+                Picker("查看内容", selection: $showAnswer) {
+                    Text("验收").tag(false)
+                    Text("答复").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
             if let turn = member.turn {
                 if let retry = ws.teamRetryLabel(turn) {
-                    Button(retry) { ws.retryTeam(turn) }.buttonStyle(SoftStyle())
+                    Button(retry) { ws.retryTeam(turn, in: group) }.buttonStyle(SoftStyle())
                         .help("用最初的项目版本和验收命令重新调用该模型")
                 }
                 CheckAction(turn: turn, command: command)
-            } else if !member.issue.isEmpty, let pending = ws.library.pending.first(where: { $0.id == member.id }) {
-                Button("重试发送") { ws.retry(pending) }.buttonStyle(SoftStyle())
+            } else if let pending = member.pending, pending.rejection != nil {
+                Button("重试发送") { ws.retryTeamSubmission(pending, in: group) }.buttonStyle(SoftStyle())
             }
-            Button("打开会话") {
+            Button(member.turn?.needsReply == true ? "回答问题" : "打开会话") {
                 ws.focusedGroupSheet = nil
                 ws.select(member.sid)
+                if ws.library.selected == member.sid { ws.revealTurnID = member.id }
             }.buttonStyle(SoftStyle())
-        }
+        }.lineLimit(1)
         if !member.issue.isEmpty {
             Text(verbatim: member.issue).foregroundStyle(Ink.red).textSelection(.enabled).lineLimit(3)
+                .help(member.issue)
         }
-        if let turn = member.turn, turn.verifications?.isEmpty == false {
-            CheckHistory(turn: turn)
+        if let turn = member.turn, hasChecks {
+            // Keep the chosen historical check mounted while comparing its output with the reply.
+            CheckHistory(turn: turn, showAnswer: showAnswer)
         } else {
-            ScrollView {
-                Text(member.turn?.answer.nilIfBlank ?? member.status)
-                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }
+            CandidateAnswer(text: member.turn?.answer.nilIfBlank ?? member.status)
+        }
+    }
+}
+
+private struct CandidateAnswer: View {
+    let text: String
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text)
+                .font(.system(size: 14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
         }
     }
 }
@@ -168,64 +209,83 @@ private struct CompetitionRow: View {
     @EnvironmentObject private var ws: Workspace
     let member: GroupMember
     let chosen: Bool
+    let compact: Bool
     let choose: () -> Void
 
     var body: some View {
         let turn = member.turn
-        HStack(spacing: 12) {
+        HStack(spacing: compact ? 6 : 12) {
             Button(action: choose) {
-                HStack(spacing: 12) {
+                HStack(spacing: compact ? 6 : 12) {
                     AgentGlyph(id: member.agent, size: 18)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(member.label).font(.system(size: 13, weight: .semibold))
+                        Text(member.label).font(.system(size: 13, weight: .semibold)).help(member.label)
                         Text(turn?.shortModel ?? member.status).font(.system(size: 12)).foregroundStyle(Ink.muted)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                     VStack(alignment: .leading, spacing: 4) {
                         if let check = turn?.verifications?.last {
                             Text(turn?.files.isEmpty == true && check.passedCheck ? "基线通过" : check.checkTitle)
                                 .fontWeight(.medium).foregroundStyle(check.checkColor)
-                            HStack(spacing: 5) {
-                                if let code = check.exitCode { Text("退出码 \(code) ·") }
-                                CheckTime(check: check)
-                            }.foregroundStyle(Ink.muted)
+                            if !compact {
+                                HStack(spacing: 5) {
+                                    if let code = check.exitCode { Text("退出码 \(code) ·") }
+                                    CheckTime(check: check)
+                                }.foregroundStyle(Ink.muted)
+                            }
                         } else {
                             Text(member.issue.isEmpty ? member.status : "未完成")
                                 .foregroundStyle(member.issue.isEmpty ? Ink.muted : Ink.red)
                         }
-                    }.frame(width: 154, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(turn?.candidateStatus ?? member.status)
-                            .foregroundStyle(turn?.canUndo == true ? Ink.green : Ink.text)
-                        if let seconds = turn?.candidateSeconds {
-                            Text("交付 " + Turn.timeLabel(Double(seconds))).foregroundStyle(Ink.muted)
+                        if compact, let turn,
+                            turn.candidateStatus != member.status || turn.verifications?.isEmpty == false
+                        {
+                            candidateStatus
                         }
-                    }.frame(width: 136, alignment: .leading)
+                    }.frame(width: compact ? 110 : 154, alignment: .leading)
+                    if !compact {
+                        VStack(alignment: .leading, spacing: 4) {
+                            candidateStatus
+                            if let seconds = turn?.candidateSeconds {
+                                Text("交付 " + Turn.timeLabel(Double(seconds))).foregroundStyle(Ink.muted)
+                            }
+                        }.frame(width: 136, alignment: .leading)
+                    }
                 }.frame(maxWidth: .infinity, minHeight: 58).contentShape(Rectangle())
             }.buttonStyle(.plain).help("查看此候选的验收记录和输出")
+                .accessibilityAddTraits(chosen ? .isSelected : [])
             if let turn, !turn.files.isEmpty {
                 Button {
                     ws.focusedGroupSheet = nil
                     ws.select(turn.sid)
+                    guard ws.library.selected == turn.sid else { return }
+                    ws.revealTurnID = turn.id
                     ws.inspect(turn)
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(turn.files.count) 个文件").foregroundStyle(Ink.accent)
-                        ChangeCount(plus: turn.totalPlus, minus: turn.totalMinus)
-                    }.frame(width: 102, alignment: .leading)
-                }.buttonStyle(.plain).help("查看文件差异").accessibilityLabel("查看差异")
+                        ViewThatFits(in: .horizontal) {
+                            ChangeCount(plus: turn.totalPlus, minus: turn.totalMinus)
+                            Text("查看差异").foregroundStyle(Ink.muted)
+                        }
+                    }.frame(width: compact ? 80 : 102, alignment: .leading)
+                }.buttonStyle(.plain).help("查看文件差异，增加 \(turn.totalPlus) 行，删除 \(turn.totalMinus) 行")
+                    .accessibilityLabel("查看\(member.label)的 \(turn.files.count) 个文件差异")
             } else {
                 Text(turn?.phase == "done" ? "0 个文件" : "—").foregroundStyle(Ink.muted)
-                    .frame(width: 102, alignment: .leading)
+                    .frame(width: compact ? 80 : 102, alignment: .leading)
             }
             HStack(spacing: 6) {
                 if let turn { actions(turn) }
-            }.frame(width: 145, alignment: .trailing)
+            }.frame(width: compact ? 126 : 145, alignment: .trailing)
         }.font(.system(size: 12)).monospacedDigit().lineLimit(1).truncationMode(.middle)
             .padding(.horizontal, 12).frame(height: 62)
             .background(chosen ? Ink.flat : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(alignment: .leading) {
-                if chosen { Capsule().fill(Ink.accent).frame(width: 3, height: 30) }
-            }
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(chosen ? Ink.accent : .clear).allowsHitTesting(false))
+    }
+
+    private var candidateStatus: some View {
+        let status = member.turn?.candidateStatus ?? member.status
+        return Text(status).foregroundStyle(member.turn?.canUndo == true ? Ink.green : Ink.text).help(status)
     }
 
     @ViewBuilder private func actions(_ turn: Turn) -> some View {
@@ -238,6 +298,7 @@ private struct CompetitionRow: View {
             Button("查看请求") {
                 ws.focusedGroupSheet = nil
                 ws.select(turn.sid)
+                if ws.library.selected == turn.sid { ws.revealTurnID = turn.id }
             }.buttonStyle(SoftStyle())
         } else if turn.canCancel && turn.phase != "verify" {
             Button("停止") { ws.command("cancel", turn) }.buttonStyle(SoftStyle())
@@ -332,13 +393,16 @@ private struct CheckTime: View {
 private struct CheckHistory: View {
     @EnvironmentObject private var ws: Workspace
     let turn: Turn
+    var showAnswer = false
     @State private var historicalID: String?
     @State private var preview: URL?
     @State private var missingLog = false
 
     var body: some View {
         let checks = turn.verifications ?? []
-        if let latest = checks.last {
+        if showAnswer {
+            CandidateAnswer(text: turn.answer.nilIfBlank ?? "本轮没有文字答复。")
+        } else if let latest = checks.last {
             let check = checks.first { $0.id == historicalID } ?? latest
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 9) {
@@ -388,11 +452,15 @@ private struct CheckHistory: View {
                     Text(verbatim: check.output.nilIfBlank ?? (check.state == "running" ? "等待命令输出…" : "命令没有输出。"))
                         .font(.system(size: 12, design: .monospaced)).lineSpacing(3).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                }.defaultScrollAnchor(.bottom).background(Ink.flat, in: RoundedRectangle(cornerRadius: 8))
+                }.defaultScrollAnchor(.bottom).id(check.id)
+                    .background(Ink.flat, in: RoundedRectangle(cornerRadius: 8))
             }.font(.system(size: 12)).monospacedDigit()
                 .quickLookPreview($preview)
-                .onChange(of: check.id) { _, _ in missingLog = false }
-                .onChange(of: latest.id) { _, _ in historicalID = nil }
+                .onChange(of: check.id, initial: true) { _, _ in
+                    missingLog = false
+                    preview = nil
+                    if historicalID != check.id { historicalID = nil }
+                }
         }
     }
 }

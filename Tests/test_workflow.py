@@ -220,6 +220,85 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.a.read_text(), "local A after crash\n")
         self.assertEqual(self.b.read_text(), "original B\n")
 
+    def interrupt_second_apply(self, *, written):
+        self.prepare()
+        self.a.write_text("local A\n")
+        self.execute()
+        self.check("partial", ["B.txt"], ["A.txt"])
+        self.a.write_text("original A\n")
+        real = changes.integrate_subset
+
+        def interrupt(*args):
+            if written:
+                self.assertEqual(real(*args)["status"], "applied")
+            raise OSError("interrupted second batch")
+
+        with (
+            patch.object(changes, "integrate_subset", side_effect=interrupt),
+            self.assertRaisesRegex(OSError, "interrupted second batch"),
+        ):
+            self.execute()
+        self.restart()
+        self.check("partial", ["B.txt"])
+        self.assertEqual(self.turn["_applying"], ["A.txt"])
+
+    def test_direct_undo_after_interrupted_retry_reverses_unrecorded_batch(self):
+        self.interrupt_second_apply(written=True)
+        self.assertEqual(self.a.read_text(), "edited A\n")
+        self.execute(undo=True)
+        self.check("reverted", [])
+        self.assertNotIn("_applying", self.turn)
+        self.assertEqual(self.a.read_text(), "original A\n")
+        self.assertEqual(self.b.read_text(), "original B\n")
+        self.execute()
+        self.check("applied", ["A.txt", "B.txt"])
+
+    def test_direct_undo_does_not_start_an_unwritten_retry(self):
+        self.interrupt_second_apply(written=False)
+        self.a.write_text("later edit\n")
+        with patch.object(changes, "integrate_subset") as apply:
+            self.execute(undo=True)
+            apply.assert_not_called()
+        self.check("reverted", [])
+        self.assertNotIn("_applying", self.turn)
+        self.assertEqual(self.a.read_text(), "later edit\n")
+        self.assertEqual(self.b.read_text(), "original B\n")
+
+    def test_undo_does_not_claim_a_local_edit_matching_an_unconfirmed_patch(self):
+        self.prepare()
+        self.a.write_text("local A\n")
+        self.execute()
+        self.a.write_text("original A\n")
+        with patch.object(changes.mergekit, "_write_patch", side_effect=Interrupted), self.assertRaises(Interrupted):
+            self.execute()
+        self.restart()
+        self.a.write_text("edited A\n")
+        self.execute(undo=True)
+        self.check("undoConflict", ["B.txt"], ["A.txt"])
+        self.assertIn("无法确认", self.turn["mergeError"])
+        self.assertEqual(self.a.read_text(), "edited A\n")
+        self.assertEqual(self.b.read_text(), "edited B\n")
+        # Once the ambiguous file is restored, the confirmed batch is reversible.
+        self.a.write_text("original A\n")
+        self.execute(undo=True)
+        self.check("reverted", [])
+        self.assertEqual(self.b.read_text(), "original B\n")
+
+    def test_undo_conflict_on_interrupted_retry_preserves_key_for_restart(self):
+        self.interrupt_second_apply(written=True)
+        self.a.write_text("new local A\n")
+        self.execute(undo=True)
+        self.restart()
+        self.check("undoConflict", ["B.txt"], ["A.txt"])
+        self.assertEqual(self.turn["_applying"], ["A.txt"])
+        self.assertEqual(self.a.read_text(), "new local A\n")
+        self.assertEqual(self.b.read_text(), "edited B\n")
+        self.a.write_text("edited A\n")
+        self.execute(undo=True)
+        self.check("reverted", [])
+        self.assertEqual(self.a.read_text(), "original A\n")
+        self.assertEqual(self.b.read_text(), "original B\n")
+
     def test_transient_checkpoint_error_does_not_lose_changed_subset(self):
         self.prepare()
         self.a.write_text("edited A\n")
@@ -286,6 +365,97 @@ class WorkflowTest(unittest.TestCase):
             apply.assert_not_called()
         self.check("unchanged", [])
         self.assertEqual(self.b.read_text(), "my own B\n")
+
+    def prepare_staged(self):
+        git = changes.mergekit._git
+        git(self.project, "init", "-q", "-b", "main")
+        self.a.write_bytes(b"staged A\r\n")
+        self.b.write_bytes(b"staged B\x00\xff")
+        git(self.project, "add", "--", self.a.name, self.b.name)
+        self.index = self.project / ".git/index"
+        self.staged = self.index.read_bytes()
+        self.prepare()  # Both saved worktree versions differ from the index.
+        (self.project / "草稿.bin").write_bytes(b"\xff\x00\r\n")
+        self.check_disk(b"original A\n", b"original B\n")
+
+    def check_disk(self, a, b):
+        self.assertEqual(self.index.read_bytes(), self.staged)
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in self.project.iterdir() if p.name != ".git"},
+            {"A.txt": a, "B.txt": b, "草稿.bin": b"\xff\x00\r\n"},
+        )
+
+    def test_editor_saves_and_stages_during_apply_only_clean_file_is_undone(self):
+        self.prepare_staged()
+        save = changes.mergekit._save
+        local = b"editor draft\x00\xff\r\n"
+
+        def edit_after_intent(store, name, record):
+            save(store, name, record)
+            if name == "pending.json" and self.a.name in record["changed"]:
+                self.check_disk(b"original A\n", b"original B\n")
+                self.a.write_bytes(b"staged during merge\r\n")
+                changes.mergekit._git(self.project, "add", "--", self.a.name)
+                self.staged = self.index.read_bytes()
+                self.a.write_bytes(local)
+
+        with patch.object(changes.mergekit, "_save", side_effect=edit_after_intent):
+            self.execute()
+        self.check("partial", ["B.txt"], ["A.txt"])
+        self.check_disk(local, b"edited B\n")
+        self.restart()
+        self.execute(undo=True)
+        self.check("reverted", [])
+        self.check_disk(local, b"original B\n")
+
+    def test_partial_patch_in_each_direction_restarts_without_clobbering_edits(self):
+        self.prepare_staged()
+
+        def fail_after_a(undo):
+            def write_one(*args):
+                self.a.write_bytes(b"original A\n" if undo else b"edited A\n")
+                raise OSError("cannot write B")
+
+            with (
+                patch.object(changes.mergekit, "_write_patch", side_effect=write_one),
+                self.assertRaisesRegex(OSError, "cannot write B"),
+            ):
+                self.execute(undo=undo)
+            self.restart()
+            self.assertIn("cannot write B", self.turn["mergeError"])
+            self.assertNotIn(self.turn["merge"], ("applied", "reverted"))
+
+        fail_after_a(undo=False)
+        self.check_disk(b"edited A\n", b"original B\n")
+        # Undo must not finish the forward patch or claim unconfirmed bytes.
+        self.execute(undo=True)
+        self.check_disk(b"edited A\n", b"original B\n")
+        self.assertTrue(self.turn["conflicts"])
+        self.restart()
+        self.execute()
+        self.check("applied", ["A.txt", "B.txt"])
+        self.check_disk(b"edited A\n", b"edited B\n")
+
+        fail_after_a(undo=True)
+        self.check_disk(b"original A\n", b"edited B\n")
+        self.b.write_bytes(b"local during restart\xff\x00")
+        with self.assertRaises(RuntimeError):
+            self.execute(undo=True)
+        self.restart()
+        self.assertEqual(self.turn["merge"], "undoConflict")
+        self.check_disk(b"original A\n", b"local during restart\xff\x00")
+
+        self.b.write_bytes(b"edited B\n")
+        self.execute(undo=True)
+        self.check("reverted", [])
+        self.check_disk(b"original A\n", b"original B\n")
+        self.b.write_bytes(b"after undo\r\n")
+        self.restart()
+        with patch.object(changes, "undo_subset") as undo:
+            self.execute(undo=True)
+            undo.assert_not_called()
+        self.check("reverted", [])
+        self.check_disk(b"original A\n", b"after undo\r\n")
 
 
 if __name__ == "__main__":

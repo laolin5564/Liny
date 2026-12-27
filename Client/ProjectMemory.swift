@@ -37,6 +37,8 @@ struct MemoryRevision: Codable, Equatable, Identifiable {
     let scope: MemoryScope
     let policy: MemoryPolicy
     let updated: TimeInterval
+    // Older revisions did not record the project that owned this version.
+    var pid: String?
     var id: Int { reference.revision }
 }
 
@@ -59,10 +61,39 @@ struct ProjectMemory: Codable, Identifiable, Equatable {
     }
 
     var version: MemoryRevision {
-        MemoryRevision(reference: reference, scope: scope, policy: policy, updated: updated)
+        MemoryRevision(reference: reference, scope: scope, policy: policy, updated: updated, pid: pid)
     }
 
     func applies(to project: Project) -> Bool { scope == .personal || pid == project.id }
+
+    /// A round trip through "本项目" must not move a personal preference to
+    /// the project from which its editor happened to be opened.
+    mutating func setScope(projectID: String?, originalID: String) {
+        scope = projectID == nil ? .personal : .project
+        pid = projectID ?? originalID
+    }
+
+    /// Keep automatic titles empty while editing, including a message saved for
+    /// the first time. Saving then derives the title from the final body.
+    var editable: ProjectMemory {
+        var entry = self
+        if title == body.shortened { entry.title = "" }
+        return entry
+    }
+
+    /// Restoring changes the editable draft. Saving it creates a new revision,
+    /// so both the current version and previously sent citations stay available.
+    func restoring(_ version: MemoryRevision) -> ProjectMemory {
+        var entry = self
+        entry.title = version.reference.title
+        entry.body = version.reference.body
+        entry.pid = version.pid ?? pid
+        entry.scope = version.scope
+        entry.policy = version.policy
+        entry.sourceSID = version.reference.sourceSID
+        entry.sourceJID = version.reference.sourceJID
+        return entry
+    }
 
     /// Keep the original identity and policy when a new message corrects an older decision.
     func corrected(by message: ProjectMemory) -> ProjectMemory {
@@ -84,43 +115,79 @@ struct MemoryEditorRequest: Identifiable {
 /// On-device matching. Words cover English identifiers. Overlapping Han pairs also cover
 /// new product names and short Chinese technical terms not in a system dictionary.
 struct MemoryIndex {
-    private struct Entry {
-        let reference: MemoryReference
-        let always: Bool
-        let title, body: Set<String>
-        let updated: TimeInterval
+    private struct Posting {
+        let row: Int
+        let weight: Int
     }
 
     let projectID: String
-    private let entries: [Entry]
+    private let memories: [ProjectMemory]
+    private let always: [MemoryReference]
+    private let postings: [String: [Posting]]
 
     init(project: Project, memories: [ProjectMemory]) {
         projectID = project.id
-        entries = memories.compactMap { item in
-            guard item.applies(to: project), item.policy != .disabled, !item.body.trimmed.isEmpty else { return nil }
-            let always = item.policy == .always
-            return Entry(
-                reference: item.reference, always: always, title: always ? [] : Self.terms(item.title),
-                body: always ? [] : Self.terms(item.body), updated: item.updated)
+        self.memories = memories
+        var pinned = [Int]()
+        var postings = [String: [Posting]]()
+        for (row, item) in memories.enumerated() {
+            guard item.applies(to: project), item.policy != .disabled, !item.body.trimmed.isEmpty else { continue }
+            if item.policy == .always {
+                pinned.append(row)
+                continue
+            }
+            // Each unique term contributes once per field, even when the title
+            // was automatically derived from the first sentence of the body.
+            let title = Self.terms(item.title)
+            let body = item.title == item.body ? title : Self.terms(item.body)
+            for term in title { postings[term, default: []].append(Posting(row: row, weight: 3)) }
+            for term in body { postings[term, default: []].append(Posting(row: row, weight: 1)) }
         }
+        self.postings = postings
+        always = pinned.sorted { memories[$0].precedes(memories[$1]) }.map { memories[$0].reference }
     }
 
     func references(query: String) -> [MemoryReference] {
-        guard !entries.isEmpty else { return [] }
-        let terms = Self.terms(query)
-        var hits: [(entry: Entry, score: Int)] = []
-        for entry in entries {
-            let score =
-                entry.always
-                ? Int.max : 3 * terms.intersection(entry.title).count + terms.intersection(entry.body).count
-            if score > 0 { hits.append((entry, score)) }
+        guard !postings.isEmpty else { return always }
+        var scores = [Int: Int]()
+        for term in Self.terms(query) {
+            guard let matches = postings[term] else { continue }
+            for match in matches { scores[match.row, default: 0] += match.weight }
         }
-        hits.sort { a, b in
-            if a.score != b.score { return a.score > b.score }
-            if a.entry.updated != b.entry.updated { return a.entry.updated > b.entry.updated }
-            return a.entry.reference.id < b.entry.reference.id
+        guard !scores.isEmpty else { return always }
+        let ranked = scores.sorted { a, b in
+            if a.value != b.value { return a.value > b.value }
+            return memories[a.key].precedes(memories[b.key])
         }
-        return hits.map(\.entry.reference)
+        return always + ranked.map { memories[$0.key].reference }
+    }
+
+    // Share the most recent immutable index between the composer and submission.
+    // Array equality is constant time for the same copy-on-write storage. Check the
+    // entire snapshot as scope, policy, source and content can all change in place.
+    @MainActor private static var recent: Self?
+
+    func matches(project: Project, memories: [ProjectMemory]) -> Bool {
+        project.id == projectID && self.memories == memories
+    }
+
+    @MainActor static func lookup(project: Project, memories: [ProjectMemory]) -> Self {
+        if let recent, recent.matches(project: project, memories: memories) { return recent }
+        let index = Self(project: project, memories: memories)
+        recent = index
+        return index
+    }
+
+    @MainActor static func prepare(project: Project, memories: [ProjectMemory]) async -> Self? {
+        if let recent, recent.matches(project: project, memories: memories) { return recent }
+        let index = await build(project: project, memories: memories)
+        guard !Task.isCancelled else { return nil }
+        recent = index
+        return index
+    }
+
+    private static func build(project: Project, memories: [ProjectMemory]) async -> Self {
+        Self(project: project, memories: memories)
     }
 
     // Separate common request phrases before making pairs. Otherwise unrelated tasks
@@ -174,15 +241,80 @@ struct MemoryIndex {
     }
 }
 
-@MainActor extension Workspace {
-    func memories(in project: Project) -> [ProjectMemory] {
-        (library.projectMemories ?? []).filter { $0.applies(to: project) }.sorted {
-            $0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id
+extension ProjectMemory {
+    fileprivate func precedes(_ other: Self) -> Bool {
+        updated != other.updated ? updated > other.updated : id < other.id
+    }
+}
+
+struct MemoryFilter: Equatable {
+    var query = ""
+    var scope: MemoryScope?
+
+    var words: [String] { query.split(whereSeparator: \.isWhitespace).map(String.init) }
+
+    func includes(_ item: ProjectMemory) -> Bool { includes(item, terms: words) }
+
+    private func includes(_ item: ProjectMemory, terms: [String]) -> Bool {
+        if let scope, scope != item.scope { return false }
+        return terms.allSatisfy {
+            item.title.localizedStandardContains($0) || item.body.localizedStandardContains($0)
         }
     }
 
+    func matching(_ items: [ProjectMemory]) async -> [ProjectMemory] {
+        let terms = words
+        if terms.isEmpty && scope == nil { return items }
+        var found = [ProjectMemory]()
+        for item in items {
+            if Task.isCancelled { return [] }
+            if includes(item, terms: terms) { found.append(item) }
+        }
+        return found
+    }
+
+    /// A match deep in a long note should be visible before opening the editor.
+    /// Slice by Character to preserve composed accents and emoji at both ends.
+    func snippet(in text: String) -> String {
+        var start = text.startIndex
+        for term in words {
+            guard let match = text.localizedStandardRange(of: term) else { continue }
+            start = text.index(match.lowerBound, offsetBy: -8, limitedBy: text.startIndex) ?? text.startIndex
+            break
+        }
+        let end = text.index(start, offsetBy: 96, limitedBy: text.endIndex) ?? text.endIndex
+        let line = text[start..<end].split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return (start == text.startIndex ? "" : "…") + line + (end == text.endIndex ? "" : "…")
+    }
+}
+
+/// Keep the selected identity across a re-sort. After deletion keep the next
+/// neighbour in view, or fall back to the previous one at the end of the list.
+struct MemoryResults {
+    private(set) var items: [ProjectMemory] = []
+    private(set) var selected = 0
+
+    var current: ProjectMemory? { items.indices.contains(selected) ? items[selected] : nil }
+
+    mutating func replace(_ values: [ProjectMemory], reset: Bool, prefer id: String? = nil) {
+        let target = id ?? (reset ? nil : current?.id)
+        items = values
+        let position = target.flatMap { key in values.firstIndex { $0.id == key } }
+        select(position ?? (reset ? 0 : selected))
+    }
+
+    mutating func select(_ index: Int) {
+        selected = max(0, min(index, items.count - 1))
+    }
+}
+
+@MainActor extension Workspace {
+    func memories(in project: Project) -> [ProjectMemory] {
+        (library.projectMemories ?? []).filter { $0.applies(to: project) }.sorted { $0.precedes($1) }
+    }
+
     func memoryReferences(project: Project, query: String) -> [MemoryReference] {
-        MemoryIndex(project: project, memories: library.projectMemories ?? []).references(query: query)
+        MemoryIndex.lookup(project: project, memories: library.projectMemories ?? []).references(query: query)
     }
 
     func openProjectMemory(_ project: Project? = nil) {
@@ -215,9 +347,6 @@ struct MemoryIndex {
         var rows = library.projectMemories ?? []
         if let index = rows.firstIndex(where: { $0.id == item.id }) {
             let previous = rows[index]
-            if item.title == previous.title && previous.title == previous.body.shortened {
-                item.title = item.body.shortened
-            }
             item.revision = previous.revision
             item.updated = previous.updated
             item.history = previous.history

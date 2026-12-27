@@ -22,6 +22,7 @@ from custom_api_http import tls_context
 from deepseek_consult import Consultation
 from deepseek_context import History, history_budget
 from deepseek_tools import Tools, excerpt
+from frames import _diagnostic
 from provider_stream import PublicError, Stream
 from steering import Inbox
 
@@ -141,6 +142,7 @@ def probe(key):
                 if (
                     not re.fullmatch(r"deepseek-[a-zA-Z0-9._+-]+", mid)
                     or "claude" in mid.lower()
+                    or (key and key in mid)
                 ):
                     continue
                 effort = row.get("effort") or {}
@@ -148,6 +150,8 @@ def probe(key):
                 title = row.get("name") or mid
                 if not isinstance(title, str) or not isinstance(levels, list):
                     continue
+                if key and key in title:
+                    title = mid
                 models[mid] = dict(
                     id=mid,
                     title=title,
@@ -465,9 +469,12 @@ class Chat(Stream):
         return tag, name, args
 
     def _result(self, tools, messages, call, value, tag=None):
+        error = value.startswith("错误：")
+        if error:
+            # Sanitize before saving the full output, clipping or echoing to the model.
+            value = _diagnostic(value)
         content, key = tools.preview(value)
         if tag is not None:
-            error = value.startswith("错误：")
             if key:
                 # Reuse the exact same file for UI expansion. Avoid writing
                 # multi-megabyte lines to the detached worker's event journal.

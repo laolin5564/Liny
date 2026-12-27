@@ -14,12 +14,14 @@ private enum Liny2Tests {
         _ = NSApplication.shared
         let fixture = try Fixture(root)
         defer { fixture.ws.close() }
+        try await fixture.coldReplay()
         try fixture.restore()
         try await fixture.readFromPhone()
         try fixture.sendFromMac()
         try await fixture.sendFromPhone()
         try await fixture.checkOldRoutes()
         try await fixture.controls()
+        try await fixture.missingReceipts()
         print("Liny 2.0 桌面与手机协议通过，覆盖目标、引用、协作、会话摘要及回执")
     }
 }
@@ -150,11 +152,16 @@ private final class Fixture {
         waiting.blocks.append(peer)
         peer.updates = nil
         precondition(peer.latestUpdate == nil && peer.updateAge(at: .now) == nil)
+        precondition(!Draft(text: " \u{3000}\n\r\t").hasContent)
+        precondition(Draft(text: "\u{3000}输入\n").hasContent)
         var live = member
         live["state"] = "busy"
         live["updatedAt"] = 1000
         live["updates"] = [
-            ["id": "u1", "kind": "text", "body": "## 进度\n\n- 已核对 **入口**\n", "name": "", "state": "ok", "detail": ""],
+            [
+                "id": "u1", "kind": "text", "body": "## 进度\n\n- 已核对 **入口**\n",
+                "name": "", "state": "ok", "detail": "",
+            ]
         ]
         var running = prior
         running["phase"] = "run"
@@ -167,6 +174,15 @@ private final class Fixture {
         precondition(card.latestUpdate == "编辑 Sources/View.swift")
         precondition(waiting.title == "1 人工作中，1 人等待前置任务")
         precondition(waiting.memberTitle(peer, name: "模型") == "模型 2")
+        card.updates?[1].body = "\r\n  \r\n入口.swift\r\n" + String(repeating: "日志\n", count: 4096)
+        precondition(card.latestUpdate == "编辑 入口.swift")
+        _ = card.updates?.removeLast()
+        card.updates?[0].body = String(repeating: "前文\n", count: 4096) + "**完成**\r\n```\r\n"
+        precondition(card.latestUpdate == "完成")
+        card.updates?[0].body = "  ```swift\n```\n  "
+        precondition(card.latestUpdate == nil)
+        card.updates?[0].body = "\r\n```swift"
+        precondition(card.latestUpdate == nil)
         ws.receive(event)
 
         let journal: Row = ["summary": "保留旧界面，验收待处理。", "sources": [job]]
@@ -474,6 +490,19 @@ private final class Fixture {
             "id": active.id, "action": "messageMember", "requestID": request.requestID,
             "memberID": writer, "text": "检查边界",
         ]
+        // A lost engine connection after dispatch is not an explicit refusal.
+        let disconnect = Task { @MainActor [ws] in
+            while ws.pendingAnswers.isEmpty && !Task.isCancelled { await Task.yield() }
+            if !Task.isCancelled { ws.disconnectAnswers() }
+        }
+        defer { disconnect.cancel() }
+        do {
+            _ = try await post("/action", message)
+            preconditionFailure("引擎断开后不可把未确认请求视作成功")
+        } catch PendingDispatch.disconnected {
+            precondition(ws.pendingAnswers.isEmpty)
+        }
+        await disconnect.value
         try await action(message)
         try await action(["id": active.id, "action": "addMember", "requestID": Identity.new(), "member": review])
         try await action(["id": active.id, "action": "pauseGoal", "requestID": Identity.new()])
@@ -540,5 +569,117 @@ private final class Fixture {
         let ignored = try await shown()
         precondition(ignored == nil)
         try await rejects("/action", start)
+    }
+}
+
+private extension Fixture {
+    func coldReplay() async throws {
+        let before = ws.library
+        defer { ws.library = before; ws.ready = false }
+        precondition(!ws.ready && ws.turns.isEmpty && ws.conversation(host)?.unread == true)
+        var steer = basic
+        steer["steerTo"] = job
+        var bot = basic
+        bot["targets"] = [["botID": Identity.new()]]
+        let follow = work
+        for (route, request) in [("/compose", steer), ("/work", follow), ("/send", bot)] {
+            do {
+                _ = try await post(route, request)
+                preconditionFailure("重放完成前无法校验原任务和团队配置")
+            } catch PendingDispatch.restoring {
+                precondition(ws.library == before)
+            }
+        }
+        let key = device + "/" + (follow["requestID"] as! String)
+        ws.library.mobileReceipts = [key: PhoneReceipt(sids: [host], jids: [job])]
+        let accepted = try await post("/work", follow)
+        precondition(accepted["jids"] as? [String] == [job] && ws.library.pending == before.pending)
+        ws.library = before
+        for (method, path) in [
+            ("GET", "/state?knownProviders=" + Identity.new()),
+            ("GET", "/session?id=" + host + "&details=1&knownTurns=" + Identity.new()),
+            ("GET", "/sources?id=" + source), ("POST", "/answer"), ("POST", "/action"),
+        ] {
+            do {
+                _ = try await ws.mobile(method: method, path: path, body: [:], device: device)
+                preconditionFailure("回放完成前传出了不完整的对话")
+            } catch {
+                let reply = PhoneLink.failureReply(error, fallback: "失败")
+                precondition(reply.status == 503 && reply.body["retryable"] as? Bool == true)
+                precondition(reply.body["message"] is String && reply.body["error"] == nil)
+                precondition(reply.body["questions"] == nil && reply.body["turns"] == nil)
+                precondition(ws.library == before && ws.pendingAnswers.isEmpty)
+            }
+        }
+        ws.ready = true
+        let catalog = try await get("/state")
+        let empty = try await get("/session?id=" + host)
+        precondition((catalog["questions"] as? [Row])?.isEmpty == true)
+        precondition((empty["turns"] as? [Row])?.isEmpty == true)
+        precondition(ws.conversation(host)?.unread == false && ws.conversation(source)?.unread == true)
+    }
+
+    func missingReceipts() async throws {
+        let ws = self.ws
+        let question = Identity.new()
+        var original = ws.indexedTurn(job, in: host)!
+        original.questions = [ModelQuestion(id: question, question: "继续吗？", options: [])]
+        ws.receive(Event(kind: "turn", turn: original))
+        let answer: Row = ["jid": job, "id": question, "requestID": Identity.new(), "answer": "继续"]
+        let message: Row = [
+            "id": ws.phoneActiveTurn(host)!.id, "action": "messageMember",
+            "memberID": writer, "requestID": Identity.new(), "text": "检查中文路径",
+        ]
+        enum Outcome: Equatable { case timeout, disconnected, rejected, accepted }
+        func request(_ path: String, _ value: Row, _ outcome: Outcome) async throws {
+            let kind = path == "/answer" ? "answerReceipt" : "controlReceipt"
+            let responder = Task { @MainActor in
+                while ws.pendingAnswers.isEmpty && !Task.isCancelled { await Task.yield() }
+                guard !Task.isCancelled, let ticket = ws.pendingAnswers.keys.first else { return false }
+                switch outcome {
+                case .timeout: ws.expireAnswer(ticket)
+                case .disconnected: ws.disconnectAnswers()
+                case .rejected:
+                    // Rejection with exactly the same text must not be mistaken for a timeout.
+                    ws.receive(Event(kind: kind, message: PendingDispatch.receipt.localizedDescription, ticket: ticket))
+                case .accepted: ws.receive(Event(kind: kind, ticket: ticket))
+                }
+                // Delayed receipt or timeout after resolution must be harmless.
+                ws.receive(Event(kind: kind, ticket: ticket))
+                ws.expireAnswer(ticket)
+                return true
+            }
+            defer { responder.cancel() }
+            do {
+                let response = try await post(path, value)
+                precondition(outcome == .accepted && response["ok"] as? Bool == true)
+            } catch {
+                let reply = PhoneLink.failureReply(error, fallback: "失败")
+                switch outcome {
+                case .timeout, .disconnected:
+                    precondition(reply.status == 503 && reply.body["retryable"] as? Bool == true)
+                case .rejected:
+                    precondition(reply.status == 400 && reply.body["retryable"] == nil)
+                case .accepted: throw error
+                }
+            }
+            responder.cancel()
+            let handled = await responder.value
+            precondition(handled && ws.pendingAnswers.isEmpty)
+        }
+        for (path, body) in [("/answer", answer), ("/action", message)] {
+            try await request(path, body, .timeout)
+            try await request(path, body, .disconnected)
+            try await request(path, body, .accepted)
+            try await request(path, body, .rejected)
+        }
+
+        // Unlike first replay, a warm bridge outage retains the last complete snapshot.
+        ws.receive(Event(kind: "ready"))
+        ws.ready = false
+        defer { ws.ready = true }
+        let catalog = try await get("/state")
+        let rows = catalog["questions"] as! [Row]
+        precondition(rows.contains { $0["id"] as? String == question && $0["jid"] as? String == job })
     }
 }

@@ -19,13 +19,26 @@
 <div id="shell">
   <header class="top">
     <h1 id="brand"><img src="/apple-touch-icon.png" alt="" width="36" height="36">Liny</h1>
+    <button type="button" id="deliveries" class="text-action" hidden>发送记录</button>
     <button type="button" id="connection" hidden><span class="dot"></span><span id="linkState">连接中</span><span data-icon="down"></span></button>
     <nav id="navigation" aria-label="对话" hidden>
       <button type="button" class="icon" id="back" aria-label="返回对话列表" data-icon="left"></button>
       <div class="heading"><h1 id="subject" class="cut"></h1><div class="meta cut" id="subtitle"></div></div>
+      <button type="button" class="icon" id="findTurn" aria-label="查找当前对话" aria-expanded="false" aria-controls="turnSearch" data-icon="search"></button>
+      <button type="button" class="text-action" id="turnCopy" hidden>复制原文</button>
       <button type="button" class="icon accent" id="compose" aria-label="新对话" data-icon="compose"></button>
     </nav>
   </header>
+  <div class="search" id="turnSearch" role="search" aria-label="当前对话" hidden>
+    <input type="search" id="turnQuery" placeholder="查找已加载内容" aria-label="查找本对话已加载的内容" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+    <span class="turn-status" role="status" aria-atomic="true">
+      <span id="turnScope"></span>
+      <span id="turnCount"></span>
+    </span>
+    <button type="button" class="icon" id="turnPrevious" aria-label="上一个匹配" data-icon="up"></button>
+    <button type="button" class="icon" id="turnNext" aria-label="下一个匹配" data-icon="down"></button>
+    <button type="button" class="icon" id="turnClose" aria-label="关闭查找" data-icon="close"></button>
+  </div>
   <div class="notice" id="notice" role="status" hidden>
     <span id="noticeText"></span><button type="button" id="retry">重试</button>
   </div>
@@ -36,14 +49,28 @@
       <img src="/apple-touch-icon.png" alt="" width="76" height="76">
       <h2 id="welcomeTitle">正在连接 Liny</h2>
       <p id="welcomeBody">正在读取电脑上的对话…</p>
+      <button type="button" id="offlineDrafts" class="secondary" hidden>接着写草稿</button>
       <button type="button" id="pairRetry" class="primary" hidden>重新连接</button>
       <noscript>请在浏览器中启用 JavaScript，再打开配对链接。</noscript>
     </section>
     <section id="home" hidden>
+      <button type="button" class="text-action" id="resumeDrafts" hidden></button>
+      <section id="homeDigest" aria-label="近期变化">
+        <div class="digest-head">
+          <h2 id="digestTitle" hidden>近期变化</h2>
+          <span class="meta" id="syncStamp"></span>
+          <button type="button" class="text-action" id="digestAll" aria-expanded="false" aria-controls="digestRows" hidden>全部</button>
+        </div>
+        <div id="digestRows"></div>
+      </section>
       <section id="inbox" aria-label="待处理" hidden>
         <h2><button type="button" id="toggleQuestions" aria-expanded="true" aria-controls="questions">待处理 <span id="questionCount"></span><span data-icon="down"></span></button></h2>
         <div id="questions"></div>
       </section>
+      <details id="answerRecovery" hidden>
+        <summary>保留的答复草稿</summary>
+        <div id="savedAnswers"></div>
+      </details>
       <div class="section-head">
         <h2>智能体</h2>
         <button type="button" id="presets" class="text-action" hidden>团队模板</button>
@@ -58,7 +85,7 @@
         </div>
         <div class="search" id="queryField" hidden>
           <span data-icon="search"></span>
-          <input type="search" id="query" placeholder="搜索对话、智能体或项目" aria-label="搜索对话、智能体或项目" autocomplete="off">
+          <input type="search" id="query" placeholder="搜索标题、智能体或项目" aria-label="搜索对话标题、智能体或项目" autocomplete="off">
           <button type="button" id="clear">取消</button>
         </div>
       </div>
@@ -76,8 +103,11 @@
     <div id="progress" hidden></div>
     <div id="dispatch" hidden></div>
     <div id="targetNotice" role="status" hidden></div>
+    <div id="imageIssue" role="status" hidden></div>
+    <div id="imageTray" role="group" aria-label="图片附件" hidden></div>
     <form id="composer">
       <div class="context">
+        <button type="button" class="icon" id="expandPrompt" aria-label="展开输入框" aria-controls="prompt" aria-expanded="false"><span data-icon="expand"></span><span data-icon="collapse"></span></button>
         <button type="button" id="project"><span data-icon="folder"></span><span class="cut" id="folder"></span><span data-icon="down" id="folderArrow"></span></button>
         <button type="button" id="settings"><span class="cut" id="mode"></span><span data-icon="sliders"></span></button>
       </div>
@@ -90,6 +120,7 @@
         <textarea rows="1" id="prompt" aria-label="任务或消息" autocapitalize="sentences" enterkeyhint="enter" placeholder="布置新任务…"></textarea>
         <div class="controls">
           <button type="button" id="target"><span id="agentIcon"></span><span class="cut" id="targetText"></span><span data-icon="down"></span></button>
+          <button type="button" id="pickImage" class="icon" aria-label="选择图片" data-icon="image" hidden></button>
           <button type="submit" id="send" aria-label="发送任务" disabled><span data-icon="send"></span></button>
         </div>
       </div>

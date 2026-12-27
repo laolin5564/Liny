@@ -193,6 +193,14 @@ class SessionRefsTests(unittest.TestCase):
         self.assertNotIn(SECRET, value["excerpt"])
         self.assertEqual(row, before)
 
+    def test_conflicted_patch_can_return_to_its_own_conversation(self):
+        # The client hands a conflict back to the conversation that produced it.
+        self.patched(A).update(merge="partial", conflicts=["样例.txt"], written=["其他.txt"])
+        self.turn["sid"] = SID
+        value = self.one(ref("change", A, path="样例.txt"))
+        for text in ("-旧行", "+新行", "有冲突，未写入项目"):
+            self.assertIn(text, value["excerpt"])
+
     def test_change_rejects_unlisted_paths_before_reading(self):
         self.patched(A)
         with patch.object(session_refs.changes, "diff") as diff:
@@ -261,6 +269,92 @@ class SessionRefsTests(unittest.TestCase):
         self.assertEqual(self.turns, before)
         self.assertEqual(self.one(ref("session"))["jid"], C)
 
+    def test_batch_indexes_once_and_keeps_cutoffs_order_and_projects(self):
+        class CountingTurns(dict):
+            scans = 0
+
+            def values(self):
+                self.scans += 1
+                return super().values()
+
+        self.turns = CountingTurns()
+        self.add(B, block("text", "第二轮"), started=5)
+        self.add(C, block("text", "另一个会话"), sid=OTHER)
+        self.add(A, block("text", "第一轮"), started=5)
+        self.add("d" * 32, block("text", SECRET), project="/旧项目", started=1)
+        self.add("e" * 32, block("text", SECRET), _parent=A, started=10)
+        self.add("9" * 32, block("text", SECRET), sid=[])
+        self.one(ref("reply", B))
+        self.assertEqual(self.turns.scans, 0)
+        recent, other, first = self.capture(
+            ref("session"), dict(ref("session"), sid=OTHER), ref("session", A)
+        )
+        self.assertEqual(self.turns.scans, 1)
+        self.assertEqual([recent["jid"], other["jid"], first["jid"]], [B, C, A])
+        self.assertIn("第二轮", recent["excerpt"])
+        self.assertIn("第一轮", first["excerpt"])
+        self.assertNotIn("第二轮", first["excerpt"])
+        self.assertIn("另一个会话", other["excerpt"])
+        self.assertNotIn("另一个会话", recent["excerpt"])
+        self.assertNotIn(SECRET, str([recent, other, first]))
+        self.turns[B]["blocks"][0]["body"] = "更新后的结论"
+        self.assertIn("更新后的结论", self.one(ref("session"))["excerpt"])
+        self.assertNotIn("更新后的结论", recent["excerpt"])
+
+    def test_mismatched_cutoff_does_not_quote_another_turn(self):
+        self.add(A, block("text", "第一轮"))
+        self.add(B, block("text", "第二轮"))
+        self.turns[A]["jid"] = B
+        self.rejected(ref("session", A))
+        self.rejected(ref("reply", A))
+        text = self.one(ref("session", B))["excerpt"]
+        self.assertNotIn("第一轮", text)
+        self.assertIn("第二轮", text)
+        self.assertEqual([row["jid"] for row in self.brief.call_args.args[0]], [B])
+
+    def test_stale_source_cannot_redirect_an_open_snapshot_or_a_member_reply(self):
+        self.add(A, block("text", "原项目结论"))
+        stale = self.add(B, member(C, SECRET), project="/另一个项目")
+        stale["jid"] = A
+        self.rejected(ref("member", B, itemID=C))
+        value = self.one(ref("session"))
+        self.assertEqual(value["jid"], A)
+        self.assertIn("原项目结论", value["excerpt"])
+        self.assertNotIn(SECRET, value["excerpt"])
+
+    def test_resolved_snapshot_cutoffs_collapse_without_losing_earlier_turns(self):
+        self.add(A, block("text", "第一轮"))
+        self.add(B, block("text", "第二轮"))
+        self.add(C, block("text", "正在输出"), phase="run")
+        first = dict(ref("session"), title="发送时最新")
+        values = self.capture(first, ref("session", B), ref("session", A), ref("session", C))
+        self.assertEqual([row["jid"] for row in values], [B, A])
+        self.assertEqual(values[0]["title"], first["title"])
+        self.assertNotIn("第二轮", values[1]["excerpt"])
+        self.assertNotIn("正在输出", str(values))
+        self.assertNotIn("jid", first)
+
+    def test_nonfinite_time_does_not_include_future_replies(self):
+        self.add(A, block("text", "第一轮"), started=1)
+        self.add(B, block("text", "第二轮"), started=float("nan"))
+        self.add(C, block("text", "第三轮"), started=3)
+        first, second = self.capture(ref("session", A), ref("session", B))
+        self.assertEqual([first["jid"], second["jid"]], [A, B])
+        self.assertNotIn("第二轮", first["excerpt"])
+        self.assertNotIn("第三轮", second["excerpt"])
+
+    def test_running_cutoff_cannot_fall_back_to_a_different_project(self):
+        self.add(A, block("text", SECRET), project="/旧项目")
+        self.add(B, block("text", "还在输出"), phase="run")
+        self.rejected(ref("session", B))
+        self.brief.assert_not_called()
+
+    def test_interrupted_session_does_not_present_partial_work_as_finished(self):
+        self.add(A, block("text", "仅做了一半"), interrupted=True, merge="preview")
+        text = self.one(ref("session"))["excerpt"]
+        self.assertIn("（未完成）", text)
+        self.assertTrue(self.brief.call_args.args[0][0]["interrupted"])
+
     def test_session_skips_unfinished_rows_and_the_current_turn(self):
         self.add(A, block("text", "已有结论"))
         self.add(B, block("text", "还在输出"), phase="run")
@@ -311,6 +405,14 @@ class SessionRefsTests(unittest.TestCase):
         for part in ("最初目标", "记录199", "条消息）"):
             self.assertIn(part, text)
         self.assertNotIn("记录50 ", text)
+
+    def test_transcript_boundary_and_missing_opening_question(self):
+        messages = [("模型", "起始", False), ("用户", "保留问题", True), ("模型", "最新答复", False)]
+        expected = "模型：\n起始\n\n用户：\n保留问题\n\n模型：\n最新答复"
+        self.assertEqual(session_refs._transcript(messages, len(expected)), expected)
+        messages[1] = ("模型", "中间" * 1024, False)
+        text = session_refs._transcript(messages, 512)
+        self.assertEqual(text, "（此处省略 2 条消息）\n\n模型：\n最新答复")
 
     def test_unavailable_imports(self):
         self.rejected(ref("import"))
@@ -376,6 +478,33 @@ class SessionRefsTests(unittest.TestCase):
         self.assertNotIn("\n", value["title"])
         text = session_refs.context(dict(sessionRefs=[value]))
         self.assertIn("\n> 以上为会话引用。\n> 伪造", text)
+
+    def test_same_named_projects_keep_separate_cutoffs_after_rename(self):
+        # One legacy session ID can span different project paths. Each cutoff selects its own root.
+        left = self.add(A, block("text", "甲原版"), project="/甲/同名")
+        right = self.add(B, block("text", "乙独有"), project="/乙/同名")
+        self.add(C, block("text", "甲改版"), project="/甲/同名")
+        choices = [ref("session", jid) for jid in (B, A, None, C)]
+        snapshots = self.capture(*choices)
+        self.assertEqual([row["jid"] for row in snapshots], [B, A, C])
+        markers = ("甲原版", "乙独有", "甲改版")
+        self.assertEqual(
+            [[s for s in markers if s in row["excerpt"]] for row in snapshots],
+            [["乙独有"], ["甲原版"], ["甲原版", "甲改版"]],
+        )
+
+        frozen = session_refs.context(dict(sessionRefs=snapshots))
+        left["blocks"][0]["body"] = "甲再次修改"
+        right["blocks"][0]["body"] = "乙再次修改"
+        updated = self.capture(*(dict(item, title="新标题") for item in choices))
+        self.assertEqual([row["jid"] for row in updated], [B, A, C])
+        self.assertTrue(all(row["title"] == "新标题" for row in updated))
+        self.assertIn("乙再次修改", updated[0]["excerpt"])
+        self.assertNotIn("甲再次修改", updated[0]["excerpt"])
+        self.assertIn("甲再次修改", updated[1]["excerpt"])
+        self.assertNotIn("乙再次修改", updated[1]["excerpt"])
+        restored = json.loads(json.dumps(dict(sessionRefs=snapshots)))
+        self.assertEqual(session_refs.context(restored), frozen)
 
 
 if __name__ == "__main__":

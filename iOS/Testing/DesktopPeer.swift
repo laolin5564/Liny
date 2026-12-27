@@ -78,6 +78,9 @@ enum DesktopPeer {
             simulate: { active, queued, hosted, failed in
                 try await simulateTurns(
                     ws, template: answer, active: active, queued: queued, hosted: hosted, failed: failed)
+            },
+            settleReview: { jid, inputs, outcome in
+                settleReview(ws, template: answer, jid: jid, inputs: inputs, outcome: outcome)
             }
         ) { bytes in
             let call = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
@@ -195,7 +198,7 @@ enum DesktopPeer {
         let response = Task { @MainActor in
             await phone.process(["id": id, "channel": device.id, "packet": packet]) != nil
         }
-        let key = turn.id + "/Example.swift"
+        let key = PendingPhoneDiff.key(turn.id, "Example.swift")
         for _ in 0..<100 where ws.pendingDiff[key] == nil { await Task.yield() }
         guard let pending = ws.pendingDiff.removeValue(forKey: key) else { preconditionFailure("Diff did not start") }
         phone.revoke(device.id)
@@ -334,5 +337,55 @@ enum DesktopPeer {
             ws.receive(Event(kind: "turn", turn: task))
             try await check("本机已有相同内容", running: false)
         }
+    }
+}
+
+extension DesktopPeer {
+    // Only simulate model outcomes. The Mac must enqueue the real requested
+    // attempt with exactly the inputs chosen by the shipping retry planner.
+    private static func settleReview(
+        _ ws: Workspace, template: Turn, jid: String, inputs: [String], outcome: ReviewOutcome
+    ) {
+        var turn: Turn
+        if let job = ws.library.pending.first(where: { $0.id == jid }) {
+            precondition(job.teamFlow == .review && job.project == template.project)
+            turn = template
+            turn.sid = job.sid
+            turn.jid = job.id
+            turn.prompt = job.prompt
+            turn.provider = job.provider
+            turn.model = job.model
+            turn.mode = job.mode
+            turn.assignment = job.assignment
+            turn.teamFlow = job.teamFlow
+            turn.groupID = job.groupID
+            turn.teamInputs = job.teamInputs
+            turn.started = 100 + Double(ws.turns[job.sid]?.count ?? 0) * 4
+            turn.accepted = turn.started + 1
+        } else {
+            // A recovered download updates the existing turn, with no new submission.
+            guard let previous = ws.turns.values.compactMap({ $0.last }).first(where: { $0.id == jid }),
+                previous.recoverable == true, previous.teamFlow == .review
+            else { preconditionFailure("Missing review attempt") }
+            turn = previous
+        }
+        precondition(turn.teamInputs == inputs)
+        turn.ended = turn.started + 2
+        switch outcome {
+        case .error(let reason):
+            turn.phase = "error"
+            turn.error = reason
+        case .lostDownload:
+            turn.phase = "error"
+            turn.error = "结果收取中断"
+            turn.recoverable = true
+        case .reply(let text, let missing):
+            turn.phase = "done"
+            turn.error = ""
+            turn.recoverable = false
+            turn.teamMissing = missing
+            turn.blocks = [Step(id: Identity.new(), kind: "text", body: text, name: "", state: "ok", detail: "")]
+        }
+        ws.receive(Event(kind: "turn", turn: turn))
     }
 }

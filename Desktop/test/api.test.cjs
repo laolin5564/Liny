@@ -73,6 +73,31 @@ test("normalization, optional credentials, Anthropic limits and ID syntax", () =
   }
 });
 
+test("model titles preserve only selected printable labels and never enter protocol payloads", () => {
+  const { payload } = require("../lib/api-protocols.cjs");
+  const id = profile.models[0], apiKey = "fixture-private";
+  const modelTitles = {
+    __proto__: { inherited: "原型名称" },
+    [id]: "  推理模型 🌿  ", removed: "未选择", same: " same ", blank: " ", number: 3,
+    secret: "模型 " + apiKey, line: "名称\n", hidden: "名\u202e称", object: { title: "对象" },
+    ["__proto__"]: "原型", constructor: "构造", prototype: "属性",
+    get getter() { throw Error("不应访问"); },
+  };
+  const models = [" " + id + " ", id, "same", "blank", "number", "secret", "line", "hidden", "object",
+    "__proto__", "constructor", "prototype", "inherited", "getter"];
+  for (const protocol of ["openai", "anthropic", "gemini"]) {
+    const cfg = validate({ ...profile, protocol, apiKey: " " + apiKey + " ", models, modelTitles });
+    assert.deepEqual(cfg.modelTitles, { [id]: "推理模型 🌿" });
+    const request = payload(cfg, cfg.models[0], [], []);
+    if (protocol === "gemini") assert.match(request.path, /^\/models\/owner\/model%3Atag:/);
+    else assert.equal(request.body.model, id);
+    assert.ok(!JSON.stringify(request).includes("推理模型"));
+  }
+  for (const titles of [undefined, null, [], "名称", { [id]: id }, { extra: "不保留" }]) {
+    assert.ok(!Object.hasOwn(validate({ ...profile, modelTitles: titles }), "modelTitles"));
+  }
+});
+
 test("explicit model discovery, pagination and provider-specific headers", async t => {
   const { requests, replies, config, apiKey } = await fixture(t);
   replies.push(
@@ -140,6 +165,43 @@ test("OpenAI stream renders before completion, assembles tool fragments and reda
   assert.match(steps.join(""), /写入文件/);
   assert.ok(!JSON.stringify([result, deltas, steps]).includes("internal-only"));
   assert.ok(!JSON.stringify([result, deltas, steps, ...requests.map(item => item.body)]).includes(apiKey));
+});
+
+test("truncated replies retain ordinary text after split secrets without executing tools", async t => {
+  const { send, config, replies, requests, cwd, deltas, steps } = await fixture(t);
+  config.apiKey = "fake-ABC1";
+  const call = tool("stale", "write_file", { path: "stale", content: "unwanted" });
+  for (const [reason, error] of [["length", /单次输出上限/], [undefined, /未正常结束/]]) {
+    replies.push(sse(chunk({ content: "结果fake-" }), chunk({ content: "ABC1，末尾f" }),
+      chunk({ content: "a", tool_calls: [call] }, reason)));
+    await assert.rejects(send({ mode: "edit" }), error);
+    assert.equal(deltas.splice(0).join(""), "结果〔密钥已隐藏〕，末尾fa");
+  }
+  assert.equal(requests.length, 2);
+  assert.deepEqual(steps, []);
+  assert.deepEqual(await fs.readdir(cwd), []);
+});
+
+test("interrupted streams preserve transport errors and never retry a failed text callback", async () => {
+  const { parse } = require("../lib/api-protocols.cjs");
+  const config = { ...profile, apiKey: "fake-ABC1" };
+  const failure = new Error("断流");
+  async function* interrupted() {
+    yield chunk({ content: "片段fa" });
+    throw failure;
+  }
+  const deltas = [];
+  await assert.rejects(parse(config, interrupted(), undefined, value => deltas.push(value)), e => e === failure);
+  assert.deepEqual(deltas, ["片段", "fa"]);
+  let attempts = 0;
+  await assert.rejects(parse(config, interrupted(), undefined, () => {
+    attempts++;
+    throw new Error("接收失败");
+  }), /接收失败/);
+  assert.equal(attempts, 1);
+  await assert.rejects(parse(config, interrupted(), undefined, value => {
+    if (value === "fa") throw new Error("末尾接收失败");
+  }), e => e === failure);
 });
 
 test("ordinary JSON without credentials or a workspace can directly address an unlisted model", async t => {
@@ -273,8 +335,11 @@ test("abort while waiting for headers, while streaming, and before a directory r
     error.name === "AbortError" && !error.message.includes(apiKey));
   await assert.rejects(directory(config, { signal: ctrl.signal }), { name: "AbortError" });
   const live = new AbortController();
-  replies.push(res => res.write(sse(chunk({ content: "部分" }))));
-  await assert.rejects(send({ signal: live.signal, onText() { live.abort(); } }), { name: "AbortError" });
+  replies.push(res => res.write(sse(chunk({ content: "部分fi" }))));
+  const received = [];
+  await assert.rejects(send({ signal: live.signal, onText(value) { received.push(value); live.abort(); } }),
+    { name: "AbortError" });
+  assert.deepEqual(received, ["部分"]);
   const beforeWrite = new AbortController();
   const call = tool("none", "write_file", { path: "stale", content: "unwanted" });
   replies.push(sse(chunk({ tool_calls: [call] }, "tool_calls")));

@@ -9,6 +9,20 @@ struct DeviceRecord: Codable, Equatable {
     var pendingAnswers: [QuestionReply]?
     // Older builds had a fixed relay. They carry a token but no address.
     var address: String?
+    // Older records only contain the unconfirmed request.
+    var recentReceipts: [AcceptedTask]? = nil
+    var rejectedTask: RejectedTask? = nil
+    // Local version of each editor when a task or answer first entered the outbox.
+    // Old records have no versions. Their receipts cannot clear a new editor.
+    var pendingDraftRevisions: [String: UUID]? = nil
+    // Only a fingerprint of the operation being answered, never the text of an approval.
+    var pendingQuestionBases: [String: Data]? = nil
+}
+
+// The pairing may exist but be inaccessible during a locked cold launch.
+enum DeviceVaultReadFailure: LocalizedError {
+    case protectedDataUnavailable
+    var errorDescription: String? { LinkFailure.storage.errorDescription }
 }
 
 protocol DeviceVault {
@@ -32,6 +46,7 @@ struct KeychainVault: DeviceVault {
         options[kSecReturnData as String] = true
         let status = SecItemCopyMatching(options as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
+        if status == errSecInteractionNotAllowed { throw DeviceVaultReadFailure.protectedDataUnavailable }
         guard status == errSecSuccess, let data = item as? Data,
             let record = try? JSONDecoder().decode(DeviceRecord.self, from: data)
         else { throw LinkFailure.storage }

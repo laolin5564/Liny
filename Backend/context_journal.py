@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import defaultdict, deque
 
 import team_brief
 
@@ -85,8 +85,8 @@ _SEGMENT = re.compile(r"[^\n。！？!?；;]+[。！？!?；;]*")
 _FENCE = re.compile(r"```.*?```", re.DOTALL)
 # A reply may discuss these tags. Remove them only where a model would emit them.
 _THINKING = re.compile(
-    r"\A\s*<(think|thinking|reasoning)>.*?(?:</\1>|\Z)"
-    r"|^[ \t]*<(think|thinking|reasoning)>.*?</\2>",
+    r"(?:\A\s*|^[ \t]*)<(think|thinking|reasoning)>.*?(?:</\1>|\Z)"
+    r"(?:[ \t]*<(think|thinking|reasoning)>.*?(?:</\2>|\Z))*",
     re.I | re.DOTALL | re.MULTILINE,
 )
 _TOKEN = re.compile(
@@ -225,7 +225,6 @@ def entries(row, number):
         question = "本轮分工：" + row["assignment"] + "\n" + question
     if question.strip():
         result.append({"role": "user", "text": question, **common})
-    answered = False
     for block in row.get("blocks") or []:
         if not isinstance(block, dict):
             continue
@@ -237,7 +236,6 @@ def entries(row, number):
                 message["merge"] = merge
                 merges.append((1, f"{_title(provider)} 的改动：{merge}"))
             result.append(message)
-            answered = True
             continue
         text = block.get("body")
         if not isinstance(text, str) or not text.strip():
@@ -247,10 +245,11 @@ def entries(row, number):
             result.append(
                 {"role": "assistant", "provider": provider, "text": text, **common}
             )
-            answered = True
         elif block.get("kind") == "steer" and block.get("state") == "sent":
             result.append({"role": "user", "kind": "steer", "text": text, **common})
-    if phase != "done" and not answered:
+    if phase != "done" and not any(
+        m["role"] == "assistant" and visible_answer(m["text"]).strip() for m in result
+    ):
         return []
     result.extend(
         {"role": "engine", "tier": tier, "text": text, "round": number}
@@ -260,6 +259,14 @@ def entries(row, number):
 
 
 # Messages and quotations
+
+
+def visible_answer(text):
+    """Keep the same assistant text in import receipts and quoted history."""
+    if "<" not in text:
+        return text
+    visible = _THINKING.sub("", text)
+    return text if visible == text else visible.lstrip()
 
 
 def clean(messages):
@@ -274,8 +281,7 @@ def clean(messages):
         if not isinstance(text, str):
             continue
         if message["role"] == "assistant":
-            visible = _THINKING.sub("", text)
-            text = text if visible == text else visible.lstrip()
+            text = visible_answer(text)
         text = redact(text)
         if text.strip():
             result.append({"number": number, **message, "text": text})
@@ -327,14 +333,15 @@ def _excerpt(text, size, tail):
 
 
 def _fitted(record, key, text, room, tail=0.5):
-    """Encode one excerpt within room. Escaped characters can be six times longer."""
+    """Return the encoded line and the excerpt it covers, before JSON escaping."""
     size = min(len(text), max(room, 0))
     while size > MARKER or size == len(text):
-        line = _json({**record, key: _excerpt(text, size, tail)})
+        excerpt = _excerpt(text, size, tail)
+        line = _json({**record, key: excerpt})
         if len(line) <= room:
-            return line
+            return line, _flat(excerpt)
         size = min(size - 1, size * room // len(line))
-    return ""
+    return "", ""
 
 
 def _ending(text):
@@ -365,7 +372,10 @@ def _signals(text, rules):
         for tier, label, pattern in rules:
             hit = pattern.search(segment)
             if hit:
-                if len(segment) < 16 and index + 1 < len(segments):
+                if (
+                    len(segment) < 16 and index + 1 < len(segments)
+                    and segment[-1] not in "。！？!?；;"
+                ):
                     segment += " " + segments[index + 1]  # A heading and its content.
                 yield tier, label, _around(segment, hit.start(), POINT)
                 break
@@ -388,27 +398,45 @@ def _points(messages):
                 hits.extend(_signals(text, USER_RULES))
         else:
             hits = _signals(text, USER_RULES)
-        seen = Counter()
-        for tier, label, excerpt in hits:
-            if seen[tier] < MAX_POINTS:
+        # A correction at the end of a list supersedes its earlier entries.
+        # Keep the original position separately from the order used for budgeting.
+        groups = defaultdict(lambda: deque(maxlen=MAX_POINTS))
+        for position, (tier, label, excerpt) in enumerate(hits):
+            group = groups[tier]
+            if role == "user" or len(group) < MAX_POINTS:
+                group.append((position, label, excerpt))
+        for tier, group in groups.items():
+            for offset, (position, label, excerpt) in enumerate(group):
+                order = len(group) - 1 - offset if role == "user" else offset
                 result.append(
                     dict(
-                        role=role, index=index, tier=tier, order=seen[tier],
+                        role=role, index=index, tier=tier, order=order, position=position,
                         label=label, text=excerpt, message=message,
                     )
                 )
-            seen[tier] += 1
     return result
 
 
 def _choose(points, room, render):
     """Pick by importance, then recency, with a guaranteed share for each origin."""
     shares = {"user": room * 11 // 20, "engine": room // 4, "assistant": room // 5}
-    picked, waiting, seen = [], [], set()
-    for point in sorted(points, key=lambda p: (p["tier"], p["order"], -p["index"])):
-        if (point["role"], point["text"]) in seen:
-            continue  # The newest copy of a repeated sentence is enough.
-        seen.add((point["role"], point["text"]))
+    # Deduplicate before ranking: the newest occurrence may be further down
+    # its message. Identical claims by different providers are distinct.
+    newest = {}
+    last_message, origin = None, ""
+    for point in points:
+        message = point["message"]
+        if message is not last_message:
+            origin = _json(_public(message))
+            last_message = message
+        key = (origin, point["text"])
+        previous = newest.get(key)
+        if previous is None or (point["index"], point["position"]) > (
+            previous["index"], previous["position"]
+        ):
+            newest[key] = point
+    picked, waiting = [], []
+    for point in sorted(newest.values(), key=lambda p: (p["tier"], p["order"], -p["index"])):
         point = {**point, "line": render(point)}
         cost = len(point["line"]) + 1
         if cost <= shares[point["role"]]:
@@ -422,7 +450,7 @@ def _choose(points, room, render):
         if cost <= room:
             room -= cost
             picked.append(point)
-    return sorted(picked, key=lambda p: (p["index"], p["tier"], p["order"]))
+    return sorted(picked, key=lambda p: (p["index"], p["position"]))
 
 
 def _point_json(point):
@@ -444,6 +472,17 @@ def _positions(messages):
     return users, spoken
 
 
+def _unquoted(points, quoted):
+    """Only remove points covered by the same message. None means a full quote."""
+    for point in points:
+        index = point["index"]
+        if index in quoted:
+            excerpt = quoted[index]
+            if excerpt is None or _flat(point["text"].strip("…")) in excerpt:
+                continue
+        yield point
+
+
 def compact(messages, budget):
     """Quote everything if it fits, else the goal, key points and recent messages.
 
@@ -458,44 +497,62 @@ def compact(messages, budget):
         return joined
     users, spoken = _positions(messages)
 
-    def quote(index, room, tail):
+    def quote(index, room, tail=None):
         message = messages[index]
         record = {**_public(message), "来源": _source(message)}
-        whole = _json({**record, "text": message["text"]})
-        if len(whole) <= room:
-            return whole, True
-        return _fitted(record, "节选", message["text"], room, tail), False
+        text = message["text"]
+        if len(text) <= room:
+            whole = _json({**record, "text": text})
+            if len(whole) <= room:
+                return whole, None
+        if tail is None:
+            return "", ""
+        return _fitted(record, "节选", text, room, tail)
 
     if budget < MIN_DIGEST:
+        if users and users[-1] != spoken[-1]:
+            request, _ = quote(users[-1], budget // 2, 0.5)
+            if request:
+                answer, _ = quote(spoken[-1], budget - len(request) - 1, 0.75)
+                return request + ("\n" + answer if answer else "")
         return quote(spoken[-1], budget, 0.75)[0]
     room = budget - len(NOTICE) - 1 - sum(len(title) + 1 for title in HEADINGS)
     points = _choose(_points(messages), room * 2 // 5, _point_json)
-    left = room - sum(len(point["line"]) + 1 for point in points)
+    reserved = sum(len(point["line"]) + 1 for point in points)
+    left = room - reserved
+    recent, quoted = {}, {}
     opening = ""
-    if users:
-        opening, _ = quote(users[0], min(OPENING, room // 8), 0.2)
-        left -= len(opening) + 1
+    if len(users) > 1:
+        opening, excerpt = quote(users[0], min(OPENING, room // 8), 0.2)
+        if opening:
+            quoted[users[0]] = excerpt
+            left -= len(opening) + 1
 
-    recent, complete = {}, set()
-
-    def keep(index, line, whole):
+    def keep(index, line, excerpt):
         nonlocal left
         if line:
             recent[index] = line
+            quoted[index] = excerpt
             left -= len(line) + 1
-            if whole:
-                complete.add(index)
 
     if users and users[-1] != spoken[-1]:
         keep(users[-1], *quote(users[-1], left // 3 - 1, 0.5))
     keep(spoken[-1], *quote(spoken[-1], left // 2 - 1, 0.75))
+    # Spend space reclaimed from overlapping excerpts on earlier exchanges.
+    points = list(_unquoted(points, quoted))
+    left += reserved - sum(len(p["line"]) + 1 for p in points)
     misses = 0
     for index in reversed(spoken):
         if index in recent:
             continue
-        line, whole = quote(index, left // 2 - 1, 0.75)
-        if whole:
-            keep(index, line, True)
+        line, _ = quote(index, left // 2 - 1)
+        if line:
+            if index in quoted:  # Upgrade an opening excerpt to the entire question.
+                left += len(opening) + 1
+                opening = ""
+            keep(index, line, None)
+            continue
+        if index in quoted:
             continue
         # Only the conclusion of an oversized message. Older ones stay reachable.
         message = messages[index]
@@ -505,16 +562,14 @@ def compact(messages, budget):
                 {**_public(message), "来源": _source(message), "结尾节选": ending}
             )
             if len(line) < left // 2:
-                keep(index, line, False)
+                keep(index, line, _flat(ending))
         misses += 1
         if misses == 3:
             break
 
-    if users and users[0] in complete:
-        opening = ""
     sections = (
         [opening] if opening else [],
-        [point["line"] for point in points if point["index"] not in complete],
+        [point["line"] for point in _unquoted(points, quoted)],
         [recent[index] for index in sorted(recent)],
     )
     parts = [NOTICE]
@@ -558,16 +613,16 @@ def brief(rows, budget=6000):
         "最近的要求与答复",
     )
     room = budget - len(header) - 1 - sum(len(title) + 2 for title in titles)
-    complete = set()
+    quoted = {}
 
     def quote(index, size, tail):
         label, text = _speaker(messages[index]), _flat(messages[index]["text"])
         size -= len(label)
-        if len(text) <= size:
-            complete.add(index)
-        elif size <= MARKER:
+        if len(text) > size and size <= MARKER:
             return []
-        return [label + _excerpt(text, size, tail)]
+        excerpt = _excerpt(text, size, tail)
+        quoted[index] = None if len(text) <= size else excerpt
+        return [label + excerpt]
 
     goal = quote(users[0], room // 6, 0.2) if len(users) > 1 else []
     latest = quote(users[-1], room // 5, 0.5) if users else []
@@ -576,9 +631,7 @@ def brief(rows, budget=6000):
         if users and answers[-1] < users[-1]:
             latest.reverse()
     left = room - sum(len(line) + 1 for line in goal + latest)
-    points = _choose(
-        [p for p in _points(messages) if p["index"] not in complete], left, _point_text
-    )
+    points = _choose(_unquoted(_points(messages), quoted), left, _point_text)
     sections = (
         goal,
         *([p["line"] for p in points if p["role"] == role]

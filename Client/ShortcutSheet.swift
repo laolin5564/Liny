@@ -1,3 +1,4 @@
+import Accessibility
 import AppKit
 import SwiftUI
 
@@ -27,6 +28,7 @@ enum ShortcutAction: Equatable, Sendable {
     case openProject
     case addAttachment
     case focusComposer
+    case findInConversation
     case searchConversations
     case previousConversation
     case nextConversation
@@ -44,6 +46,11 @@ enum ShortcutAction: Equatable, Sendable {
     case taskBoard
     case usageSummary
     case discovery
+    case switchConversation
+    case largeDraft
+    case previousTab
+    case lastViewedTab
+    case nextTab
     case reopenTab
     case settings(SettingsPage)
 }
@@ -56,6 +63,8 @@ struct ShortcutItem: Identifiable, Equatable, Sendable {
     let keys: [String]
     let keywords: [String]
     let action: ShortcutAction?
+    let searchableText: String
+    let keyForms: [String]
 
     init(
         id: String, category: ShortcutCategory, title: String, detail: String, keys: [String],
@@ -68,33 +77,56 @@ struct ShortcutItem: Identifiable, Equatable, Sendable {
         self.keys = keys
         self.keywords = keywords
         self.action = action
+        searchableText = ([title, detail, category.rawValue, keys.joined(separator: " ")] + keywords)
+            .joined(separator: "\n")
+        let combinations = [keys.joined()] + keywords.filter { $0.contains("⌥") || $0.contains("+") }
+        keyForms = combinations.map { ShortcutCatalog.normalizeKeyQuery($0) }
     }
 
-    var keyText: String { keys.joined(separator: " ") }
+    // VoiceOver can skip punctuation entirely at the user's preferred verbosity.
+    private static let spokenNames = [
+        "⌘": "Command", "⌥": "Option", "⌃": "Control", "⇧": "Shift",
+        "↩": "回车", "↑": "向上键", "↓": "向下键", "@": "艾特",
+        "/": "斜杠", ",": "逗号", ".": "句点", "[": "左方括号", "]": "右方括号",
+        "1–4": "1 至 4", "1–7": "1 至 7",
+    ]
+
+    var keyText: String {
+        if keys == ["↑", "↓"] { return "向上键或向下键" }
+        return keys.map { Self.spokenNames[$0] ?? $0 }.joined(separator: " ")
+    }
 }
 
 enum ShortcutCatalog {
+    // Both variants are immutable. A keypress need only normalize the query.
+    private static let full = makeItems(claudeEnabled: true)
+    private static let standard = makeItems(claudeEnabled: false).filter { $0.id != "settings.claudeModels" }
+
     static func items(claudeEnabled: Bool = true) -> [ShortcutItem] {
+        claudeEnabled ? full : standard
+    }
+
+    private static func makeItems(claudeEnabled: Bool) -> [ShortcutItem] {
         [
             // 输入与编辑
             ShortcutItem(
                 id: "composer.send", category: .composer,
                 title: "发送消息 / 引导任务",
-                detail: "发送当前草稿；任务执行中回车可立即引导当前任务",
+                detail: "发送当前草稿。任务支持引导时，回车可直接补充要求",
                 keys: ["↩"],
                 keywords: ["send", "enter", "return", "steer", "发送", "提交", "引导"]
             ),
             ShortcutItem(
                 id: "composer.newline", category: .composer,
                 title: "输入换行",
-                detail: "在输入框中插入新行，不影响中文输入法选词",
+                detail: "在输入框中插入新行，也可用 ⌥↩",
                 keys: ["⇧", "↩"],
                 keywords: ["newline", "shift", "option", "alt", "⌥↩", "回车", "换行", "多行"]
             ),
             ShortcutItem(
                 id: "composer.queue", category: .composer,
                 title: "加入发送队列",
-                detail: "当前任务执行中按顺序排队发送，不打断进行中的任务",
+                detail: "任务执行中将草稿排队发送。当前没有运行中的任务时直接发送",
                 keys: ["⌘", "↩"],
                 keywords: ["queue", "cmd+enter", "command+return", "排队", "队列"]
             ),
@@ -116,10 +148,26 @@ enum ShortcutCatalog {
             ShortcutItem(
                 id: "composer.attach", category: .composer,
                 title: "添加图片或文件",
-                detail: "选择本机文件或图片加入草稿（也可直接 ⌘V 粘贴或拖入）",
+                detail: "选择本机文件或图片加入草稿，也可以直接拖入输入框",
                 keys: ["⇧", "⌘", "O"],
                 keywords: ["attach", "file", "image", "upload", "附件", "图片", "文件", "截图"],
                 action: .addAttachment
+            ),
+            ShortcutItem(
+                id: "composer.paste", category: .composer,
+                title: "粘贴到草稿", detail: "在输入框粘贴文字、截图或复制的文件",
+                keys: ["⌘", "V"], keywords: ["paste", "clipboard", "剪贴板", "附件", "图片"]
+            ),
+            ShortcutItem(
+                id: "composer.reply", category: .composer,
+                title: "回复待答问题", detail: "在问题卡片的答复框中，把输入的文字发回原对话",
+                keys: ["⌘", "↩"], keywords: ["answer", "reply", "提问", "回答"]
+            ),
+            ShortcutItem(
+                id: "composer.largeDraft", category: .composer,
+                title: "大窗编辑草稿", detail: "在独立编辑区写长消息，回车换行，修改同步到原草稿",
+                keys: ["⌥", "⌘", "L"], keywords: ["draft", "放大", "长文", "草稿"],
+                action: .largeDraft
             ),
             ShortcutItem(
                 id: "composer.stop", category: .composer,
@@ -155,9 +203,17 @@ enum ShortcutCatalog {
                 action: .openProject
             ),
             ShortcutItem(
+                id: "chat.find", category: .conversation,
+                title: "查找当前对话",
+                detail: "按提问、回答、引导、成员回复或文件名查找，使用上下方向键和回车跳转",
+                keys: ["⌘", "F"],
+                keywords: ["find", "message", "查找", "本轮", "对话", "文件名"],
+                action: .findInConversation
+            ),
+            ShortcutItem(
                 id: "chat.search", category: .conversation,
                 title: "搜索对话",
-                detail: "打开侧栏并聚焦搜索框，按标题、项目或消息内容检索",
+                detail: "在侧栏按标题、项目、消息或改动路径检索。用 ↑↓ 选择，回车打开",
                 keys: ["⌘", "K"],
                 keywords: ["search", "find", "sidebar", "搜索", "查找", "对话"],
                 action: .searchConversations
@@ -179,6 +235,28 @@ enum ShortcutCatalog {
                 action: .nextConversation
             ),
             ShortcutItem(
+                id: "chat.switch", category: .conversation,
+                title: "切换对话与草稿", detail: "按项目、标题或草稿内容查找，也能找回已关闭标签里的草稿",
+                keys: ["⌥", "⌘", "K"], keywords: ["switch", "未读", "进行中", "已打开"],
+                action: .switchConversation
+            ),
+            ShortcutItem(
+                id: "chat.lastViewed", category: .conversation,
+                title: "切回上次查看的标签", detail: "在最近查看的两个已打开标签之间来回切换",
+                keys: ["⌥", "⌘", "J"], keywords: ["recent", "tab", "上次", "最近", "来回"],
+                action: .lastViewedTab
+            ),
+            ShortcutItem(
+                id: "chat.previousTab", category: .conversation,
+                title: "上一个标签", detail: "按标签栏顺序向左循环切换",
+                keys: ["⌃", "⇧", "Tab"], keywords: ["previous", "tab"], action: .previousTab
+            ),
+            ShortcutItem(
+                id: "chat.nextTab", category: .conversation,
+                title: "下一个标签", detail: "按标签栏顺序向右循环切换",
+                keys: ["⌃", "Tab"], keywords: ["next", "tab"], action: .nextTab
+            ),
+            ShortcutItem(
                 id: "chat.reopenTab", category: .conversation,
                 title: "恢复刚关闭的标签",
                 detail: "重新打开最近一次关闭的对话标签页",
@@ -189,7 +267,7 @@ enum ShortcutCatalog {
             ShortcutItem(
                 id: "chat.team", category: .conversation,
                 title: "多人协作",
-                detail: "创建多智能体独立对话组，支持并行、汇总与竞赛",
+                detail: "为多位成员分配任务，可选并行、汇总、接力、复核或竞赛",
                 keys: ["⇧", "⌘", "T"],
                 keywords: ["team", "collab", "multi", "多人", "协作", "团队", "竞赛"],
                 action: .prepareTeam
@@ -295,7 +373,7 @@ enum ShortcutCatalog {
             ShortcutItem(
                 id: "workspace.discovery", category: .workspace,
                 title: "导入已有会话与项目",
-                detail: "扫描并导入本机 Claude、Codex、Antigravity 的历史会话",
+                detail: "按项目或来源查找并导入已启用的智能体历史会话",
                 keys: ["⌥", "⌘", "O"],
                 keywords: ["discovery", "import", "history", "导入", "历史", "发现"],
                 action: .discovery
@@ -312,7 +390,7 @@ enum ShortcutCatalog {
             ShortcutItem(
                 id: "settings.claudeModels", category: .settings,
                 title: "切换 Claude 快捷模型",
-                detail: "在 Opus、Fable、Sonnet、Haiku 之间快速切换（需启用 Claude）",
+                detail: "1 至 4 依次对应 Opus、Fable、Sonnet、Haiku，可用项见「模型」菜单",
                 keys: ["⌘", "1–4"],
                 keywords: ["model", "claude", "opus", "fable", "sonnet", "haiku", "模型", "切换"]
             ),
@@ -361,7 +439,7 @@ enum ShortcutCatalog {
             ShortcutItem(
                 id: "sheet.navigate", category: .sheets,
                 title: "上下选择列表项",
-                detail: "在引用选择、快速打开、快捷操作列表中移动高亮项",
+                detail: "在速查、引用选择、快速打开和快捷操作中移动高亮项",
                 keys: ["↑", "↓"],
                 keywords: ["up", "down", "arrow", "list", "列表", "选择", "预览"]
             ),
@@ -373,9 +451,29 @@ enum ShortcutCatalog {
                 keywords: ["filter", "reference", "引用", "筛选", "类型"]
             ),
             ShortcutItem(
+                id: "sheet.toggleReference", category: .sheets,
+                title: "勾选或取消引用", detail: "在引用列表中切换高亮项的选中状态。选好后按 ⌘↩ 完成",
+                keys: ["↩"], keywords: ["reference", "多选", "回车"]
+            ),
+            ShortcutItem(
+                id: "sheet.inboxBack", category: .sheets,
+                title: "返回收件箱列表", detail: "从「对照结果」返回任务列表",
+                keys: ["⌘", "["], keywords: ["inbox", "back", "比较"]
+            ),
+            ShortcutItem(
+                id: "sheet.previousOverlap", category: .sheets,
+                title: "上一个重叠文件", detail: "在收件箱对照结果中循环查看多个任务共同改动的文件",
+                keys: ["⌥", "⌘", "↑"], keywords: ["inbox", "previous", "对比"]
+            ),
+            ShortcutItem(
+                id: "sheet.nextOverlap", category: .sheets,
+                title: "下一个重叠文件", detail: "在收件箱对照结果中循环查看多个任务共同改动的文件",
+                keys: ["⌥", "⌘", "↓"], keywords: ["inbox", "next", "对比"]
+            ),
+            ShortcutItem(
                 id: "sheet.confirm", category: .sheets,
                 title: "确认弹窗提交",
-                detail: "在引用选择、快速打开、快捷操作、多人协作中确认并执行",
+                detail: "确认引用或协作，在快捷操作中把选中内容插入草稿",
                 keys: ["⌘", "↩"],
                 keywords: ["confirm", "submit", "done", "确认", "完成", "插入"]
             ),
@@ -387,16 +485,65 @@ enum ShortcutCatalog {
                 keywords: ["save", "保存", "表单"]
             ),
             ShortcutItem(
+                id: "sheet.replaceDraft", category: .sheets,
+                title: "查找与替换草稿内容", detail: "在大窗编辑草稿时，打开查找与替换栏",
+                keys: ["⌘", "F"], keywords: ["find", "replace", "draft"]
+            ),
+            ShortcutItem(
                 id: "sheet.findSource", category: .sheets,
                 title: "源码内查找",
-                detail: "在差异面板或源码预览中搜索文本",
+                detail: "在差异或源码预览中搜索文本，大文件仅查找当前页",
                 keys: ["⌘", "F"],
                 keywords: ["find", "source", "code", "查找", "源码"]
             ),
             ShortcutItem(
+                id: "sheet.nextSourceMatch", category: .sheets,
+                title: "下一个匹配项", detail: "在源码预览中跳到下一处匹配的文本",
+                keys: ["⌘", "G"], keywords: ["next", "match", "查找"]
+            ),
+            ShortcutItem(
+                id: "sheet.previousSourceMatch", category: .sheets,
+                title: "上一个匹配项", detail: "在源码预览中跳到上一处匹配的文本",
+                keys: ["⇧", "⌘", "G"], keywords: ["previous", "match", "查找"]
+            ),
+            ShortcutItem(
+                id: "sheet.quoteSource", category: .sheets,
+                title: "引用源码到草稿",
+                detail: "快速打开文件后，引用选中的代码。未选中时引用光标所在行",
+                keys: ["⌘", "↩"],
+                keywords: ["quote", "source", "代码", "引用", "行号"]
+            ),
+            ShortcutItem(
+                id: "sheet.focusPath", category: .sheets,
+                title: "回到文件搜索框", detail: "在快速打开中重新输入文件名、路径或目标行号",
+                keys: ["⌘", "L"], keywords: ["path", "file", "跳转"]
+            ),
+            ShortcutItem(
+                id: "sheet.focusSearch", category: .sheets,
+                title: "回到面板搜索框",
+                detail: "在速查、对话查找、归档、快捷操作、引用、工作树、定时任务、收件箱、看板和项目记忆中聚焦搜索框",
+                keys: ["⌘", "F"],
+                keywords: ["filter", "search", "筛选"]
+            ),
+            ShortcutItem(
+                id: "sheet.newAction", category: .sheets,
+                title: "新建快捷操作", detail: "在快捷操作列表中新建提示词或终端命令",
+                keys: ["⌥", "⌘", "N"], keywords: ["snippet", "action"]
+            ),
+            ShortcutItem(
+                id: "sheet.editAction", category: .sheets,
+                title: "编辑快捷操作", detail: "在快捷操作中修改选中的提示词或命令",
+                keys: ["⌥", "⌘", "E"], keywords: ["edit", "action"]
+            ),
+            ShortcutItem(
+                id: "sheet.copyAction", category: .sheets,
+                title: "复制快捷操作", detail: "复制快捷操作全文，或在对话查找中复制完整消息或文件路径",
+                keys: ["⇧", "⌘", "C"], keywords: ["copy", "action"]
+            ),
+            ShortcutItem(
                 id: "sheet.refreshDiscovery", category: .sheets,
-                title: "刷新历史扫描",
-                detail: "在「已有会话与项目」面板中重新扫描本地会话",
+                title: "刷新当前列表",
+                detail: "刷新对话查找、快速打开、快捷操作、Git 工作树或已有会话与项目的列表",
                 keys: ["⌘", "R"],
                 keywords: ["refresh", "rescan", "刷新", "扫描"]
             ),
@@ -411,37 +558,117 @@ enum ShortcutCatalog {
     }
 
     static func normalizeKeyQuery(_ text: String) -> String {
-        var value = text.lowercased()
+        var value = text.folding(options: .widthInsensitive, locale: nil).lowercased()
         let replacements: [(String, String)] = [
             ("command", "⌘"), ("cmd", "⌘"),
             ("shift", "⇧"),
             ("option", "⌥"), ("opt", "⌥"), ("alt", "⌥"),
             ("control", "⌃"), ("ctrl", "⌃"),
-            ("return", "↩"), ("enter", "↩"),
-            ("escape", "esc"),
+            ("return", "↩"), ("enter", "↩"), ("回车", "↩"),
+            ("escape", "esc"), ("tab", "⇥"),
             ("+", ""), (" ", ""),
         ]
         for (source, target) in replacements {
             value = value.replacingOccurrences(of: source, with: target)
         }
-        return value
+        // The same Mac chord is commonly written as cmd+shift+p, ⇧⌘P or ⌘⇧P.
+        let modifiers = "⌃⌥⇧⌘"
+        let ordered = String(modifiers.filter { value.contains($0) })
+        let key = String(value.filter { !modifiers.contains($0) })
+        switch key {
+        case "up", "uparrow", "arrowup", "上箭头", "向上键": return ordered + "↑"
+        case "down", "downarrow", "arrowdown", "下箭头", "向下键": return ordered + "↓"
+        case "。", "句点": return ordered + "."
+        case "逗号": return ordered + ","
+        case "斜杠": return ordered + "/"
+        case "【", "左方括号": return ordered + "["
+        case "】", "右方括号": return ordered + "]"
+        default: return ordered + key
+        }
+    }
+
+    private struct Term {
+        let word: String
+        let normalized: String
+        let key: Character?
+
+        init(_ word: String) {
+            self.word = word
+            let normalized = ShortcutCatalog.normalizeKeyQuery(word)
+            self.normalized = normalized
+            let suffix = normalized.drop(while: { "⌃⌥⇧⌘".contains($0) })
+            key = suffix.count == 1 && normalized.count > 1 ? suffix.first : nil
+        }
+
+        var isModifier: Bool {
+            !normalized.isEmpty && normalized.allSatisfy { "⌃⌥⇧⌘".contains($0) }
+        }
+
+        static func split(_ text: String) -> [Term] {
+            let parts = text.split(whereSeparator: \.isWhitespace).map { Term(String($0)) }
+            var terms: [Term] = []
+            var modifiers = ""
+            for part in parts {
+                if part.isModifier {
+                    modifiers += part.normalized
+                    continue
+                }
+                if !modifiers.isEmpty {
+                    if part.word == "+" || part.word == "＋" { continue }
+                    let chord = Term(modifiers + part.normalized)
+                    if chord.key != nil {
+                        terms.append(chord)
+                        modifiers = ""
+                        continue
+                    }
+                    terms.append(Term(modifiers))
+                    modifiers = ""
+                }
+                terms.append(part)
+            }
+            if !modifiers.isEmpty { terms.append(Term(modifiers)) }
+            return terms
+        }
+
+        func matches(_ item: ShortcutItem) -> Bool {
+            if let key {
+                // A complete chord must match all modifiers, even inside a longer query.
+                return item.keyForms.contains { form in
+                    if form == normalized { return true }
+                    guard let digit = key.wholeNumberValue, digit > 0, let end = form.last?.wholeNumberValue,
+                        form.hasSuffix("1–\(end)")
+                    else { return false }
+                    return digit <= end && form.dropLast(3) == normalized.dropLast()
+                }
+            }
+            return item.searchableText.localizedStandardContains(word)
+                || (!normalized.isEmpty && item.keyForms.contains { $0.contains(normalized) })
+        }
     }
 
     static func search(
         query: String, category: ShortcutCategory? = nil, claudeEnabled: Bool = true
     ) -> [ShortcutItem] {
         let base = items(claudeEnabled: claudeEnabled).filter { category == nil || $0.category == category }
-        let terms = query.trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-        guard !terms.isEmpty else { return base }
-        return base.filter { item in
-            let compactKeys = item.keys.joined().lowercased()
-            let haystack = [item.title, item.detail, item.category.rawValue, item.keyText] + item.keywords
-            return terms.allSatisfy { term in
-                if haystack.contains(where: { $0.localizedCaseInsensitiveContains(term) }) { return true }
-                let normalized = normalizeKeyQuery(term)
-                return !normalized.isEmpty && compactKeys.contains(normalized)
+        let text = query.trimmed
+        guard !text.isEmpty else { return base }
+        let whole = Term(text)
+        if whole.key != nil || !text.contains(where: \.isWhitespace) { return base.filter(whole.matches) }
+        let terms = Term.split(text)
+        return base.filter { item in terms.allSatisfy { $0.matches(item) } }
+    }
+
+    /// A title or keyword takes precedence over a passing mention in another command's description.
+    static func preferred(in items: [ShortcutItem], query: String) -> ShortcutItem? {
+        let text = query.trimmed
+        guard !text.isEmpty, items.count > 1 else { return items.first }
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        return items.first { $0.title.localizedCaseInsensitiveCompare(text) == .orderedSame }
+            ?? items.first { item in
+                item.keywords.contains { $0.localizedCaseInsensitiveCompare(text) == .orderedSame }
             }
-        }
+            ?? items.first { item in words.allSatisfy { item.title.localizedStandardContains($0) } }
+            ?? items.first
     }
 
     static func grouped(
@@ -458,160 +685,196 @@ enum ShortcutCatalog {
 
 struct ShortcutSheet: View {
     @EnvironmentObject private var ws: Workspace
+    @Environment(\.workspacePanel) private var panel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var category: ShortcutCategory?
-    @FocusState private var searching: Bool
+    @State private var selectedID: String?
+    @State private var focusRequest = 0
+    @State private var cache = ResultCache()
 
-    private var groups: [(category: ShortcutCategory, items: [ShortcutItem])] {
-        ShortcutCatalog.grouped(query: query, category: category, claudeEnabled: ws.isEnabled("claude"))
+    private struct Results {
+        let groups: [(category: ShortcutCategory, items: [ShortcutItem])]
+        let items: [ShortcutItem]
+        var selected: ShortcutItem?
+
+        init(query: String, category: ShortcutCategory?, claude: Bool) {
+            var groups = ShortcutCatalog.grouped(query: query, category: category, claudeEnabled: claude)
+            if !query.isEmpty,
+                let best = ShortcutCatalog.preferred(in: groups.flatMap(\.items), query: query),
+                let section = groups.firstIndex(where: { $0.category == best.category }),
+                let row = groups[section].items.firstIndex(where: { $0.id == best.id })
+            {
+                var group = groups.remove(at: section)
+                group.items.remove(at: row)
+                group.items.insert(best, at: 0)
+                groups.insert(group, at: 0)
+            }
+            let rows = groups.flatMap(\.items)
+            self.groups = groups
+            items = rows
+            selected = rows.first
+        }
     }
 
-    private var totalCount: Int {
-        groups.reduce(0) { $0 + $1.items.count }
+    // Arrow navigation and unrelated conversation updates reuse the last filtered groups.
+    private final class ResultCache {
+        private var last: (query: String, category: ShortcutCategory?, claude: Bool, results: Results)?
+
+        func resolve(_ query: String, _ category: ShortcutCategory?, claude: Bool, selection: String?) -> Results {
+            var rows: Results
+            if let last, last.query == query, last.category == category, last.claude == claude {
+                rows = last.results
+            } else {
+                rows = Results(query: query, category: category, claude: claude)
+                last = (query, category, claude, rows)
+            }
+            if let selection, let item = rows.items.first(where: { $0.id == selection }) {
+                rows.selected = item
+            }
+            return rows
+        }
+    }
+
+    private struct ScrollTarget: Equatable {
+        let query: String
+        let category: ShortcutCategory?
+        let id: String?
+    }
+
+    private var results: Results {
+        cache.resolve(query, category, claude: ws.isEnabled("claude"), selection: selectedID)
     }
 
     var body: some View {
+        let matches = results
         VStack(spacing: 0) {
-            header
+            HStack(spacing: 8) {
+                Image(systemName: "keyboard").foregroundStyle(Ink.accent).accessibilityHidden(true)
+                Text("快捷键速查").font(.system(size: 16, weight: .semibold))
+                Text("⌘/").font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.muted)
+                Spacer()
+                Button("完成") { dismiss() }.buttonStyle(SoftStyle())
+                    .accessibilityIdentifier("shortcutSheet.close")
+            }.padding(.horizontal, 19).frame(height: 49)
             searchAndFilters
             DividerLine()
-            content
+            content(matches)
             DividerLine()
-            footer
+            footer(matches)
         }
         .frame(width: 680, height: 504)
-        .background(Ink.canvas)
-        .foregroundStyle(Ink.text)
-        .tint(Ink.accent)
-        .onAppear {
-            DispatchQueue.main.async { searching = true }
-        }
+        .background(Ink.canvas).foregroundStyle(Ink.text).tint(Ink.accent)
+        .onExitCommand { escape() }
         .accessibilityIdentifier("shortcutSheet")
     }
 
-    private var header: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("快捷键速查").font(.system(size: 17, weight: .semibold))
-                Text("按 ⌘/ 随时打开，支持按功能名称、说明或按键搜索")
-                    .font(.system(size: 12)).foregroundStyle(Ink.muted)
-            }
-            Spacer(minLength: 8)
-            Button("完成") { dismiss() }
-                .buttonStyle(SoftStyle())
-                .keyboardShortcut(.cancelAction)
-                .accessibilityIdentifier("shortcutSheet.close")
-        }
-        .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 12)
-    }
-
     private var searchAndFilters: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(spacing: 9) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Ink.muted)
-                    .accessibilityHidden(true)
-                TextField("搜索快捷键，例如 侧栏、差异、引用、⌘P 或 ⇧⌘T", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13.5))
-                    .focused($searching)
-                    .accessibilityIdentifier("shortcutSheet.search")
-                    .onExitCommand {
-                        if query.isEmpty { dismiss() } else { query = "" }
-                    }
+                Image(systemName: "magnifyingglass").foregroundStyle(Ink.muted).accessibilityHidden(true)
+                FileSearchField(
+                    text: Binding(
+                        get: { query },
+                        set: { value in
+                            if value != query {
+                                query = value
+                                selectedID = nil
+                            }
+                        }),
+                    move: move, enter: activate, cancel: escape,
+                    placeholder: "搜索功能或组合键，例如「项目记忆」「⌘P」「cmd+回车」",
+                    label: "搜索快捷键", focusRequest: focusRequest
+                )
+                .frame(maxWidth: .infinity).frame(height: 22)
+                .accessibilityIdentifier("shortcutSheet.search")
                 if !query.isEmpty {
-                    IconAction("xmark.circle.fill", "清空搜索", size: 13, length: 20) { query = "" }
+                    IconAction("xmark.circle.fill", "清空搜索", size: 13, length: 20) { resetSearch() }
                 }
+                Button {
+                    focusRequest += 1
+                } label: {
+                    KeyCap(label: "⌘F")
+                }
+                .buttonStyle(.plain).keyboardShortcut("f")
+                .accessibilityLabel("回到搜索框").help("选中搜索词  ⌘F")
             }
-            .padding(.horizontal, 10).frame(height: 34)
+            .padding(.horizontal, 10).frame(height: 36)
             .background(Ink.input, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(searching ? Ink.accent.opacity(0.6) : Ink.rim)
-            )
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    categoryButton(nil, title: "全部", icon: "square.grid.2x2")
-                    ForEach(ShortcutCategory.allCases) { item in
-                        categoryButton(item, title: item.rawValue, icon: item.icon)
-                    }
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Ink.rim))
+
+            Picker(
+                "快捷键分类",
+                selection: Binding(
+                    get: { category },
+                    set: { value in
+                        category = value
+                        selectedID = nil
+                        focusRequest += 1
+                    })
+            ) {
+                Text("全部").tag(nil as ShortcutCategory?).accessibilityIdentifier("shortcutSheet.category.all")
+                ForEach(ShortcutCategory.allCases) { item in
+                    Text(item.rawValue).tag(Optional(item))
+                        .accessibilityIdentifier("shortcutSheet.category." + item.rawValue)
                 }
-            }.scrollBounceBehavior(.basedOnSize)
-        }
-        .padding(.horizontal, 20).padding(.bottom, 12)
-    }
-
-    private func categoryButton(_ value: ShortcutCategory?, title: String, icon: String) -> some View {
-        let selected = category == value
-        return Button {
-            category = value
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 11))
-                Text(title).font(.system(size: 12, weight: selected ? .semibold : .regular))
             }
-            .foregroundStyle(selected ? Ink.accent : Ink.muted)
-            .padding(.horizontal, 9).frame(height: 26)
-            .background(selected ? Ink.accent.opacity(0.11) : Ink.flat, in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? Ink.accent.opacity(0.35) : Ink.line))
+            .pickerStyle(.segmented).labelsHidden()
         }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("shortcutSheet.category." + (value?.rawValue ?? "all"))
+        .padding(.horizontal, 18).padding(.bottom, 12)
     }
 
-    @ViewBuilder private var content: some View {
-        if groups.isEmpty {
+    @ViewBuilder private func content(_ matches: Results) -> some View {
+        if matches.items.isEmpty {
             ContentUnavailableView {
                 Label("没有匹配的快捷键", systemImage: "keyboard")
             } description: {
-                Text("换个关键词试试，或切换到「全部」分类查看。")
+                Text(category == nil ? "可以输入功能名称，也可以直接输入组合键。" : "可以保留关键词，试试其他分类。")
             } actions: {
-                Button("清空筛选") {
-                    query = ""
-                    category = nil
-                }.buttonStyle(SoftStyle())
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if category != nil {
+                    Button("在全部分类中搜索") {
+                        category = nil
+                        selectedID = nil
+                        focusRequest += 1
+                    }.buttonStyle(SoftStyle())
+                }
+                Button("清空搜索") { resetSearch() }.buttonStyle(SoftStyle())
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(groups, id: \.category) { section in
-                        VStack(alignment: .leading, spacing: 6) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(matches.groups, id: \.category) { section in
                             HStack(spacing: 6) {
-                                Image(systemName: section.category.icon)
-                                    .font(.system(size: 11.5)).foregroundStyle(Ink.accent)
+                                Image(systemName: section.category.icon).foregroundStyle(Ink.accent)
                                 Text(section.category.rawValue)
-                                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.muted)
-                                Text("\(section.items.count)")
-                                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(Ink.hint)
+                                Text("\(section.items.count)").monospacedDigit()
                             }
-                            .padding(.horizontal, 4)
-                            VStack(spacing: 0) {
-                                ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
-                                    if index > 0 { DividerLine().padding(.horizontal, 10) }
-                                    row(item)
-                                }
+                            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Ink.muted)
+                            .padding(.horizontal, 9).padding(.top, 10).padding(.bottom, 4).id(section.category)
+                            ForEach(section.items) { item in
+                                row(item, selected: item.id == matches.selected?.id).id(item.id)
                             }
-                            .background(Ink.input, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .strokeBorder(Ink.line)
-                            )
                         }
+                    }.padding(.horizontal, 11).padding(.bottom, 10)
+                }
+                .onChange(of: ScrollTarget(query: query, category: category, id: matches.selected?.id)) {
+                    old, target in
+                    guard let id = target.id else { return }
+                    if old.query != target.query || old.category != target.category {
+                        if let group = matches.groups.first { proxy.scrollTo(group.category, anchor: .top) }
+                    } else {
+                        proxy.scrollTo(id)
                     }
                 }
-                .padding(.horizontal, 20).padding(.vertical, 14)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    @ViewBuilder private func row(_ item: ShortcutItem) -> some View {
-        let body = HStack(alignment: .center, spacing: 12) {
+    @ViewBuilder private func row(_ item: ShortcutItem, selected: Bool) -> some View {
+        let label = HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Ink.text)
+                Text(item.title).font(.system(size: 13, weight: .medium))
                 Text(item.detail).font(.system(size: 11.5)).foregroundStyle(Ink.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -621,38 +884,96 @@ struct ShortcutSheet: View {
                     KeyCap(label: cap)
                 }
             }.fixedSize()
+            Image(systemName: selected ? "return" : "arrow.up.forward")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(selected ? Ink.accent : Ink.hint)
+                .opacity(item.action == nil ? 0 : 1).frame(width: 14)
         }
-        .padding(.horizontal, 12).padding(.vertical, 9)
+        .padding(.horizontal, 11).padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(item.title)，\(item.keyText)，\(item.detail)")
 
         if let action = item.action {
+            let unavailable = unavailableAction(action)
             Button {
                 run(action)
             } label: {
-                body
+                label
             }
-            .buttonStyle(HoverStyle(radius: 8))
-            .help("点击立即执行 · \(item.title)")
-            .accessibilityLabel("\(item.title)，\(item.keyText)，\(item.detail)")
+            .buttonStyle(HoverStyle(chosen: selected, radius: 8))
+            .disabled(unavailable)
+            .help(unavailable ? unavailableHint(action) : item.title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("shortcutSheet.row." + item.id)
         } else {
-            body
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(item.title)，\(item.keyText)，\(item.detail)")
+            label.background(selected ? Ink.selection : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("shortcutSheet.row." + item.id)
         }
     }
 
-    private var footer: some View {
+    private func footer(_ matches: Results) -> some View {
         HStack(spacing: 10) {
-            Text("共 \(totalCount) 项快捷键").monospacedDigit()
+            Text("\(matches.items.count) 项").monospacedDigit()
+            if let item = matches.selected {
+                Text("↑↓ 选择")
+                if let action = item.action, unavailableAction(action) {
+                    Text(unavailableHint(action))
+                } else if item.action != nil {
+                    Text("↩ \(item.title)").foregroundStyle(Ink.accent)
+                } else {
+                    Text("在对应界面使用此快捷键")
+                }
+            }
             Spacer(minLength: 4)
-            Text("点击可执行项立即打开 · Esc 关闭")
+            Text(query.isEmpty ? "Esc 关闭" : "Esc 清空搜索")
         }
-        .font(.system(size: 11.5)).foregroundStyle(Ink.muted)
-        .padding(.horizontal, 20).frame(height: 38)
+        .lineLimit(1).font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+        .padding(.horizontal, 20).frame(height: 36).background(Ink.flat)
+    }
+
+    // Read current state for each command. The field editor may dispatch ↑ / ↓ / ↩ before the next frame.
+    private func move(_ delta: Int) {
+        let matches = results
+        guard let index = matches.items.firstIndex(where: { $0.id == matches.selected?.id }) else { return }
+        let next = max(0, min(index + delta, matches.items.count - 1))
+        guard next != index else { return }
+        let row = matches.items[next]
+        selectedID = row.id
+        if NSWorkspace.shared.isVoiceOverEnabled {
+            AccessibilityNotification.Announcement(
+                "\(row.title)，\(row.keyText)，第 \(next + 1) 项，共 \(matches.items.count) 项"
+            ).post()
+        }
+    }
+
+    private func activate() {
+        if let action = results.selected?.action { run(action) }
+    }
+
+    private func escape() {
+        if query.isEmpty { dismiss() } else { resetSearch() }
+    }
+
+    private func resetSearch() {
+        query = ""
+        selectedID = nil
+        focusRequest += 1
+    }
+
+    private func unavailableHint(_ action: ShortcutAction) -> String {
+        action == .reopenTab ? "没有可恢复的标签" : "没有其他可切换的标签"
+    }
+
+    private func unavailableAction(_ action: ShortcutAction) -> Bool {
+        if action == .lastViewedTab { return ws.previousOpenTab == nil }
+        if action == .reopenTab { return ws.lastClosedTab == nil }
+        return (action == .previousTab || action == .nextTab) && !ws.canCycleTab
     }
 
     private func run(_ action: ShortcutAction) {
+        guard !unavailableAction(action) else { return }
         dismiss()
         DispatchQueue.main.async {
             switch action {
@@ -661,6 +982,7 @@ struct ShortcutSheet: View {
             case .openProject: ws.chooseProject()
             case .addAttachment: ws.addFiles()
             case .focusComposer: ws.focusID += 1
+            case .findInConversation: ws.findOpen = true
             case .searchConversations: ws.search()
             case .previousConversation: ws.moveSelection(-1)
             case .nextConversation: ws.moveSelection(1)
@@ -678,6 +1000,11 @@ struct ShortcutSheet: View {
             case .taskBoard: ws.boardOpen = true
             case .usageSummary: ws.usageOpen = true
             case .discovery: ws.showDiscovery()
+            case .switchConversation: panel.wrappedValue = .conversations
+            case .largeDraft: panel.wrappedValue = .draft(ws.library.selected)
+            case .previousTab: ws.cycleTab(-1)
+            case .lastViewedTab: ws.returnToPreviousTab()
+            case .nextTab: ws.cycleTab(1)
             case .reopenTab: ws.reopenTab()
             case .settings(let page): ws.settingsPage = page
             }

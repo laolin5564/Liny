@@ -225,6 +225,33 @@ class ClientProbeTests(unittest.TestCase):
         self.assertEqual(r["authState"], "unknown")
         self.assertEqual(self.calls, ["--version", "login --help", "models"])
 
+    def test_agy_status_distinguishes_account_from_help_and_connection_errors(self):
+        mapping = {"login --help": AGY_HELP, "models": AGY_MODELS}
+        for result, state in (
+            ("Logged in with Google", "official"),
+            ("Usage: agy login [flags]\n" + AGY_HELP, "unknown"),
+            ("Usage:\n  agy login\nRun agy login --status", "unknown"),
+            ("", "unknown"),
+            ((1, "getaddrinfo ENOTFOUND " + MARKER), "unknown"),
+            ((1, "DNS lookup failed: EAI_AGAIN"), "unknown"),
+            ((1, "Authentication failed: network error. Run agy login"), "unknown"),
+            ((1, "HTTP 401: timeout"), "signedOut"),
+        ):
+            with self.subTest(result=result):
+                report = self.probe("agy", mapping | {"login --status": result})
+                self.assertEqual(report["authState"], state)
+                self.assertEqual(report["available"], state != "signedOut")
+
+    def test_agy_catalog_network_errors_keep_confirmed_login(self):
+        mapping = {"login --help": AGY_HELP, "login --status": "Signed in as " + MARKER}
+        for error in ("getaddrinfo ENOTFOUND", "DNS lookup failed", "ECONNRESET"):
+            with self.subTest(error=error):
+                reply = (1, error + ". Run agy login")
+                report = self.probe("agy", mapping | {"models": reply})
+                self.assertFalse(report["available"])
+                self.assertEqual(report["authState"], "official")
+                self.assertIn("网络", report["message"])
+
 
 class ExecutableTests(unittest.TestCase):
     def setUp(self):

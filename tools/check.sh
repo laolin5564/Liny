@@ -110,6 +110,7 @@ suite QuickOpenTests Client/FileSearch.swift
 suite QuickActionsTests Client/QuickActions.swift
 suite GitWorktreesTests Client/GitWorktrees.swift
 suite WebPreviewTests "${core[@]}" Client/{Visuals,WebPreview}.swift
+suite ProposalDirectoryTests -j 6 "${desktop[@]}"
 suite TranscriptTests -j 6 "${desktop[@]}"
 suite SidebarTests -j 6 "${desktop[@]}"
 step typecheck-Client swiftc "${flags[@]}" -typecheck "${client[@]}"

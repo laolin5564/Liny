@@ -15,6 +15,12 @@
 
 检查连接不发送聊天消息。Liny 不读取浏览器 Cookie、官方应用的令牌存储或密码，也不会替你发起登录。检测和执行会移除进程环境中已知的模型密钥、服务地址和认证覆盖变量。代理网络设置、官方用户配置目录和 Windows 的 Git Bash 路径会保留。
 
+## ChatGPT 快速模式
+
+选中「Codex · ChatGPT」后，点输入框模型旁的闪电按钮开启[快速模式](https://developers.openai.com/codex/speed/)，再点一次切回标准速度。快速模式会消耗更多额度，支持情况和实际速度取决于模型、套餐和 CLI 版本。模型目录明确不支持时，Liny 会隐藏按钮。
+
+新对话默认使用标准速度。Liny 按每条消息发送时的选择执行，已排队的消息保持原设置。重新打开对话时会恢复最后一次发送的选择。并行对话只对 Codex 生效。Liny 不会改写 CLI 的全局配置。
+
 ## 找不到命令时
 
 先在运行 Liny 的同一系统、同一用户下检查命令。Windows PowerShell 可运行 `Get-Command claude,codex,agy,grok -ErrorAction SilentlyContinue`。Ubuntu 可以逐个运行 `command -v claude` 等命令。安装或更新 PATH 后重启 Liny。

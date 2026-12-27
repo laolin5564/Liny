@@ -124,7 +124,10 @@ class ProposalTests(unittest.TestCase):
         self.assertFalse(any(key.startswith("_") for key in public))
 
     def test_start_runs_the_suggested_members_once_and_the_host_sums_up(self):
-        turn = self.ask("先看完了。\n" + propose(TWO, task="改进样例", host="合并后跑检查"))
+        turn = self.ask(
+            "先看完了。\n" + propose(TWO, task="改进样例", host="合并后跑检查"),
+            agentPresets=[dict(provider="codex", codexFast=False)],
+        )
         self.assertEqual(self.control(turn, "start"), "")
         self.assertEqual(self.control(turn, "start"), "")
         self.engine.idle()
@@ -137,6 +140,8 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual((follow["sid"], follow["provider"], follow["mode"]), (turn["sid"], "claude", "edit"))
         cards = [b for b in follow["blocks"] if b["kind"] == "subagent"]
         self.assertEqual([b["provider"] for b in cards], ["codex", "agy"])
+        self.assertIs(self.runner.jobs[cards[0]["id"]]["options"]["codexFast"], False)
+        self.assertNotIn("codexFast", self.runner.jobs[cards[1]["id"]]["options"])
         self.assertEqual([b["body"] for b in cards], [m["assignment"] for m in TWO])
         self.assertTrue(all(b["state"] == "ok" for b in cards))
         self.assertIn("共同目标\n改进样例", follow["prompt"])
@@ -144,6 +149,33 @@ class ProposalTests(unittest.TestCase):
         self.assertNotIn("planner", self.runner.completed)
         self.assertEqual(self.runner.completed[-1], "host")
         self.assertIn("codex 的独立结论", text(self.runner.jobs[follow["jid"]]["message"]))
+
+    def test_confirmed_proposal_reuses_frozen_citations_for_host_and_member(self):
+        source = self.ask("只在原快照里的结论")
+        self.sid = uid()
+        ref = dict(sid=source["sid"], jid=source["jid"], kind="reply", title="同名项目")
+        turn = self.ask(propose(TWO[:1]), sessionRefs=[ref])
+        source["blocks"].clear()
+        self.assertEqual(self.control(turn, "start"), "")
+        self.engine.idle()
+        follow = self.engine.turns[turn["teamProposal"]["startedJID"]]
+        self.assertEqual(follow["sessionRefs"], turn["sessionRefs"])
+        card = next(b for b in follow["blocks"] if b["kind"] == "subagent")
+        for key in (follow["jid"], card["id"]):
+            sent = text(self.runner.jobs[key]["message"])
+            self.assertIn("只在原快照里的结论", sent)
+            self.assertIn(source["jid"], sent)
+
+    def test_adjusted_proposal_does_not_reintroduce_removed_citations(self):
+        source = self.ask("只在原快照里的结论")
+        self.sid = uid()
+        ref = dict(sid=source["sid"], jid=source["jid"], kind="reply", title="同名项目")
+        turn = self.ask(propose(TWO[:1]), sessionRefs=[ref])
+        follow = self.send("更改分工并移除引用", "claude", members=["codex"], proposalSource=turn["jid"])
+        self.engine.idle()
+        self.assertEqual(follow["phase"], "done", follow.get("error"))
+        self.assertFalse(follow.get("sessionRefs"))
+        self.assertNotIn("只在原快照里的结论", text(self.runner.jobs[follow["jid"]]["message"]))
 
     def test_dismiss_and_reopen(self):
         turn = self.ask("先看完了。\n" + propose(TWO))
@@ -155,6 +187,21 @@ class ProposalTests(unittest.TestCase):
         self.engine.idle()
         self.assertEqual(turn["teamProposal"]["state"], "started")
         self.assertIn("已处理", self.control(turn, "dismiss"))
+
+    def test_retry_after_card_save_failure_survives_restart(self):
+        turn = self.ask(propose(TWO))
+        for action, before, after in [("dismiss", "open", "dismissed"), ("reopen", "dismissed", "open")]:
+            with self.subTest(action=action):
+                with patch.object(self.engine, "save", side_effect=OSError("保存失败")):
+                    self.assertIn("保存失败", self.control(turn, action))
+                self.assertEqual(turn["teamProposal"]["state"], before)
+                self.assertEqual(self.control(turn, action), "")
+                self.engine.stop()
+                self.start()
+                self.engine.restore()
+                self.engine.idle()
+                turn = self.engine.turns[turn["jid"]]
+                self.assertEqual(turn["teamProposal"]["state"], after)
 
     def test_a_stopped_member_keeps_the_card_open_with_a_reason(self):
         turn = self.ask("先看完了。\n" + propose(TWO))
@@ -406,12 +453,59 @@ class ProposalTests(unittest.TestCase):
         turn = self.ask(propose(rows))
         card = turn["teamProposal"]
         self.assertEqual(card["host"], "主持人不邀请自己")
-        self.assertEqual(len(card["members"]), team_proposal.LIMIT)
+        self.assertEqual(len(card["members"]), 9)
         first = card["members"][0]
         self.assertEqual((first["provider"], first["assignment"]), ("deepseek", "看 手机端"))
         self.assertEqual(first["writeScopes"], ["Mobile"])
         self.assertEqual(first["dependencies"], [])
-        self.assertEqual(len({m["memberID"] for m in card["members"]}), team_proposal.LIMIT)
+        self.assertEqual(len({m["memberID"] for m in card["members"]}), 9)
+
+    def test_large_roster_keeps_the_last_reviewer_and_all_prerequisites(self):
+        rows = [
+            dict(agent="Gemini", assignment=f"只读：核对样例 {i}", scopes=[f"src/{i}"])
+            for i in range(1, 128)
+        ]
+        scopes = [f"notes/{i}.md" for i in range(20)]
+        rows.append(dict(agent="Claude", assignment="只读：复核全部结果，给出下一轮方向",
+                         after=list(range(1, 128)), scopes=scopes))
+        turn = self.ask(propose(rows), host="codex")
+        members = turn["teamProposal"]["members"]
+        self.assertEqual(len(members), 128)
+        self.assertEqual(len({m["memberID"] for m in members}), 128)
+        self.assertEqual(members[-1]["writeScopes"], scopes)
+        self.assertEqual(members[-1]["dependencies"], [m["memberID"] for m in members[:-1]])
+        self.assertIn("128. Claude", self.body(turn))
+        self.assertEqual(self.control(turn, "start"), "")
+        self.engine.idle()
+        follow = self.engine.turns[turn["teamProposal"]["startedJID"]]
+        self.assertEqual(follow["phase"], "done", follow.get("error"))
+        cards = [b for b in follow["blocks"] if b["kind"] == "subagent"]
+        self.assertEqual([b["memberID"] for b in cards], [m["memberID"] for m in members])
+        self.assertTrue(all(b["state"] == "ok" for b in cards))
+        self.assertEqual(self.runner.completed, ["host"] + ["agy"] * 127 + ["claude", "host"])
+        review = self.runner.jobs[cards[-1]["id"]]
+        self.assertEqual(review["options"]["mode"], "ask")
+        self.assertEqual(text(review["message"]).count("agy 的独立结论"), 127)
+        self.assertIn("claude 的独立结论", text(self.runner.jobs[follow["jid"]]["message"]))
+
+    def test_cycle_keeps_incoming_and_downstream_dependencies_after_restart(self):
+        rows = [
+            dict(agent="GPT", assignment="输出汇总", after=[2]),
+            dict(agent="Gemini", assignment="复核", after=[3, 4]),
+            dict(agent="GPT", assignment="甲", after=[4, 5]),
+            dict(agent="Gemini", assignment="乙", after=[3]),
+            dict(agent="GPT", assignment="准备样例"),
+        ]
+        turn = self.ask(propose(rows))
+        self.engine.stop()
+        self.start()
+        self.engine.restore()
+        self.engine.idle()
+        members = self.engine.turns[turn["jid"]]["teamProposal"]["members"]
+        ids = [m["memberID"] for m in members]
+        self.assertEqual([m["dependencies"] for m in members], [[ids[1]], [ids[2], ids[3]], [ids[4]], [], []])
+        paths = team_proposal.crew.ancestors(members)
+        self.assertCountEqual(paths[ids[0]], ids[1:])
 
     def test_circular_order_falls_back_to_parallel(self):
         rows = [

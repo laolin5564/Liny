@@ -34,6 +34,32 @@ class FeedTests(unittest.TestCase):
         crew_feed.clear(card)
         self.assertEqual(card, {})
 
+    def test_retry_retracts_last_visible_step_and_pushes_only_once(self):
+        card = frames.block("child", "subagent", state="busy")
+        original = card.copy()
+        parent = dict(blocks=[card])
+        child = dict(provider="deepseek", blocks=[
+            say("deepseek-1/0", "未完成"), frames.block("s", "steer", "引导"),
+        ])
+        jobs = {"child": child}
+        self.assertTrue(crew_feed.refresh(parent, jobs))
+        frames.reduce_frame(child, dict(type="system", subtype="deepseek_retry", session_id="deepseek-1"))
+        self.assertTrue(crew_feed.refresh(parent, jobs))
+        self.assertEqual(card, original)
+        self.assertFalse(crew_feed.refresh(parent, jobs))
+
+    def test_retracted_earlier_step_changes_count_without_reordering_recent_steps(self):
+        recent = [say(i, "相同内容") for i in range(crew_feed.LIMIT)]
+        child = dict(provider="deepseek", blocks=[say("deepseek-1/0", "旧内容"), *recent])
+        card = {}
+        self.assertTrue(crew_feed.attach(card, child))
+        self.assertEqual(card["earlierUpdates"], 1)
+        frames.reduce_frame(child, dict(type="system", subtype="deepseek_retry", session_id="deepseek-1"))
+        self.assertTrue(crew_feed.attach(card, child))
+        self.assertEqual(card["earlierUpdates"], 0)
+        self.assertEqual(card["updates"], recent)
+        self.assertFalse(crew_feed.attach(card, child))
+
     def test_long_message_keeps_its_end_and_reopens_a_cut_fence(self):
         body = "开头\n```text\n" + "一行内容\n" * 3000 + "```\n结尾"
         shown = crew_feed._tail(body, 1600)
@@ -88,4 +114,3 @@ class LiveFeedTests(unittest.TestCase):
         self.finish(row)
         self.assertEqual(cards[1]["state"], "ok")
         self.assertNotIn("updates", cards[1])
-

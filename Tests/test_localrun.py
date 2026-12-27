@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -197,6 +198,94 @@ class LocalRunTest(unittest.TestCase):
 
     def calls(self, stage):
         return [json.loads(line) for line in (stage / "calls").read_text().splitlines()]
+
+    def test_watch_unavailable_keeps_the_original_interrupt(self):
+        signal = lr.Interrupt()
+        signal.set()
+        with patch.object(lr, "select", object()):
+            self.assertFalse(lr.wait_for_progress(self.stage, 0, [], signal, .5))
+        with patch.object(lr.select, "kqueue", side_effect=OSError, create=True):
+            self.assertFalse(lr.wait_for_progress(self.stage, 0, [], signal, .5))
+        self.assertTrue(signal.wait(0))
+        self.assertFalse(lr.wait_for_progress(self.stage, 0, [], threading.Event(), .5))
+
+    @unittest.skipUnless(hasattr(lr.select, "kqueue"), "requires kqueue")
+    def test_watch_wakes_for_creation_append_stop_and_final_replacement(self):
+        stage = self.stage
+        work = stage / ".local"
+        work.mkdir()
+        record = stage / ".local.json"
+        lr._save(record, {"state": "running"})
+        stream = work / "events"
+        signal = lr.Interrupt()
+        original = lr.select.kqueue
+        armed = threading.Event()
+
+        class Queue:
+            def __init__(self):
+                self.inner = original()
+
+            def close(self):
+                self.inner.close()
+
+            def control(self, changes, limit, timeout):
+                if timeout:
+                    armed.set()
+                return self.inner.control(changes, limit, timeout)
+
+        def wait(change, batch=()):
+            offset = stream.stat().st_size if stream.exists() else 0
+            armed.clear()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ready = pool.submit(lr.wait_for_progress, stage, offset, batch, signal, 3)
+                self.assertTrue(armed.wait(1))
+                change()
+                self.assertTrue(ready.result(timeout=1))
+            self.assertIsNone(signal._writer)
+            self.assertFalse(signal.is_set())
+
+        def append():
+            with stream.open("ab") as file:
+                file.write(b'{}\n')
+
+        with patch.object(lr.select, "kqueue", Queue):
+            wait(append)
+            wait(append, [{"type": "system"}])
+            wait(append, [{"type": "stream_event", "event": {"type": "message_start"}}])
+            wait(signal.set)
+            wait(lambda: lr._save(record, {"state": "ok"}), [{"type": "assistant"}])
+
+    @unittest.skipUnless(hasattr(lr.select, "kqueue"), "requires kqueue")
+    def test_watch_registration_gap_partial_tail_and_fallback_after_failure(self):
+        work = self.stage / ".local"
+        work.mkdir()
+        record = self.stage / ".local.json"
+        lr._save(record, {"state": "running"})
+        stream = work / "events"
+        signal = lr.Interrupt()
+        # The worker can append or finish after poll but before the wait starts.
+        stream.write_bytes(b'{}\n')
+        with patch.object(signal, "_wait", wraps=signal._wait) as block:
+            self.assertTrue(lr.wait_for_progress(self.stage, 0, [], signal, .1))
+            block.assert_not_called()
+            # The last byte alone misses a complete row preceding an incomplete one.
+            stream.write_bytes(b'{}\n{}\n{"part')
+            self.assertTrue(lr.wait_for_progress(self.stage, 3, [], signal, .1))
+            block.assert_not_called()
+            stream.write_bytes(b'{"part')
+            self.assertTrue(lr.wait_for_progress(self.stage, 0, [], signal, .02))
+            block.assert_called_once()
+            block.reset_mock()
+            lr._save(record, {"state": "cancelled"})
+            self.assertTrue(lr.wait_for_progress(self.stage, 0, [], signal, .1))
+            block.assert_not_called()
+        lr._save(record, {"state": "running"})
+        with patch.object(lr.os, "set_blocking", side_effect=OSError):
+            self.assertFalse(lr.wait_for_progress(self.stage, 0, [], signal, .1))
+        self.assertIsNone(signal._writer)
+        signal.set()
+        self.assertTrue(lr.wait_for_progress(self.stage, 0, [], signal, 1))
+        self.assertFalse(signal.is_set())
 
     def test_engine_force_quit_resume_and_duplicate_dispatch(self):
         stage = self.stage

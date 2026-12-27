@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 
@@ -11,28 +12,39 @@ import frames
 
 _TERMINAL = {"done", "cancelled", "error"}
 _PREFIX = "LINY_MESSAGE "
+_FENCE = re.compile(r"\s*(`{3,}|~{3,})")
 
 
 def directives(child):
     """Parse standalone lines from assistant text, never tools, quotes or code examples."""
-    for block in child["blocks"]:
-        if block["kind"] != "text" or _PREFIX not in block["body"]:
+    blocks = child["blocks"]
+    if not any(b["kind"] == "text" and _PREFIX in b["body"] for b in blocks):
+        return
+    # A fenced example may span several assistant blocks, including blocks
+    # without a message directive. Closing runs must match its type and length.
+    fence = ""
+    seen = set()
+    for block in blocks:
+        if block["kind"] != "text":
+            continue
+        body = block["body"]
+        if _PREFIX not in body and "```" not in body and "~~~" not in body:
             continue
         complete = (
             child["phase"] in _TERMINAL
             or child.get("_inputClosed")
             or block["id"] in child.get("_closedText", [])
         )
-        fence = None
-        for line in block["body"].splitlines(keepends=True):
-            marker = line.lstrip()[:3]
-            if marker in ("~~~", "```"):
-                if fence is None:
-                    fence = marker
-                elif fence == marker:
-                    fence = None
+        for line in body.splitlines(keepends=True):
+            if fence:
+                stripped = line.strip()
+                if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                    fence = ""
                 continue
-            if fence or not line.startswith(_PREFIX):
+            if match := _FENCE.match(line):
+                fence = match[1]
+                continue
+            if not line.startswith(_PREFIX):
                 continue
             if not complete and not line.endswith(("\r", "\n")):
                 continue
@@ -41,14 +53,36 @@ def directives(child):
                 if not isinstance(payload, dict):
                     continue
                 recipient = crew.identifier(payload.get("to"))
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             text = payload.get("text")
             if not isinstance(text, str) or not text.strip():
                 continue
             # A streaming block may be echoed in a later result under a new block id.
-            rid = uuid.uuid5(uuid.UUID(hex=child["jid"]), recipient + text.strip()).hex
-            yield rid, recipient, text.strip()
+            text = text.strip()
+            if (recipient, text) in seen:
+                continue
+            seen.add((recipient, text))
+            try:
+                rid = uuid.uuid5(uuid.UUID(hex=child["jid"]), recipient + text).hex
+            except UnicodeEncodeError:
+                continue  # An isolated JSON surrogate cannot be delivered as UTF-8.
+            yield rid, recipient, text
+
+
+def messages_only(child, text):
+    """Control messages alone are not a worker's deliverable."""
+    if not text.lstrip().startswith(_PREFIX):
+        return False
+    # Parse each nonblank line separately, before duplicate suppression.
+    # Fences, quoted examples and mixed answers all have ordinary text.
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        record = dict(jid=child["jid"], phase="done", blocks=[dict(kind="text", body=line)])
+        if not any(directives(record)):
+            return False
+    return True
 
 
 def enqueue(parent, rid, sender, recipient, text):
@@ -79,12 +113,16 @@ def _body(row):
 
 def attach(parent, child, member):
     """Freeze waiting mail into the *first* persisted request, before dispatch."""
-    rows = [
-        m for m in parent.get("crewMessages", [])
-        if m["memberID"] == member["memberID"] and m["state"] == "queued"
-    ]
+    seen = set(child.get("_crewInPrompt", ()))
+    rows = []
+    for row in parent.get("crewMessages", []):
+        if row["memberID"] != member["memberID"] or row["state"] != "queued":
+            continue
+        if row["requestID"] not in seen:
+            seen.add(row["requestID"])
+            rows.append(row)
     if rows:
-        child["_crewInPrompt"] = [m["requestID"] for m in rows]
+        child.setdefault("_crewInPrompt", []).extend(m["requestID"] for m in rows)
         child["_instruction"] += "\n\n" + "\n\n".join(_body(m) for m in rows)
 
 
@@ -129,10 +167,12 @@ def _deliver(engine, child, row):
 def pump(engine, parent, current=None):
     """Reconcile the durable outbox with recipient checkpoints under stateLock."""
     dirty = False
-    jobs = {r["member"]["memberID"]: r["jid"] for r in parent["_children"]}
+    jobs = None
     for row in parent.get("crewMessages", []):
         if row["state"] in ("sent", "error"):
             continue
+        if jobs is None:
+            jobs = {r["member"]["memberID"]: r["jid"] for r in parent["_children"]}
         jid = jobs.get(row["memberID"])
         target = current if current and current["jid"] == jid else engine.child_jobs.get(jid)
         if target is None:
@@ -144,10 +184,17 @@ def pump(engine, parent, current=None):
 
 
 def exchange(engine, parent, child, member):
+    previous = len(parent.get("crewMessages", ()))
     added = False
     for rid, target, text in directives(child):
         added |= enqueue(parent, rid, member["memberID"], target, text)
     if added:
         # First persist the outbox so a crash cannot strand a recipient's steer.
-        engine.save(parent, announce=False)
+        try:
+            engine.save(parent, announce=False)
+        except OSError:
+            # Do not pump an uncommitted message. The saved sender checkpoint
+            # regenerates exactly the same IDs on its next progress update.
+            del parent["crewMessages"][previous:]
+            engine.publish({"kind": "problem", "message": "成员消息暂未保存，尚未转发。"})
     return pump(engine, parent, child) or added

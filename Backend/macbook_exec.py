@@ -11,6 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import macbook_inputs
+from transport import Offline
 
 TOOL = {
     "name": "macbook_exec",
@@ -78,6 +79,16 @@ def _environment(cwd):
     return env
 
 
+def _terminate(proc):
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=0.5)
+    # The shell can exit before a child holding its output pipes.
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
 class Executor:
     def __init__(self, transport, turn, stage):
         self.transport = transport
@@ -97,21 +108,23 @@ class Executor:
             if self.closed:
                 return
             self.closed = True
-            proc = self.proc
-            if proc is not None:
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
-                    pass
-                # The shell can exit before a child holding its output pipes.
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+            if self.proc is not None:
+                _terminate(self.proc)
 
     def _check(self):
         if self.closed or (self.stage / "stop").exists():
             raise RuntimeError("本轮命令已停止。")
+
+    def _snapshot(self, base, root):
+        # live_snapshot publishes only after verification. Only this read can
+        # be retried. A lost response after Popen never authorizes another run.
+        for reconnect in (False, True):
+            try:
+                return self.transport.live_snapshot(self.jid, self.sid, base, root)
+            except Offline as exc:
+                self._check()
+                if reconnect or os.path.lexists(root):
+                    raise RuntimeError(f"未取到本轮副本，命令未启动。{exc}") from exc
 
     def call(self, name, arguments):
         if name != TOOL["name"] or not isinstance(arguments, dict):
@@ -142,7 +155,7 @@ class Executor:
                 ) as folder:
                     root = Path(folder) / "workspace"
                     base = self.stage / "base"
-                    sha = self.transport.live_snapshot(self.jid, self.sid, base, root)
+                    sha = self._snapshot(base, root)
                     self._check()
                     macbook_inputs.hydrate(self.project, base, root, check=self._check)
                     return self._run(root, subdir, command, f"本轮副本 · {sha[:12]}")
@@ -166,16 +179,30 @@ class Executor:
             )
         try:
             data, _ = proc.communicate()
+        except (OSError, ValueError):
+            # Losing the output pipe does not imply the command had no effects.
+            # Reap it before releasing the per-turn command slot.
+            with self.lock:
+                if not self.closed:
+                    _terminate(proc)
+            with suppress(OSError):
+                proc.stdout.close()
+            proc.wait()
+            data = None
         finally:
             with self.lock:
                 self.proc = None
                 stopped = self.closed or (self.stage / "stop").exists()
-        if stopped:
+        if data is None:
+            status = "已停止" if stopped else "命令已启动，结果未知"
             return _response(
-                f"Mac · {label} · {subdir} · 已停止\n"
-                + data.decode("utf-8", "replace")
+                f"Mac · {label} · {subdir} · {status}\n"
+                "读取输出中断，命令未自动重发。请先核对执行结果。"
             )
-        header = f"Mac · {label} · {subdir} · 退出码 {proc.returncode}"
+        status = "已停止" if stopped else f"退出码 {proc.returncode}"
+        output = data.decode("utf-8", "replace")
+        del data  # Drop the raw stream before allocating the full text response.
         return _response(
-            header + "\n" + data.decode("utf-8", "replace"), proc.returncode != 0
+            f"Mac · {label} · {subdir} · {status}\n" + output,
+            stopped or proc.returncode != 0,
         )

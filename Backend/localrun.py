@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import stat
@@ -64,12 +65,22 @@ def _directory(path, *, create=False):
     return path
 
 
+def _check_file(st, *, expected=None):
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_nlink != 1
+        or (expected is not None and not os.path.samestat(st, expected))
+    ):
+        raise ValueError("任务控制文件已被替换。")
+
+
 def _fd(path, flags):
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    try:
+        _check_file(os.fstat(fd))
+    except (OSError, ValueError):
         os.close(fd)
-        raise ValueError("任务控制文件已被替换。")
+        raise
     return fd
 
 
@@ -264,6 +275,120 @@ def _remove_workspace(session, jid):
         owner.unlink()
 
 
+class Interrupt(threading.Event):
+    """Keep Event semantics for every queue, including a local file wait."""
+
+    def __init__(self):
+        super().__init__()
+        self._guard = threading.Lock()
+        self._writer = None
+
+    def set(self):
+        with self._guard:
+            super().set()
+            if self._writer is not None:
+                # Nonblocking. A full pipe already guarantees a wakeup.
+                with contextlib.suppress(OSError):
+                    os.write(self._writer, b"\0")
+
+    def _wait(self, queue, timeout):
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(writer, False)
+            with self._guard:
+                if self.is_set():
+                    return
+                self._writer = writer
+            wake = select.kevent(reader, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)
+            ready = queue.control([wake], 1, timeout)
+            if any(k.flags & select.KQ_EV_ERROR for k in ready):
+                raise OSError("kqueue registration failed")
+        finally:
+            with self._guard:
+                self._writer = None
+            try:
+                os.close(writer)
+            finally:
+                os.close(reader)
+
+
+def _vnode(fd):
+    return select.kevent(
+        fd, filter=select.KQ_FILTER_VNODE,
+        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+        fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME,
+    )
+
+
+def _unread_line(fd, offset):
+    size = os.fstat(fd).st_size
+    if size <= offset:
+        return False
+    if os.pread(fd, 1, size - 1) == b"\n":
+        return True
+    # A complete event and part of the next one may have arrived between
+    # polling and arming the vnode. Do not wait for yet another append.
+    while offset < size:
+        data = os.pread(fd, min(65536, size - offset), offset)
+        if not data:
+            break
+        if b"\n" in data:
+            return True
+        offset += len(data)
+    return False
+
+
+def wait_for_progress(stage, offset, batch, interrupt, timeout):
+    """Return False to use the engine's normal pause on unsupported filesystems."""
+    if not callable(getattr(select, "kqueue", None)) or not isinstance(interrupt, Interrupt):
+        return False
+    try:
+        with contextlib.ExitStack() as stack:
+            queue = stack.enter_context(contextlib.closing(select.kqueue()))
+            record = stage / ".local.json"
+            status = stack.enter_context(os.fdopen(_fd(record, os.O_RDONLY), "rb"))
+            changes = [_vnode(status.fileno())]
+            # Keep the normal write coalescing interval during token streams.
+            # Initialization and message_start can arrive before the first token.
+            watch_stream = all(
+                frame.get("type") == "system" or (
+                    frame.get("type") == "stream_event"
+                    and frame.get("event", {}).get("type") == "message_start"
+                )
+                for frame in batch
+            )
+            stream = stage / ".local" / "events"
+            events = None
+            if watch_stream:
+                try:
+                    events = _fd(stream, os.O_RDONLY)
+                except FileNotFoundError:
+                    fd = os.open(stream.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                else:
+                    fd = events
+                stack.callback(os.close, fd)
+                changes.append(_vnode(fd))
+            # Arm before rechecking: a replacement or append between poll and
+            # registration must also wake this turn. Never spin on a partial line.
+            queue.control(changes, 0, 0)
+            if (
+                os.path.samestat(os.fstat(status.fileno()), record.lstat())
+                and json.load(status).get("state") in _ACTIVE
+            ):
+                if not watch_stream:
+                    pending = False
+                elif events is None:
+                    pending = os.path.lexists(stream)
+                else:
+                    pending = _unread_line(events, offset)
+                if not pending:
+                    interrupt._wait(queue, timeout)
+    except (OSError, ValueError, AttributeError):
+        return False
+    interrupt.clear()
+    return True
+
+
 class LocalRunner:
     def __init__(self, root: Path):
         self.deepseek_key = ""
@@ -332,29 +457,34 @@ class LocalRunner:
             if state == "missing" or rec.get("clean"):
                 return state, offset, []
             final = rec.get("result")
-            tail = len(_encode(final)) if final else 0
             frames = []
             pos = offset
-            size = 0
             stream = work / "events"
-            if os.path.lexists(stream):
+            try:
+                info = stream.lstat()
+            except FileNotFoundError:
+                size = 0
+            else:
+                _check_file(info)
+                size = info.st_size
+            # The worker only appends. An idle poll needs no read descriptor.
+            if offset < size:
                 with os.fdopen(_fd(stream, os.O_RDONLY), "rb") as f:
-                    size = os.fstat(f.fileno()).st_size
-                    if offset < size:
-                        f.seek(offset)
-                        while pos < size:
-                            # Do not race an append past the size we sampled.
-                            raw = f.readline(size - pos)
-                            if not raw.endswith(b"\n"):
-                                if not final:
-                                    return state, pos, frames
-                                # A killed writer may have left an incomplete tail.
-                                pos = size
-                                break
-                            frames.append(json.loads(raw))
-                            pos += len(raw)
-                            if pos < size and pos - offset >= 1024 * 1024:
-                                return "running", pos, frames
+                    f.seek(offset)
+                    while pos < size:
+                        # Do not race an append past the size we sampled.
+                        raw = f.readline(size - pos)
+                        if not raw.endswith(b"\n"):
+                            if not final:
+                                return state, pos, frames
+                            # A killed writer may have left an incomplete tail.
+                            pos = size
+                            break
+                        frames.append(json.loads(raw))
+                        pos += len(raw)
+                        if pos < size and pos - offset >= 1024 * 1024:
+                            return "running", pos, frames
+            tail = len(_encode(final)) if final else 0
             if pos == size and final:
                 frames.append(final)
                 pos += tail
@@ -387,6 +517,11 @@ class LocalRunner:
         if not stage.exists():
             return False
         with _gate(stage) as work:
+            # A replay can arrive after the worker sealed its inbox. The original
+            # entry still proves enqueueing, while only steer_ack proves delivery.
+            requests = list(work.glob("steer-*-*"))
+            if any(p.name.endswith("-" + mid) for p in requests):
+                return True
             record = _record(work)
             if (
                 record.get("provider") not in providers.local_ids()
@@ -395,11 +530,6 @@ class LocalRunner:
                 or not (work / "steer-open").is_file()
             ):
                 return False
-            # The ordinal and the deduplication key commit in one rename. A
-            # restarted engine cannot replace earlier input or send it again.
-            requests = list(work.glob("steer-*-*"))
-            if any(p.name.endswith("-" + mid) for p in requests):
-                return True
             provider = record["provider"]
             content = message.get("message", {}).get("content")
             if not isinstance(content, list) or not any(
@@ -433,7 +563,8 @@ class LocalRunner:
                 _save(stage / ".local.json", {"state": "cancelled", "clean": True})
             elif state in _ACTIVE:
                 # Only the original worker owns the live CLI process group.
-                _save(work / "cancel", True)
+                if not (work / "cancel").is_file(follow_symlinks=False):
+                    _save(work / "cancel", True)
             else:
                 return state
             return "cancelled"
@@ -511,6 +642,7 @@ def _execute(stage, work, rec, cancelled):
         profile = profiles[rec["provider"]]
     root, sid = _sessions(stage), _id(rec["sid"])
     result = None
+    stream = work / "events"
 
     def emit(frame):
         nonlocal result
@@ -535,10 +667,10 @@ def _execute(stage, work, rec, cancelled):
             else:
                 result = _error("智能体没有返回完整结果，任务未重发。")
             return
-        with os.fdopen(
-            _fd(work / "events", os.O_CREAT | os.O_WRONLY | os.O_APPEND), "ab"
-        ) as f:
-            f.write(_encode(public))
+        # Keep the per-append link check and immediate visibility to poll().
+        _check_file(stream.lstat(), expected=opened)
+        events.write(_encode(public))
+        events.flush()
 
     with os.fdopen(_fd(root / (sid + ".lock"), os.O_RDWR | os.O_CREAT), "r+b") as lock:
         while not _try_lock(lock):
@@ -565,10 +697,14 @@ def _execute(stage, work, rec, cancelled):
 
                     with sys.stdin.buffer as pipe:
                         key = pipe.read().decode("utf-8")
-                providers.run_local(
-                    workspace, stage, message, options, emit, cancelled, key=key,
-                    **({"profile": profile} if profile is not None else {}),
-                )
+                with os.fdopen(
+                    _fd(stream, os.O_CREAT | os.O_WRONLY | os.O_APPEND), "ab"
+                ) as events:
+                    opened = os.fstat(events.fileno())
+                    providers.run_local(
+                        workspace, stage, message, options, emit, cancelled, key=key,
+                        **({"profile": profile} if profile is not None else {}),
+                    )
             except provider_cli.PublicError as exc:
                 if (
                     rec["provider"] == "deepseek"

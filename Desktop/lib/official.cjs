@@ -5,7 +5,7 @@ const os = require('node:os')
 const fs = require('node:fs/promises')
 const { randomUUID } = require('node:crypto')
 const { ClientError, check, execute, batch } = require('./official-process.cjs')
-const { providers, inspect, initialize, modelID } = require('./official-accounts.cjs')
+const { providers, inspect, initialize, readCodexAccount, checkCodexAccount, modelID } = require('./official-accounts.cjs')
 const { Reply, diagnostic, sessionID } = require('./official-stream.cjs')
 
 async function probe(id, { signal } = {}) {
@@ -81,34 +81,85 @@ async function grok({ file, help, model, native, mode, prompt }, temp, reply) {
   return { args }
 }
 
-async function codex(options, reply) {
-  const { cwd, signal, file, native, mode, model, prompt } = options
+async function codex(options, reply, info) {
+  const { cwd, signal, file, native, mode, model, prompt, codexFast } = options
   const sandbox = { ask: 'read-only', edit: 'workspace-write', agent: 'danger-full-access' }[mode]
   const policy = { cwd, modelProvider: 'openai', sandbox, approvalPolicy: 'never' }
   if (model) policy.model = model
   if (native) Object.assign(policy, { threadId: native, excludeTurns: true })
-  let turn, requested = false
+  let turn, pendingId = 1
+  const early = []
+  const usageTotals = new Set()
+  function onTurn({ method, params }, io) {
+    if (params.turnId != null && params.turnId !== turn) return
+    if (method === 'item/agentMessage/delta') {
+      reply.emit(params.itemId, params.delta)
+    } else if (method === 'item/completed' && params.item?.type === 'agentMessage') {
+      reply.snapshot(params.item.id, params.item.text)
+    } else if (method === 'item/started' &&
+      ['commandExecution', 'fileChange', 'webSearch', 'mcpToolCall'].includes(params.item?.type)) {
+      reply.tool(params.item.id, params.item.type)
+    } else if (method === 'thread/tokenUsage/updated') {
+      // The total includes resumed turns. Use it only to identify replays,
+      // since distinct model responses can have identical last counts.
+      const { total, last } = params.tokenUsage || {}
+      if (!last) return
+      const fields = total && typeof total === 'object' ? Object.keys(total) : []
+      if (fields.length) {
+        const key = JSON.stringify(total, fields.sort())
+        if (usageTotals.has(key)) return
+        usageTotals.add(key)
+      }
+      reply.tokens(last)
+    } else if (method === 'turn/completed' && params.turn?.id === turn) {
+      if (params.turn.status !== 'completed') throw diagnostic(params.turn.error)
+      if (Array.isArray(params.turn.items))
+        for (const item of params.turn.items) if (item?.type === 'agentMessage') reply.snapshot(item.id, item.text)
+      reply.finish()
+      io.done()
+    }
+  }
   return execute(file, ['app-server'], {
     cwd, signal, input: initialize(), interactive: true, timeout: 30000,
     onFrame(frame, io) {
       const { id, method, params = {}, result } = frame
       if (!method) {
-        if (frame.error) throw diagnostic(frame.error, id === 2 && !!native)
+        if (pendingId == null || id !== pendingId) return
+        if (frame.error && id !== 2) {
+          if (id === 1) checkCodexAccount(info, frame)
+          if (id === 4 && codexFast)
+            throw new ClientError('ChatGPT 快速模式未能启动，请检查模型、账号或 Codex 版本，也可以切回标准速度。')
+          throw diagnostic(frame.error, id === 3 && !!native)
+        }
         if (id === 1) {
-          io.send({ method: 'initialized' })
-          io.send({ id: 2, method: native ? 'thread/resume' : 'thread/start', params: policy })
-        } else if (id === 2 && !requested) {
+          pendingId = 2
+          readCodexAccount(io)
+        } else if (id === 2) {
+          checkCodexAccount(info, frame)
+          pendingId = 3
+          io.send({ id: pendingId, method: native ? 'thread/resume' : 'thread/start', params: policy })
+        } else if (id === 3) {
           const expected = { ask: 'readOnly', edit: 'workspaceWrite', agent: 'dangerFullAccess' }[mode]
           if (!result?.thread?.id) throw diagnostic(null, !!native)
           if (result.sandbox?.type && result.sandbox.type !== expected)
             throw new ClientError('Codex 返回的权限与所选工作模式不同，请检查本机 Codex 配置。')
           reply.session(result.thread.id)
-          requested = true
+          pendingId = 4
           io.ready() // no timeout on the user's model turn
-          io.send({ id: 3, method: 'turn/start', params: {
-            threadId: reply.native, input: [{ type: 'text', text: prompt, text_elements: [] }]
-          } })
-        } else if (id === 3) turn = result?.turn?.id || turn
+          const params = { threadId: reply.native, input: [{ type: 'text', text: prompt, text_elements: [] }] }
+          // Override just this turn, including when resuming a fast CLI thread.
+          if (typeof codexFast === 'boolean') params.serviceTierForTurn = codexFast ? 'priority' : 'default'
+          io.send({ id: pendingId, method: 'turn/start', params })
+        } else if (id === 4) {
+          pendingId = null
+          turn = result?.turn?.id
+          if (!turn) throw diagnostic(null)
+          for (const event of early) {
+            onTurn(event, io)
+            if (reply.complete) break
+          }
+          early.length = 0
+        }
         return
       }
       if (id != null) {
@@ -116,34 +167,22 @@ async function codex(options, reply) {
         // approval or account challenge on behalf of the user.
         throw new ClientError('Codex 需要交互授权，请在官方客户端中完成操作。')
       }
-      if (!requested || params.threadId !== reply.native) return
-      if (method === 'turn/started') turn = params.turn?.id || turn
-      if (!turn || (params.turnId && params.turnId !== turn)) return
-      if (method === 'item/agentMessage/delta') {
-        reply.emit(params.itemId, params.delta)
-      } else if (method === 'item/completed' && params.item?.type === 'agentMessage') {
-        reply.snapshot(params.item.id, params.item.text)
-      } else if (method === 'item/started' &&
-        ['commandExecution', 'fileChange', 'webSearch', 'mcpToolCall'].includes(params.item?.type)) {
-        reply.tool(params.item.id, params.item.type)
-      } else if (method === 'thread/tokenUsage/updated') {
-        reply.tokens(params.tokenUsage?.last)
-      } else if (method === 'turn/completed' && params.turn?.id === turn) {
-        if (params.turn.status !== 'completed') throw diagnostic(params.turn.error)
-        if (!reply.text && Array.isArray(params.turn.items))
-          for (const item of params.turn.items) if (item?.type === 'agentMessage') reply.snapshot(item.id, item.text)
-        reply.finish()
-        io.done()
-      }
+      if (params?.threadId !== reply.native) return
+      // A resumed thread can replay older turns. Only turn/start identifies
+      // ours, but its notifications may already have reached the pipe.
+      if (turn) onTurn(frame, io)
+      else if (pendingId === 4 && (params.turnId || method === 'turn/completed')) early.push(frame)
     }
   })
 }
 
-async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', signal, onText, onStep, native }) {
+async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', signal, onText, onStep, native, codexFast }) {
   check(signal)
   if (typeof prompt !== 'string' || !prompt.trim()) throw new ClientError('请先输入消息。')
   if (!['ask', 'edit', 'agent'].includes(mode)) throw new ClientError('请选择有效的工作模式。')
   if (model && (typeof model !== 'string' || !modelID.test(model))) throw new ClientError('模型编号无效，请重新选择。')
+  if (provider === 'codex' && codexFast !== undefined && typeof codexFast !== 'boolean')
+    throw new ClientError('快速模式选项无效。')
   if (native && (typeof native !== 'string' || !sessionID.test(native))) throw new ClientError('原生会话编号无效，请新建对话。')
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !(await fs.stat(cwd).catch(() => null))?.isDirectory())
     throw new ClientError('找不到本轮工作目录，请重新选择项目。')
@@ -155,12 +194,12 @@ async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', s
     return target
   }
   try {
-    const { file, help } = await inspect(provider, signal, false)
+    const { file, help, info } = await inspect(provider, signal, false)
     const options = { cwd, file, help, model, native, mode, signal, prompt: conversation(prompt, history, native) }
     const reply = new Reply({ native, onText, onStep })
     onStep?.('正在连接官方客户端')
     let status
-    if (provider === 'codex') status = await codex(options, reply)
+    if (provider === 'codex') status = await codex({ ...options, codexFast }, reply, info)
     else {
       const { args, input } = await ({ claude, agy, grok }[provider])(options, temp, reply)
       status = await execute(file, args, { cwd, signal, input,

@@ -6,6 +6,8 @@ import json
 import re
 import time
 import uuid
+from collections.abc import MutableMapping
+from io import StringIO
 from pathlib import Path
 
 import provider_registry as providers
@@ -34,9 +36,15 @@ def _visible(content):
 
 
 def _count(amount, factor=1):
-    return (
-        int(amount * factor) if isinstance(amount, (float, int)) and amount >= 0 else 0
-    )
+    if not isinstance(amount, (float, int)) or isinstance(amount, bool):
+        return 0
+    scaled = amount * factor
+    return int(scaled) if 0 <= scaled < 2**63 else 0
+
+
+def token_count(value):
+    """Validate each optional counter before adding it or selecting an alias."""
+    return value if type(value) is int and 0 <= value < 2**63 else 0
 
 
 def _label(value):
@@ -101,6 +109,42 @@ def _inputs(raw):
     return visible
 
 
+class _Replies(MutableMapping):
+    """Ordered public text by message. Materialize only the reply being read."""
+
+    def __init__(self):
+        self._data = {}
+
+    def append(self, key, text):
+        value = self._data.get(key)
+        if value is None:
+            self._data[key] = text
+            return
+        if isinstance(value, str):
+            buffer = StringIO()
+            buffer.write(value)
+            self._data[key] = value = buffer
+        value.write(text)
+
+    def __getitem__(self, key):
+        value = self._data[key]
+        if isinstance(value, StringIO):
+            self._data[key] = value = value.getvalue()
+        return value
+
+    def __setitem__(self, key, value):
+        self._data[key] = value
+
+    def __delitem__(self, key):
+        del self._data[key]
+
+    def __len__(self):
+        return len(self._data)
+
+    def __iter__(self):
+        return iter(self._data)
+
+
 class Stream:
     def __init__(self, provider, model, native, emit, images=(), *, prefix=""):
         self.provider = provider
@@ -116,8 +160,12 @@ class Stream:
         self.started = time.monotonic()
         self.result = None
         self.failed = False
-        self.texts = {}
+        self.texts = _Replies()
+        self.completed_messages = set()
         self.tools = {}
+        self.tool_inputs = {}
+        self.pending_outputs = {}
+        self.output_states = {}
         self.delta_key = None
         self.images = {path.resolve() for path in images}
         self.reads = {}
@@ -135,9 +183,11 @@ class Stream:
             self.native and self.native != sid
         ):
             raise PublicError("返回的会话编号与原对话不同，本轮未写回。")
-        if not self.native:
+        # A step can announce the session before init reports the actual model.
+        reported = _label(model) if model else ""
+        if not self.native or (reported and reported != self.model):
             self.native = sid
-            self.model = _label(model) or self.model
+            self.model = reported or self.model
             self.emit(
                 dict(type="system", subtype="init", session_id=sid, model=self.model)
             )
@@ -150,15 +200,28 @@ class Stream:
             message["model"] = self.model
         self.emit(dict(type="assistant", uuid=key, message=message))
 
-    def _answer(self, key, text):
+    def _answer(self, key, text, *, allow_delta=False):
         text = _text(text)
-        if not text.strip() or text == self.texts.get(key):
+        if not text or text.isspace():
+            return
+        previous = self.texts.get(key)
+        if text == previous:
             return
         self.texts[key] = text
+        # An assistant frame already selects its message in the reducer. Only
+        # append while that same message is current. Tools, switches and edits
+        # need the full frame to restore the cursor or replace the text.
+        if (
+            allow_delta and self.delta_key == key and previous and text.startswith(previous)
+        ):
+            self._emit_text_delta(text[len(previous) :])
+            return
         self._assistant(key, dict(type="text", text=text))
+        if allow_delta:
+            self.delta_key = key
 
     def _delta(self, key, text):
-        if not _text(text):
+        if not _text(text) or key in self.completed_messages:
             return
         if self.delta_key != key:
             self.emit(
@@ -170,6 +233,10 @@ class Stream:
                 )
             )
             self.delta_key = key
+        self._emit_text_delta(text)
+        self.texts.append(key, text)
+
+    def _emit_text_delta(self, text):
         self.emit(
             dict(
                 type="stream_event",
@@ -180,41 +247,73 @@ class Stream:
                 ),
             )
         )
-        self.texts[key] = self.texts.get(key, "") + text
 
     def _tool(self, key, name, args):
         if not key:
             return
         name = _label(name) or self.tools.get(key) or "Tool"
         name = _NAMES.get(name.lower(), name)
-        fields = _inputs(args)
-        if key in self.tools and not fields:
+        fields = {**self.tool_inputs.get(key, {}), **_inputs(args)}
+        if self.tools.get(key) == name and self.tool_inputs.get(key) == fields:
             return
+        # A second wrapper may add metadata to a completed call. Updating
+        # its label must not reopen the call and block queued steering.
+        if key not in self.tools:
+            self.in_flight.add(key)
         self.tools[key] = name
-        self.in_flight.add(key)
+        self.tool_inputs[key] = fields
         self._assistant(
             "tool-" + key,
             dict(type="tool_use", id=self.prefix + key, name=name, input=fields),
         )
+        if key in self.pending_outputs:
+            self._emit_output(key, *self.pending_outputs.pop(key))
 
     def _output(self, key, value, error=False):
-        if key in self.tools:
-            self.in_flight.discard(key)
-            block = dict(
-                type="tool_result",
-                tool_use_id=self.prefix + key,
-                content=_visible(value),
-                is_error=bool(error),
-            )
-            self.emit(dict(type="user", message=dict(role="user", content=[block])))
+        if not key:
+            return
+        content = _visible(value)
+        error = bool(error)
+        if error:
+            # A detached worker persists this event before the display reducer runs.
+            from frames import _diagnostic
 
-    def _complete(self, result, response=""):
+            content = _diagnostic(content)
+        # Accept richer final details after a bare status, without letting a
+        # replay erase output or turn a reported failure into success.
+        state = (error, len(content))
+        if state <= self.output_states.get(key, ()):
+            return
+        self.output_states[key] = state
+        if key not in self.tools:
+            # Grok can wrap calls and results in separate messages. The
+            # reducer can attach a result only after seeing its tool_use.
+            self.pending_outputs[key] = (content, error)
+            return
+        self._emit_output(key, content, error)
+
+    def _emit_output(self, key, content, error):
+        self.in_flight.discard(key)
+        # An unnamed wrapper can precede the actual call. The display reducer
+        # hides successful output for "Tool", so replay it once the name arrives.
+        if self.tools[key] == "Tool" and content and not error:
+            self.pending_outputs[key] = (content, error)
+        else:
+            self.pending_outputs.pop(key, None)
+        block = dict(
+            type="tool_result",
+            tool_use_id=self.prefix + key,
+            content=content,
+            is_error=error,
+        )
+        self.emit(dict(type="user", message=dict(role="user", content=[block])))
+
+    def _complete(self, result, response="", *, response_key="answer"):
         usage = _obj(result.get("usage"))
         response = _text(response).strip()
         if response and response not in (s.strip() for s in self.texts.values()):
-            joined = "\n".join(self.texts.values()).strip()
-            if response != joined:
-                self._answer("answer", response)
+            if len(self.texts) < 2 or response != "\n".join(self.texts.values()).strip():
+                self._answer(response_key, response)
         self.result = dict(
             type="result",
             subtype="success",
@@ -228,16 +327,16 @@ class Stream:
                 or int(1000 * (time.monotonic() - self.started))
             ),
             usage=dict(
-                input_tokens=_count(usage.get("input_tokens")),
-                output_tokens=_count(usage.get("output_tokens")),
-                cache_read_input_tokens=_count(
-                    usage.get("cache_read_input_tokens")
-                    or usage.get("cached_input_tokens")
-                    or usage.get("cache_read_tokens")
+                input_tokens=token_count(usage.get("input_tokens")),
+                output_tokens=token_count(usage.get("output_tokens")),
+                cache_read_input_tokens=(
+                    token_count(usage.get("cache_read_input_tokens"))
+                    or token_count(usage.get("cached_input_tokens"))
+                    or token_count(usage.get("cache_read_tokens"))
                 ),
-                cache_creation_input_tokens=_count(
-                    usage.get("cache_creation_input_tokens")
-                    or usage.get("cache_write_input_tokens")
+                cache_creation_input_tokens=(
+                    token_count(usage.get("cache_creation_input_tokens"))
+                    or token_count(usage.get("cache_write_input_tokens"))
                 ),
             ),
         )
@@ -259,6 +358,10 @@ class Stream:
         bad = item.get("status") in {"failed", "error", "declined"}
         if typ == "agentMessage" and done:
             self._answer(tag, item.get("text"))
+            # The final snapshot may exactly match the streamed prefix.
+            # Ignore delayed deltas even when _answer emitted no new frame.
+            if tag in self.texts:
+                self.completed_messages.add(tag)
         elif typ == "commandExecution":
             self._tool(tag, "Bash", item)
             if done:
@@ -296,7 +399,12 @@ class Stream:
             if body.get("step_type") == "user_input" and body.get("state") == "DONE":
                 self.user_input = True
             elif body.get("step_type") == "agent_response":
-                self._delta(key, body.get("text_delta"))
+                if self.result is None:
+                    # A new step can have no deltas and deliver text only at
+                    # completion. Its snapshot must not overwrite prior progress.
+                    if self.delta_key != key:
+                        self.delta_key = None
+                    self._delta(key, body.get("text_delta"))
             elif body.get("step_type") == "tool":
                 info = _obj(body.get("tool_info"))
                 name = body.get("tool_name") or info.get("name")
@@ -318,7 +426,10 @@ class Stream:
             if body.get("conversation_id"):
                 self._init(body["conversation_id"])
             if body.get("status") == "SUCCESS":
-                self._complete(body, body.get("response"))
+                # A lone active reply may be corrected by the final snapshot.
+                # After a tool or multiple replies, keep independent summaries.
+                key = self.delta_key if len(self.texts) == 1 else None
+                self._complete(body, body.get("response"), response_key=key or "answer")
             else:
                 self.failed = True
         elif kind == "error":
@@ -332,9 +443,14 @@ class Stream:
             msg = _obj(event.get("message")) or event
             role = msg.get("role") or kind
             content = msg.get("content")
-            tag = _label(msg.get("id")) or f"msg-{len(self.texts)}"
             if role == "assistant":
-                self._answer(tag, _visible(content))
+                tag = _label(msg.get("id"))
+                self._answer(
+                    # "~" cannot occur in a provider ID accepted by _label.
+                    tag or f"msg~{len(self.texts)}",
+                    _visible(content),
+                    allow_delta=bool(tag),
+                )
             for row in content if isinstance(content, list) else []:
                 part = _obj(row)
                 if role == "assistant" and part.get("type") == "tool_use":
@@ -382,7 +498,7 @@ class Stream:
         if (
             not self.result
             or not self.native
-            or not any(t.strip() for t in self.texts.values())
+            or not any(t and not t.isspace() for t in self.texts.values())
         ):
             raise PublicError("本机智能体未返回完整答复，本轮未写回。")
         self.emit(self.result)

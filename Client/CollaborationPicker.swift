@@ -26,6 +26,7 @@ struct CollaborationPicker: View {
         .popover(isPresented: $showing, arrowEdge: .bottom) {
             CollaborationEditor().environmentObject(ws)
         }
+        .onChange(of: ws.library.selected) { _, _ in showing = false }
     }
 }
 
@@ -33,6 +34,7 @@ struct InvitedAgents: View {
     @EnvironmentObject private var ws: Workspace
 
     var body: some View {
+        let sid = ws.library.selected
         let host = ws.bot(ws.options)?.name ?? AgentInfo.short(ws.options.agent)
         HStack(spacing: 8) {
             Text(host + " 主持")
@@ -50,36 +52,115 @@ struct InvitedAgents: View {
                     .fixedSize()
                     .help("成员没有各自的分工时，主持人先划分互不重叠的任务，再让成员同时开始")
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(Array(ws.draftMembers.enumerated()), id: \.element.id) { index, member in
-                        let disabled = !ws.isEnabled(member.options.agent)
-                        let baseName = disabled
-                            ? AgentInfo.short(member.options.agent) + " 已停用"
-                            : ws.modelName(member.options)
-                        let label = (ws.draftMembers.count > 1 ? "\(index + 1) · " : "") + baseName
-                        HStack(spacing: 4) {
-                            AgentLogo(id: member.options.agent, size: 14)
-                            Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 148)
-                                .foregroundStyle(disabled ? Ink.amber : Ink.text)
-                            IconAction("xmark", "移除 " + label, size: 9, length: 18) {
-                                ws.draftMembers.removeAll { $0.id == member.id }
-                            }
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(ws.draftMembers.enumerated()), id: \.element.id) { index, member in
+                            InvitedMemberChip(sid: sid, index: index, member: member)
                         }
-                        .padding(.leading, 8).padding(.trailing, 4).frame(height: 24)
-                        .background(disabled ? Ink.amber.opacity(0.10) : Ink.flat, in: Capsule())
-                        .overlay(Capsule().strokeBorder(disabled ? Ink.amber.opacity(0.45) : Ink.line))
-                        .help(
-                            disabled
-                                ? ws.disabledMessage(member.options.agent)
-                                : member.assignment.trimmed.isEmpty ? label : label + " · " + member.assignment)
                     }
                 }
-            }.scrollBounceBehavior(.basedOnSize)
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: ws.draftMembers.count) { before, after in
+                    if after > before, let id = ws.draftMembers.last?.id { scroll.scrollTo(id, anchor: .trailing) }
+                }
+            }
+            .frame(height: 26).id(sid)
         }
         .font(.system(size: 12)).foregroundStyle(Ink.muted)
         .frame(minHeight: 26).padding(.horizontal, 14)
         .accessibilityElement(children: .contain).accessibilityIdentifier("invitedAgents")
+    }
+}
+
+extension Workspace {
+    /// A late edit must never target a different member after a removal or a conversation switch.
+    fileprivate func editableMember(_ row: DraftMember, in sid: String?) -> Binding<DraftMember> {
+        Binding(
+            get: {
+                guard self.library.selected == sid else { return row }
+                return self.draftMembers.first { $0.id == row.id } ?? row
+            },
+            set: { value in
+                guard self.library.selected == sid, value.id == row.id else { return }
+                var members = self.draftMembers
+                guard let index = members.firstIndex(where: { $0.id == row.id }) else { return }
+                guard members[index] != value else { return }
+                members[index] = value
+                self.draftMembers = members
+            })
+    }
+}
+
+private struct InvitedMemberChip: View {
+    @EnvironmentObject private var ws: Workspace
+    let sid: String?
+    let index: Int
+    let member: DraftMember
+    @State private var editing = false
+
+    private func finish() {
+        editing = false
+        if ws.library.selected == sid { ws.focusID += 1 }
+    }
+
+    private func remove() {
+        guard ws.library.selected == sid else { return }
+        ws.draftMembers.removeAll { $0.id == member.id }
+        finish()
+    }
+
+    var body: some View {
+        let disabled = !ws.isEnabled(member.options.agent)
+        let name = disabled ? AgentInfo.short(member.options.agent) + " 已停用" : ws.modelName(member.options)
+        let label = (ws.draftMembers.count > 1 ? "\(index + 1) · " : "") + name
+        let assigned = !member.assignment.trimmed.isEmpty
+        HStack(spacing: 3) {
+            Button {
+                editing = true
+            } label: {
+                HStack(spacing: 4) {
+                    AgentLogo(id: member.options.agent, size: 14)
+                    Text(label).lineLimit(1).truncationMode(.middle).frame(maxWidth: 148)
+                        .foregroundStyle(disabled ? Ink.amber : Ink.text)
+                    Image(systemName: assigned ? "text.alignleft" : "pencil")
+                        .font(.system(size: 10)).foregroundStyle(assigned ? Ink.accent : Ink.muted)
+                }
+                .frame(height: 25).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(
+                disabled
+                    ? ws.disabledMessage(member.options.agent)
+                    : label + " · " + (assigned ? member.assignment : "点击设置分工、模型和前置任务")
+            )
+            .accessibilityLabel("编辑 " + label + " 的分工")
+            .accessibilityValue(assigned ? member.assignment : "未设置分工")
+            .accessibilityIdentifier("invitedMember.edit")
+            .popover(isPresented: $editing, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("成员分工").fontWeight(.medium)
+                        Spacer()
+                        Button("完成", action: finish).buttonStyle(SoftStyle()).keyboardShortcut(.cancelAction)
+                    }
+                    InvitedMemberEditor(
+                        member: ws.editableMember(member, in: sid), focusWhenShown: true, remove: remove)
+                }
+                .font(.system(size: 12.5)).foregroundStyle(Ink.text).tint(Ink.accent)
+                .padding(12).frame(width: 444).background(Ink.canvas)
+            }
+            IconAction("xmark", "移除 " + label, size: 10, length: 21, action: remove)
+        }
+        .padding(.leading, 8).padding(.trailing, 2).frame(height: 25)
+        .background(disabled ? Ink.amber.opacity(0.10) : Ink.flat, in: Capsule())
+        .overlay(Capsule().strokeBorder(disabled ? Ink.amber.opacity(0.45) : Ink.line))
+        .contextMenu {
+            Button("编辑分工…") { editing = true }
+            if assigned { Button("复制分工") { ws.copy(member.assignment) } }
+            Divider()
+            Button("移除成员", action: remove)
+        }
     }
 }
 
@@ -88,10 +169,30 @@ struct RoutingHint: View {
     @EnvironmentObject private var ws: Workspace
     let hint: RouteHint
 
+    // Repeated unassigned seats share one preview. Editing still opens every role.
+    private var groups: [(member: AgentMember, count: Int)] {
+        var result: [(member: AgentMember, count: Int)] = []
+        var first = [String: Int]()
+        for member in hint.preview.members {
+            if member.assignment.isEmpty && member.followUpJID == nil && hint.preview.members.count > 6 {
+                let key = member.provider + "\n" + member.model + "\n" + member.effort
+                if let index = first[key] {
+                    result[index].count += 1
+                    continue
+                }
+                first[key] = result.count
+            }
+            result.append((member, 1))
+        }
+        return result
+    }
+
     var body: some View {
         let host = ws.bot(ws.options)?.name ?? AgentInfo.short(ws.options.agent)
         let route = hint.preview
-        let prefix = route.choose.map { $0 > 0 ? "将从中选 \($0) 位" : "将邀请" } ?? "将邀请"
+        let groups = groups
+        let invite = route.members.count > 6 ? "将邀请 \(route.members.count) 位" : "将邀请"
+        let prefix = route.choose.map { $0 > 0 ? "将从中选 \($0) 位" : invite } ?? invite
         let summary = route.planning ? "\(host) 先分工再汇总" : "\(host) 汇总"
         let summaryHelp =
             route.planning
@@ -114,7 +215,7 @@ struct RoutingHint: View {
                             Image(systemName: "person.2").foregroundStyle(Ink.accent)
                             Text(prefix).fixedSize()
                             HStack(spacing: 6) {
-                                ForEach(Array(route.members.enumerated()), id: \.offset) { _, member in chip(member) }
+                                ForEach(groups.indices, id: \.self) { i in chip(groups[i].member, count: groups[i].count) }
                             }.fixedSize()
                             Text(summary).lineLimit(1).fixedSize().help(summaryHelp)
                             Spacer(minLength: 4)
@@ -142,7 +243,7 @@ struct RoutingHint: View {
                             }
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
-                                    ForEach(Array(route.members.enumerated()), id: \.offset) { _, member in chip(member) }
+                                    ForEach(groups.indices, id: \.self) { i in chip(groups[i].member, count: groups[i].count) }
                                 }
                             }.scrollBounceBehavior(.basedOnSize)
                         }
@@ -181,13 +282,17 @@ struct RoutingHint: View {
         .accessibilityElement(children: .contain).accessibilityIdentifier("routingHint")
     }
 
-    private func chip(_ member: AgentMember) -> some View {
+    private func chip(_ member: AgentMember, count: Int) -> some View {
         let label = label(member)
         let off = member.enabled == false
         return HStack(spacing: 4) {
             AgentLogo(id: member.provider, size: 14)
             Text(off ? AgentInfo.short(member.provider) + " 已停用" : label)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 140)
+            if count > 1 { Text("× \(count)").monospacedDigit().fixedSize() }
+            if member.dependencies?.isEmpty == false {
+                Image(systemName: "arrow.turn.down.right").accessibilityLabel("等待前置任务")
+            }
         }
         .padding(.horizontal, 8).frame(height: 24)
         .foregroundStyle(off ? Ink.amber : Ink.text)
@@ -209,8 +314,14 @@ struct RoutingHint: View {
     }
 
     private func action(_ title: String, _ help: String, _ run: @escaping () -> Void) -> some View {
-        Button(title, action: run).buttonStyle(.plain).foregroundStyle(Ink.accent).lineLimit(1).fixedSize()
-            .help(help)
+        Button(title) {
+            guard ws.library.selected == hint.sid else { return }
+            let focus = ws.focusID
+            run()
+            if focus == ws.focusID { ws.focusID += 1 }
+        }
+        .buttonStyle(.plain).foregroundStyle(Ink.accent).lineLimit(1).fixedSize()
+        .help(help)
     }
 }
 
@@ -218,58 +329,98 @@ struct CollaborationEditor: View {
     @EnvironmentObject private var ws: Workspace
     @Environment(\.dismiss) private var dismiss
 
+    private func inviteButton(_ agent: AgentInfo, count: Int, in sid: String?) -> some View {
+        Button {
+            if ws.library.selected == sid { ws.invite(agent.id) }
+        } label: {
+            HStack(spacing: 4) {
+                AgentLogo(id: agent.id, size: 15)
+                Text(agent.short).lineLimit(1).truncationMode(.middle).frame(maxWidth: 136)
+                if count > 0 {
+                    Text("\(count)").monospacedDigit().foregroundStyle(Ink.accent)
+                }
+            }.padding(.horizontal, 6).frame(height: 27)
+        }
+        .buttonStyle(HoverStyle(chosen: count > 0))
+        .help("添加 " + agent.title + "，可重复添加并选择不同模型")
+        .accessibilityLabel("添加 " + agent.short).accessibilityIdentifier("invite." + agent.id)
+        .accessibilityValue("已添加 \(count) 位")
+    }
+
     var body: some View {
+        let sid = ws.library.selected
         let name = ws.bot(ws.options)?.name ?? AgentInfo.short(ws.options.agent)
+        let members = ws.draftMembers
+        let counts = Dictionary(grouping: members, by: { $0.options.agent }).mapValues(\.count)
+        let agents = ws.agents
+        let remaining = agents.filter { $0.id != ws.options.agent && counts[$0.id] == nil }.count
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 7) {
                 AgentLogo(id: ws.options.agent, size: 18)
                 Text(name + " 主持").font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 Text(ws.modelName(ws.options)).lineLimit(1).truncationMode(.middle).foregroundStyle(Ink.muted)
                 Spacer(minLength: 4)
-                Button("完成") { dismiss(); ws.focusID += 1 }.buttonStyle(SoftStyle()).fixedSize()
+                Button("完成") {
+                    dismiss()
+                    if ws.library.selected == sid { ws.focusID += 1 }
+                }
+                .buttonStyle(SoftStyle()).fixedSize().keyboardShortcut(.cancelAction)
             }
             Text("成员默认并行。选好前置任务后，后续成员会拿到前置成员的成果。")
                 .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 3) {
-                        ForEach(ws.agents) { agent in
-                            Button { ws.invite(agent.id) } label: {
-                                HStack(spacing: 4) {
-                                    AgentLogo(id: agent.id, size: 15)
-                                    Text(agent.short).lineLimit(1)
-                                }.padding(.horizontal, 6).frame(height: 27)
+                if agents.isEmpty {
+                    Text("还没有启用智能体").foregroundStyle(Ink.muted)
+                    Spacer()
+                    Button("智能体设置") {
+                        dismiss()
+                        ws.settingsPage = .agents
+                    }.buttonStyle(SoftStyle())
+                } else {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 3) {
+                            ForEach(agents) { agent in
+                                inviteButton(agent, count: counts[agent.id] ?? 0, in: sid)
                             }
-                            .buttonStyle(HoverStyle())
-                            .help("添加 " + agent.short + "，可重复添加并选择不同模型")
-                            .accessibilityLabel("添加 " + agent.short).accessibilityIdentifier("invite." + agent.id)
                         }
+                    }.scrollBounceBehavior(.basedOnSize)
+                }
+                if remaining > 0 {
+                    Button(members.isEmpty ? "邀请其余 \(remaining) 位" : "补齐 \(remaining) 位") {
+                        if ws.library.selected == sid { ws.inviteOthers() }
                     }
-                }.scrollBounceBehavior(.basedOnSize)
-                Button("全选") { ws.inviteOthers() }
                     .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
-                    .help("邀请当前主持人以外的已启用智能体")
+                    .help("邀请其余 \(remaining) 位已启用智能体，保留现有成员和分工")
+                }
             }
-            if !ws.draftMembers.isEmpty {
+            if !members.isEmpty {
                 DividerLine()
                 ScrollViewReader { scroll in
                     ScrollView {
-                        VStack(spacing: 8) {
-                            ForEach($ws.draftMembers) { $member in
-                                InvitedMemberEditor(member: $member)
+                        LazyVStack(spacing: 8) {
+                            ForEach(members) { member in
+                                InvitedMemberEditor(member: ws.editableMember(member, in: sid)) {
+                                    guard ws.library.selected == sid else { return }
+                                    ws.draftMembers.removeAll { $0.id == member.id }
+                                }
                             }
                         }
                     }
-                    .frame(height: min(352, CGFloat(ws.draftMembers.count * 116 - 8)))
+                    .frame(height: min(352, CGFloat(members.count * 140 - 8)))
                     .scrollBounceBehavior(.basedOnSize)
-                    .onChange(of: ws.draftMembers.count) { before, after in
-                        if after > before, let id = ws.draftMembers.last?.id { scroll.scrollTo(id, anchor: .bottom) }
+                    .onChange(of: members.count) { before, after in
+                        if after > before, let id = members.last?.id { scroll.scrollTo(id, anchor: .bottom) }
                     }
                 }
                 HStack {
-                    Text("本轮共 \(ws.draftMembers.count) 位成员").foregroundStyle(Ink.muted).monospacedDigit()
+                    let assigned = members.filter { !$0.assignment.trimmed.isEmpty }.count
+                    Text("\(members.count) 位成员 · \(assigned) 位已分工").foregroundStyle(Ink.muted).monospacedDigit()
                     Spacer()
-                    Button("清空成员") { ws.draftMembers = [] }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    Button("清空成员") {
+                        if ws.library.selected == sid { ws.draftMembers = [] }
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    .help("移除全部 \(members.count) 位成员及其分工和前置任务")
                 }
             }
         }
@@ -282,29 +433,72 @@ struct CollaborationEditor: View {
 private struct InvitedMemberEditor: View {
     @EnvironmentObject private var ws: Workspace
     @Binding var member: DraftMember
+    var focusWhenShown = false
+    let remove: () -> Void
+    @FocusState private var assigning: Bool
+    @State private var searchingModels = false
+
+    private func chooseModel(_ model: String, for agent: AgentInfo) {
+        guard member.options.agent == agent.id, ws.isEnabled(agent.id) else { return }
+        var options = member.options
+        options.model = model
+        options.effort = ws.effort(for: options)
+        member.options = options
+    }
+
+    private func modelMenu(_ agent: AgentInfo) -> some View {
+        let selected = member.options.model
+        let title = agent.id == "claude" ? ws.catalog.defaultTitle : agent.autoTitle
+        // Keep custom Claude entries, but never instantiate a native menu item for every API model.
+        let choices = agent.hasLargeDirectory ? agent.menuModels(selected: selected) : ws.memberModels(for: agent)
+        return Menu {
+            Button {
+                chooseModel("", for: agent)
+            } label: {
+                if selected.isEmpty { Label(title, systemImage: "checkmark") } else { Text(title) }
+            }
+            if agent.hasLargeDirectory {
+                Button("搜索全部 \(agent.models.count) 个模型…") { searchingModels = true }
+            }
+            ForEach(choices) { model in
+                Button {
+                    chooseModel(model.id, for: agent)
+                } label: {
+                    if selected == model.id {
+                        Label(model.menuTitle(for: agent), systemImage: "checkmark")
+                    } else {
+                        Text(verbatim: model.menuTitle(for: agent))
+                    }
+                }
+            }
+        } label: {
+            Text(ws.modelName(member.options)).lineLimit(1).truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton).frame(maxWidth: 184)
+        .help(selected.isEmpty ? title : selected)
+        .accessibilityLabel("选择 " + agent.short + " 协作模型")
+        .accessibilityValue(ws.modelName(member.options))
+        .popover(isPresented: $searchingModels) {
+            ModelSearchSheet(agent: agent, selected: selected) { chooseModel($0, for: agent) }
+        }
+    }
 
     var body: some View {
         let agent = ws.info(member.options.agent)
         let id = member.id
+        let number = (ws.draftMembers.firstIndex(where: { $0.id == id }) ?? 0) + 1
+        let name = "\(number) · " + agent.short
         VStack(spacing: 6) {
             HStack(spacing: 6) {
                 AgentLogo(id: agent.id, size: 15)
-                Text("\((ws.draftMembers.firstIndex(where: { $0.id == id }) ?? 0) + 1) · " + agent.short)
-                    .fontWeight(.medium).lineLimit(1).fixedSize()
+                Text(name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 102, alignment: .leading).help(agent.title)
                 if ws.isEnabled(agent.id) {
-                    Menu {
-                        Button(agent.id == "claude" ? ws.catalog.defaultTitle : agent.autoTitle) { member.options.model = "" }
-                        ForEach(ws.memberModels(agent.id)) { model in
-                            Button { member.options.model = model.id } label: {
-                                if member.options.model == model.id { Label(model.title, systemImage: "checkmark") }
-                                else { Text(model.title) }
-                            }
-                        }
-                    } label: {
-                        Text(ws.modelName(member.options)).lineLimit(1).truncationMode(.middle)
-                    }.menuStyle(.borderlessButton).frame(maxWidth: 184)
-                        .accessibilityLabel("选择 " + agent.short + " 协作模型")
+                    modelMenu(agent)
                     Spacer(minLength: 0)
+                    if ws.offersCodexFast(member.options) {
+                        CodexSpeedButton(choice: $member.options.codexFast)
+                    }
                     let levels = ws.levels(member.options)
                     if levels.count > 1 {
                         Picker("思考强度", selection: Binding(
@@ -317,12 +511,15 @@ private struct InvitedMemberEditor: View {
                     Text("已停用").foregroundStyle(Ink.amber)
                     Spacer()
                 }
-                IconAction("xmark", "移除 " + agent.short, size: 11, length: 23) {
-                    ws.draftMembers.removeAll { $0.id == id }
-                }
+                IconAction("xmark", "移除成员 \(name)", size: 11, length: 23, action: remove)
+                    .accessibilityIdentifier("invitedMember.remove.\(id)")
             }
-            TextField("分工（可选）", text: $member.assignment)
-                .textFieldStyle(.roundedBorder).accessibilityLabel(agent.short + " 的分工")
+            TextField("分工（可选）", text: $member.assignment, axis: .vertical)
+                .lineLimit(1...4).textFieldStyle(.roundedBorder)
+                .focused($assigning)
+                .onAppear { if focusWhenShown { assigning = true } }
+                .accessibilityLabel(name + " 的分工")
+                .accessibilityIdentifier("invitedMember.assignment")
             DraftMemberPlan(member: $member)
         }
         .padding(9)

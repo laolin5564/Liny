@@ -48,13 +48,18 @@ function fixture() {
   if (id === 'codex' && command === 'login status') {
     if (scenario === 'key') return console.error('Logged in using an API key', secret)
     if (scenario === 'signedOut') return console.log('Not logged in')
+    if (scenario === 'rpcOnly' || scenario === 'oldUnknown') return console.error('Unknown login status')
     return console.error('Logged in using ChatGPT', secret)
   }
+  if (id === 'codex' && command === 'debug models --bundled' && scenario === 'bundledSpeeds')
+    return send({ models: [{ slug: 'gpt-legacy', visibility: 'list', additional_speed_tiers: ['fast'] },
+      { slug: 'gpt-standard', visibility: 'list', service_tiers: [] }] })
   if (id === 'agy') {
     if (command === 'login --help') return console.log(scenario === 'unknown' ? 'Options:' : 'Options:\n  --status   Login check')
     if (command === 'login --status') {
       if (scenario === 'key') return console.log('Gemini API key', secret)
       if (scenario === 'signedOut') { process.exitCode = 1; return console.error('Not signed in') }
+      if (scenario === 'dns') { process.exitCode = 1; return console.error('lookup test.invalid: no such host') }
       return console.log('Signed in as', secret)
     }
     if (command === 'models') return console.error('gemini-test Gemini Test\nother-provider Other')
@@ -119,21 +124,94 @@ function fixture() {
       if (val('--settings')) log({ settings: JSON.parse(fs.readFileSync(val('--settings'), 'utf8')) })
       return runText(item.message.content, val('--conversation') || session)
     }
-    const respond = result => send({ id: item.id, result })
+    const respond = result => {
+      send({ id: item.id, result })
+      if (scenario === 'staleProbe' && !item.params?.cursor) {
+        send({ id: item.id, result })
+        if (item.method === 'model/list') send({ id: item.id, error: { message: 'Token expired' } })
+      }
+    }
     const notify = (method, params) => send({ method, params: { threadId: session, turnId: 't', ...params } })
     switch (item.method) {
       case 'initialize': return respond({ userAgent: secret })
-      case 'account/read': return respond({ account: { type: scenario === 'rpcKey' ? 'apiKey' : 'chatgpt', planType: 'pro', email: secret } })
-      case 'model/list': return item.params.cursor ?
-        respond({ data: [{ model: 'gpt-default', isDefault: true, displayName: 'GPT Default' }], nextCursor: null }) :
-        respond({ data: [{ model: 'gpt-test' }, { model: 'not-visible', hidden: true }], nextCursor: 'page' })
+      case 'account/read':
+        if (scenario === 'old' || scenario === 'oldUnknown')
+          return send({ id: item.id, error: { code: -32601, message: 'Method not found' } })
+        if (scenario === 'rpcSignedOut') return respond({ account: null })
+        if (scenario === 'rpcUnknown') return respond({ account: { type: 'other' } })
+        if (scenario === 'rpcExpired') return send({ id: item.id, error: { message: 'Token expired' } })
+        return respond({ account: { type: scenario === 'rpcKey' ? 'apiKey' : 'chatgpt', planType: 'pro', email: secret } })
+      case 'model/list':
+        if (scenario === 'bundledSpeeds') return respond({ data: [] })
+        if (scenario === 'speeds') return respond({ data: [
+          { model: 'gpt-fast', serviceTiers: [{ id: 'priority', description: secret }] },
+          { model: 'gpt-legacy', additionalSpeedTiers: ['fast'] },
+          { model: 'gpt-standard', serviceTiers: [{ id: 'ultrafast' }], additionalSpeedTiers: ['fast'] },
+          { model: 'gpt-unknown' }
+        ] })
+        if (scenario === 'staleProbe' && item.params.cursor === 'page')
+          return respond({ data: [{ model: 'gpt-middle' }], nextCursor: 'last' })
+        return item.params.cursor ?
+          respond({ data: [{ model: 'gpt-default', isDefault: true, displayName: 'GPT Default' }], nextCursor: null }) :
+          respond({ data: [{ model: 'gpt-test' }, { model: 'not-visible', hidden: true }], nextCursor: 'page' })
       case 'thread/start':
       case 'thread/resume':
         return respond({ thread: { id: session }, sandbox: { type: scenario === 'wrongScope' ? 'dangerFullAccess' :
           ({ 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' })[item.params.sandbox] } })
       case 'turn/start':
         log({ prompt: item.params.input[0].text, sid: session })
+        if (scenario === 'speedDenied') return send({ id: item.id, error: { message: secret } })
+        if (scenario === 'usageReplay') {
+          const last = { inputTokens: 8, outputTokens: 2, cachedInputTokens: 3, cacheWriteInputTokens: 1 }
+          const first = { inputTokens: 108, outputTokens: 22 }
+          const second = { inputTokens: 116, outputTokens: 24 }
+          const tokens = (total, turnId = 't', response = last) =>
+            notify('thread/tokenUsage/updated', { turnId, tokenUsage: { total, last: response } })
+          tokens(first, 'past', { inputTokens: 99 })
+          tokens(first)
+          respond({ turn: { id: 't' } })
+          tokens({ outputTokens: 22, inputTokens: 108 })
+          tokens(second, 'past', { inputTokens: 99 })
+          tokens(second)
+          tokens(first)
+          tokens()
+          tokens()
+          notify('item/agentMessage/delta', { itemId: 'msg', delta: '你好' })
+          notify('turn/completed', { turn: { id: 't', status: 'completed' } })
+          return tokens()
+        }
+        if (scenario === 'earlyText' || scenario === 'earlyEnd') {
+          notify('turn/started', { turnId: undefined, turn: { id: 'past' } })
+          notify('item/agentMessage/delta', { itemId: 'msg', turnId: 'past', delta: secret })
+          notify('item/agentMessage/delta', { itemId: 'msg', threadId: 'other', delta: secret })
+          notify('thread/tokenUsage/updated', { turnId: 'past', tokenUsage: { last: { inputTokens: 99 } } })
+          notify('item/agentMessage/delta', { itemId: 'msg', delta: '你' })
+          notify('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 8 } } })
+          notify('item/agentMessage/delta', { itemId: 'msg', delta: '好' })
+          if (scenario === 'earlyText') respond({ turn: { id: 't' } })
+          notify('turn/completed', { turnId: undefined, turn: { id: 't', status: 'completed' } })
+          if (scenario === 'earlyEnd') {
+            notify('item/agentMessage/delta', { itemId: 'msg', delta: secret })
+            respond({ turn: { id: 't' } })
+          }
+          return
+        }
         respond({ turn: { id: 't' } })
+        if (scenario === 'staleTurn') {
+          notify('turn/started', { turnId: undefined, turn: { id: 'past' } })
+          notify('item/agentMessage/delta', { itemId: 'msg', turnId: 'past', delta: secret })
+          notify('turn/completed', { turnId: undefined, turn: { id: 'past', status: 'completed' } })
+          respond({ turn: { id: 'past' } })
+          send({ id: item.id, error: { message: secret } })
+        }
+        if (scenario === 'partialTurn') {
+          notify('item/agentMessage/delta', { itemId: 'msg', delta: 'hel' })
+          return notify('turn/completed', { turn: { id: 't', status: 'completed', items: [
+            { type: 'agentMessage', id: 'msg', text: 'hello' },
+            { type: 'commandExecution', id: 'cmd', text: secret },
+            { type: 'agentMessage', id: 'end', text: 'world' }
+          ] } })
+        }
         if (scenario === 'needsApproval') return send({ id: 50, method: 'item/commandExecution/requestApproval', params: { detail: secret } })
         notify('item/started', { item: { id: 'cmd', type: 'commandExecution', command: secret } })
         notify('item/agentMessage/delta', { itemId: 'msg', turnId: 'past', delta: secret })
@@ -218,6 +296,7 @@ for (const [provider, plan, model] of [['claude', 'Max', 'claude-opus-4-5'], ['c
     let native
     for (const mode of ['ask', 'edit', 'agent']) {
       const chunks = [], steps = []
+      const offset = transcript().length
       const result = await run({ provider, model, mode, native, prompt, history, cwd,
         onText: t => chunks.push(t), onStep: t => steps.push(t) })
       assert.deepEqual(chunks, ['你', '好'])
@@ -239,6 +318,11 @@ for (const [provider, plan, model] of [['claude', 'Max', 'claude-opus-4-5'], ['c
       const args = items.filter(x => x.args && x.cwd === cwd).at(-1).args
       const val = flag => args[args.indexOf(flag) + 1]
       if (provider === 'codex') {
+        const current = items.slice(offset)
+        assert.deepEqual(current.filter(x => x.args).map(x => x.args), [['login', 'status'], ['app-server']])
+        assert.deepEqual(current.filter(x => x.item).map(x => x.item.method),
+          ['initialize', 'initialized', 'account/read', native ? 'thread/resume' : 'thread/start', 'turn/start'])
+        assert.deepEqual(current.find(x => x.item?.method === 'account/read').item.params, { refreshToken: false })
         const thread = items.filter(x => x.item?.method?.startsWith('thread/')).at(-1).item
         assert.equal(thread.method, native ? 'thread/resume' : 'thread/start')
         assert.equal(thread.params.sandbox, { ask: 'read-only', edit: 'workspace-write', agent: 'danger-full-access' }[mode])
@@ -266,8 +350,109 @@ test('uncertain status and stale catalogs cannot manufacture a plan', async () =
   }
   process.env.FIXTURE_CASE = 'badplan'
   assert.equal((await probe('claude')).plan, '')
-  process.env.FIXTURE_CASE = 'rpcKey'
-  assert.equal((await probe('codex')).authState, 'key')
+})
+
+test('Codex only exposes the Fast capability from the app-server or bundled catalog', async () => {
+  for (const [scenario, expected] of [
+    ['speeds', [true, true, false, undefined]], ['bundledSpeeds', [true, false]]
+  ]) {
+    process.env.FIXTURE_CASE = scenario
+    const status = await probe('codex')
+    assert.deepEqual(status.models.map(m => m.supportsFast), expected)
+    assert.doesNotMatch(JSON.stringify(status), /PRIVATE_FIXTURE/)
+  }
+})
+
+test('Codex applies Fast or Standard to one turn, leaving the native thread unchanged', async () => {
+  const first = await run({ provider: 'codex', prompt, cwd, codexFast: true })
+  await run({ provider: 'codex', prompt, cwd, native: first.native, codexFast: false })
+  await run({ provider: 'codex', prompt, cwd, native: first.native })
+  const requests = transcript().map(t => t.item).filter(Boolean)
+  const turns = requests.filter(t => t.method === 'turn/start')
+  assert.deepEqual(turns.map(t => t.params.serviceTierForTurn), ['priority', 'default', undefined])
+  assert.ok(requests.every(t => !t.params || !('serviceTier' in t.params)))
+  assert.ok(requests.filter(t => t.method.startsWith('thread/')).every(t => !('serviceTierForTurn' in t.params)))
+})
+
+test('Codex does not retry a rejected Fast request or expose the raw server message', async () => {
+  await assert.rejects(run({ provider: 'codex', prompt, cwd, codexFast: 'true' }), /快速模式选项无效/)
+  process.env.FIXTURE_CASE = 'speedDenied'
+  await assert.rejects(run({ provider: 'codex', prompt, cwd, codexFast: true }), error =>
+    /快速模式/.test(error.message) && !error.message.includes('PRIVATE_FIXTURE'))
+  assert.equal(transcript().filter(t => t.item?.method === 'turn/start').length, 1)
+})
+
+test('Codex probe ignores duplicate replies and stale errors across model pages', async () => {
+  process.env.FIXTURE_CASE = 'staleProbe'
+  const status = await probe('codex')
+  assert.equal(status.authState, 'official')
+  assert.deepEqual(status.models.map(m => m.id), ['gpt-test', 'gpt-middle', 'gpt-default'])
+  assert.equal(status.defaultModel, 'gpt-default')
+  assert.deepEqual(transcript().filter(t => t.item).map(({ item }) => [item.id, item.method]), [
+    [1, 'initialize'], [undefined, 'initialized'], [2, 'account/read'],
+    [3, 'model/list'], [4, 'model/list'], [5, 'model/list']
+  ])
+})
+
+test('Codex probe and send agree on account errors before starting or resuming a thread', async () => {
+  for (const [scenario, authState] of [['rpcKey', 'key'], ['rpcSignedOut', 'signedOut'], ['rpcUnknown', 'unknown'],
+    ['rpcExpired', 'signedOut'], ['oldUnknown', 'unknown']]) {
+    process.env.FIXTURE_CASE = scenario
+    const status = await probe('codex')
+    assert.equal(status.authState, authState)
+    const offset = transcript().length
+    const native = scenario === 'rpcKey' ? 'f571f908-e215-469c-9668-62cc88c3de90' : undefined
+    await assert.rejects(run({ provider: 'codex', prompt, cwd, native }), { authState, message: status.message })
+    const events = transcript().slice(offset)
+    assert.deepEqual(events.filter(x => x.args).map(x => x.args), [['login', 'status'], ['app-server']])
+    assert.deepEqual(events.filter(x => x.item).map(x => x.item.method), ['initialize', 'initialized', 'account/read'])
+  }
+  assert.ok(transcript().every(row => !row.prompt && !row.item?.method?.startsWith('thread/')))
+})
+
+test('Codex accepts ChatGPT from account/read or the legacy login status fallback', async () => {
+  for (const scenario of ['old', 'rpcOnly']) {
+    process.env.FIXTURE_CASE = scenario
+    assert.equal((await run({ provider: 'codex', prompt, cwd })).text, '你好')
+  }
+  assert.equal(transcript().filter(row => row.args?.[0] === 'app-server').length, 2)
+  assert.ok(transcript().every(row => row.item?.method !== 'model/list'))
+})
+
+test('Codex binds notifications to the acknowledged turn across reordered and stale frames', async () => {
+  const native = 'f571f908-e215-469c-9668-62cc88c3de90'
+  for (const scenario of ['staleTurn', 'earlyText', 'earlyEnd']) {
+    process.env.FIXTURE_CASE = scenario
+    const chunks = []
+    const result = await run({ provider: 'codex', prompt, cwd, native, signal: AbortSignal.timeout(5000),
+      onText: text => chunks.push(text) })
+    assert.deepEqual(chunks, ['你', '好'], scenario)
+    assert.equal(result.text, '你好', scenario)
+    assert.equal(result.usage.inputTokens, 8, scenario)
+  }
+})
+
+test('Codex counts last once per distinct thread total and keeps entries without totals', async () => {
+  process.env.FIXTURE_CASE = 'usageReplay'
+  const native = 'f571f908-e215-469c-9668-62cc88c3de90'
+  const result = await run({ provider: 'codex', prompt, cwd, native, signal: AbortSignal.timeout(5000) })
+  assert.deepEqual(result.usage, { inputTokens: 32, outputTokens: 8, cachedTokens: 12, writeTokens: 4 })
+})
+
+test('Codex terminal items complete streamed prefixes and include missing messages once', async () => {
+  process.env.FIXTURE_CASE = 'partialTurn'
+  const chunks = []
+  const result = await run({ provider: 'codex', prompt, cwd, onText: text => chunks.push(text) })
+  assert.deepEqual(chunks, ['hel', 'lo', '\n\nworld'])
+  assert.equal(result.text, 'hello\n\nworld')
+})
+
+test('Antigravity DNS failures leave login unknown and allow a working model directory', async () => {
+  process.env.FIXTURE_CASE = 'dns'
+  const status = await probe('agy')
+  assert.equal(status.authState, 'unknown')
+  assert.equal(status.available, true)
+  assert.equal((await run({ provider: 'agy', prompt, cwd })).text, '你好')
 })
 
 test('unadvertised Grok subcommands never become implicit chat prompts', async () => {

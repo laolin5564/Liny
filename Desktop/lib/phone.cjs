@@ -11,6 +11,7 @@ const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const channel = code => digest(Buffer.from(code,'base64url'));
 const MAX_IN = 8*1024*1024;
 const MAX_OUT = 64*1024*1024;
+const temporaryIO = new Set(['EAGAIN','EBUSY','EDQUOT','EINTR','EIO','EMFILE','ENFILE','ENOSPC','ETIMEDOUT']);
 const aad = (direction,id,code) => Buffer.from(['minicode1',direction,channel(code),id].join('|'));
 
 function seal(value,code,id,direction='out') {
@@ -57,9 +58,10 @@ class Phone {
     this.code='';
     this.online=false;
     this.error='';
-    this.used=new Set();
+    this.used=new WeakMap();
     this.sockets=new Set();
     this.generation=0;
+    this.configRevision=0;
   }
   notify() { this.ws.emit(false); }
   channels() { return [...this.ws.data.devices.map(d=>d.id),...(this.code?[channel(this.code)]:[])]; }
@@ -72,46 +74,53 @@ class Phone {
       devices:this.ws.data.devices.map(({id,name,added})=>({id,name,added})),paired:!!this.code,
       digest:this.settings.digest || ''};
   }
-  async setupRelay(value,address) {
-    const target=address?endpoint(address,'relay'):this.settings.relay || '';
-    const token = value?.trim() || key();
-    if (!/^[\w-]{43}$/.test(token)) throw Error('主机密钥应为 43 位 URL 安全字符。');
-    const old = this.settings.credential;
-    const credential = await this.ws.store.putSecret(token);
-    const before={...this.settings};
-    const wasRelay=before.mode==='relay' && before.enabled;
-    const switching=wasRelay && target && target!==before.address;
-    try {
-      if (before.credential!==old) throw Error('主机配置已变更，请重试。');
-      Object.assign(this.settings,{credential,digest:digest(token),keyOrigin:target});
-      if (switching) this.settings.enabled=false;
-      this.ws.emit();
-    } catch (e) {
+  setupRelay(token,address) {
+    return this.updateSettings({mode:'relay',token,address},true);
+  }
+  configure(options) {
+    return this.updateSettings(options,false);
+  }
+  async updateSettings({enabled,mode,address,token},prepareOnly) {
+    // Staging a vault write must not interrupt the live connection or a scan.
+    const revision=++this.configRevision;
+    const before=this.settings, next={...before};
+    const activeRelay=before.enabled && before.mode==='relay';
+    let value;
+    if (prepareOnly) {
+      next.keyOrigin=address?endpoint(address,'relay'):before.relay || '';
+      if (activeRelay && next.keyOrigin && next.keyOrigin!==before.address) next.enabled=false;
+      value=token?.trim() || key();
+    } else if (enabled) {
+      const url=endpoint(address,mode);
+      Object.assign(next,{enabled:true,mode,address:url,[mode]:mode==='relay'?url:url.slice(7)});
+      if (mode==='relay') {
+        const bound=before.keyOrigin || before.relay;
+        next.keyOrigin=url;
+        value=token?.trim();
+        if (!value && (!before.credential || (bound && bound!==url))) value=key();
+      }
+    } else next.enabled=false;
+    if (value) {
+      if (!/^[\w-]{43}$/.test(value)) throw Error('主机密钥应为 43 位 URL 安全字符。');
+      next.digest=digest(value);
+      try { next.credential=await this.ws.store.putSecret(value); }
+      catch (e) { if (revision!==this.configRevision) return null; throw e; }
+      if (revision!==this.configRevision) {
+        this.ws.store.retire(next.credential);
+        return null;
+      }
+    }
+    this.ws.data.phone=this.settings=next;
+    try { this.ws.emit(); }
+    catch (e) {
       this.ws.data.phone=this.settings=before;
-      this.ws.store.retire(credential);
+      if (next.credential!==before.credential) this.ws.store.retire(next.credential);
       throw e;
     }
-    this.ws.store.retire(old);
-    if (switching) this.stop();
-    else if (wasRelay) await this.start();
-    return this.settings.digest;
-  }
-  async configure({enabled,mode,address}) {
-    const url=enabled ? endpoint(address,mode) : '';
-    if (enabled && mode==='relay') {
-      const bound=this.settings.keyOrigin || this.settings.relay;
-      if (!this.settings.credential || (bound && bound!==url)) await this.setupRelay('',url);
-    }
-    const before={...this.settings};
-    try {
-      if (!enabled) this.settings.enabled=false;
-      else {
-        Object.assign(this.settings,{enabled:true,mode,address:url,[mode]:mode==='relay'?url:url.slice(7)});
-        if (mode==='relay') this.settings.keyOrigin=url;
-      }
-      this.ws.emit();
-    } catch (e) { this.ws.data.phone=this.settings=before; throw e; }
-    await this.start();
+    if (next.credential!==before.credential) this.ws.store.retire(before.credential);
+    if (!prepareOnly) return this.start();
+    if (activeRelay) await this.start();
+    return this.settings===next ? next.digest : null;
   }
   async start() {
     this.stop();
@@ -128,6 +137,7 @@ class Phone {
     this.listener = net.createServer(socket=>this.handle(socket,epoch));
     await new Promise(resolve=>{
       const listener=this.listener;
+      listener.once('close',resolve);
       listener.on('error',e=>{
         if (epoch===this.generation) {
           this.online=false;
@@ -138,11 +148,14 @@ class Phone {
       });
       listener.listen({host:listenHost,port:Number(url.port)},()=>{
         if (epoch===this.generation) {this.online=true;this.notify();}
+        else if (listener.listening) listener.close();
         resolve();
       });
     });
+    if (epoch!==this.generation) return null;
   }
   stop() {
+    this.configRevision++;
     this.generation++;
     this.online=false;
     this.error='';
@@ -155,11 +168,18 @@ class Phone {
   }
   async pair() {
     if (!this.online) throw Error('请先开启手机连接。');
-    this.code=key();
+    const code=this.code=key();
     this.livePoll?.abort();
-    const url=this.settings.address+'/#pair='+this.code;
-    const qr=await QRCode.toDataURL(url,{width:380,margin:3,errorCorrectionLevel:'M',color:{dark:'#171819'}});
-    return {url,qr};
+    this.notify();
+    const url=this.settings.address+'/#pair='+code;
+    try {
+      const qr=await QRCode.toDataURL(url,{width:380,margin:3,errorCorrectionLevel:'M',color:{dark:'#171819'}});
+      return this.code===code ? {url,qr} : null;
+    } catch (e) {
+      if (this.code!==code) return null;
+      this.clearPair();
+      throw e;
+    }
   }
   clearPair() {
     if (!this.code) return;
@@ -182,21 +202,38 @@ class Phone {
     this.ws.store.retire(device.credential);
     this.livePoll?.abort();
   }
-  async process(msg) {
+  async process(msg,relaySignal) {
     const {id,channel:route,packet}=msg || {};
-    if (!this.settings.enabled || !idPattern.test(id) || this.used.has(id) || typeof packet!=='string') return null;
+    if (!this.settings.enabled || typeof id!=='string' || !idPattern.test(id) || typeof packet!=='string') return null;
     const pairing=this.code && channel(this.code)===route;
     const device=this.ws.data.devices.find(d=>d.id===route);
     if (!pairing && !device) return null;
     const epoch=this.generation;
     const secret=pairing ? this.code : await this.ws.store.secret(device.credential);
-    if (this.generation!==epoch || this.used.has(id) || (!pairing && !this.ws.data.devices.includes(device))) return null;
+    if (this.generation!==epoch || (!pairing && !this.ws.data.devices.includes(device))) return null;
+    // Check after the asynchronous vault read, before any operation can start.
+    // Each paired device keeps its own write IDs across transport changes.
+    const peer=device || this, stamp=pairing ? route+':'+id : id;
+    let seen=this.used.get(peer);
+    if (!seen) this.used.set(peer,seen={reads:new Set(),writes:new Set()});
+    if (seen.reads.has(stamp) || seen.writes.has(stamp)) return null;
     let call;
     try { call=open(packet,secret,id); } catch {return null;}
-    if (!call || !['GET','POST'].includes(call.method) || typeof call.path!=='string' || !call.body || typeof call.body!=='object') return null;
-    this.used.add(id);
-    if (this.used.size>8192) this.used.delete(this.used.values().next().value);
-    const {path,method,body}=call;
+    if (!call || !['GET','POST'].includes(call.method) || typeof call.path!=='string' ||
+        !call.body || typeof call.body!=='object' || Array.isArray(call.body)) return null;
+    if (pairing || call.method==='GET') {
+      seen.reads.add(stamp);
+      if (seen.reads.size>8192) seen.reads.delete(seen.reads.values().next().value);
+    } else seen.writes.add(stamp);
+    const pending=this.respond(call,{id,route,secret,device,pairing,epoch});
+    if (relaySignal && !pairing && call.method==='GET' && /^\/diff(?:\?|$)/.test(call.path)) {
+      // Keep polling while a diff runs. A late response must never republish stale routes.
+      pending.then(reply=>reply && this.post('reply',reply,relaySignal,device)).catch(()=>{});
+      return null;
+    }
+    return pending;
+  }
+  async respond({path,method,body},{id,route,secret,device,pairing,epoch}) {
     const removing = path==='/revoke' && method==='POST';
     let result;
     try {
@@ -224,12 +261,20 @@ class Phone {
         result={status:200,body:{ok:true}};
       } else result={status:200,body:await this.ws.mobile(method,path,body,route)};
     } catch(e) {
-      result={status:400,body:{error:e.code?'无法访问对应的项目或记录。':e.message||'操作失败，请刷新。'}};
+      // /send and the read marker in /session can both need a library write.
+      // A 400 discards the phone's pending send or closes its current session.
+      const op=method+' '+path.split('?',1)[0];
+      if ((op==='POST /send' || op==='GET /session') && temporaryIO.has(e.code)) {
+        const message=e.code==='ENOSPC' || e.code==='EDQUOT'
+          ? '电脑暂时无法保存记录，请检查磁盘空间后重试。' : '电脑暂时无法保存记录，请稍后重试。';
+        result={status:503,body:{retryable:true,message}};
+      } else result={status:400,body:{error:e.code?'无法访问对应的项目或记录。':e.message||'操作失败，请刷新。'}};
     }
-    if (!pairing && !removing && !this.ws.data.devices.includes(device)) return null;
+    if (epoch!==this.generation || (!pairing && !removing && !this.ws.data.devices.includes(device))) return null;
     return {id,channel:route,packet:seal(result,secret,id)};
   }
   handle(socket,epoch) {
+    if (epoch!==this.generation) return socket.destroy();
     this.sockets.add(socket);
     socket.once('close',()=>this.sockets.delete(socket));
     socket.on('error',()=>socket.destroy());
@@ -237,35 +282,47 @@ class Phone {
     let size=0,total=0,received=false;
     const chunks=[];
     socket.on('data',chunk=>{
-      if (received) return socket.destroy();
+      if (received || epoch!==this.generation || socket.destroyed) return socket.destroy();
       total+=chunk.length;
       if (total>MAX_IN+4) return socket.destroy();
       chunks.push(chunk);
       if (total<4) return;
-      if (!size) size=Buffer.concat(chunks).readUInt32BE();
+      if (!size) size=(chunks.length===1 ? chunk : Buffer.concat(chunks,4)).readUInt32BE();
       if (size===0 || size>MAX_IN || total>size+4) return socket.destroy();
       if (total!==size+4) return;
       received=true;
       let message;
-      try {message=JSON.parse(Buffer.concat(chunks).subarray(4));} catch {return socket.destroy();}
+      try {message=JSON.parse((chunks.length===1 ? chunk : Buffer.concat(chunks)).subarray(4));}
+      catch {return socket.destroy();}
+      chunks.length=0;
       this.process(message).then(reply=>{
-        if (!reply || epoch!==this.generation) return socket.destroy();
-        const bytes=Buffer.from(JSON.stringify(reply));
-        if (bytes.length>MAX_OUT) return socket.destroy();
-        const header=Buffer.alloc(4);
-        header.writeUInt32BE(bytes.length);
-        socket.end(Buffer.concat([header,bytes]));
+        if (!reply || epoch!==this.generation || socket.destroyed) return socket.destroy();
+        const text=JSON.stringify(reply), length=Buffer.byteLength(text);
+        if (length>MAX_OUT) return socket.destroy();
+        const frame=Buffer.allocUnsafe(4+length);
+        frame.writeUInt32BE(length);
+        frame.write(text,4);
+        socket.end(frame);
       }).catch(()=>socket.destroy());
     });
   }
-  async post(path,body,signal) {
+  async post(path,body,signal,diffDevice) {
     const {address,credential,keyOrigin}=this.settings;
     if (keyOrigin && address!==keyOrigin) throw Error('中继地址与主机密钥不匹配。');
+    const device=diffDevice || (path==='reply' && this.ws.data.devices.find(d=>d.id===body.channel));
     const token=await this.ws.store.secret(credential);
     signal.throwIfAborted();
+    // Pairings can change while the system vault is unlocking.
+    if (device && !this.ws.data.devices.includes(device)) return;
+    if (path==='reply' && !diffDevice) body={...body,channels:this.channels()};
     const res=await this.request(address+'/link/'+path,{
       method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(35000)]),
       headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if (path==='reply' && res.status===410) {
+      // This phone disconnected; the host can serve the next request immediately.
+      await res.body?.cancel().catch(()=>{});
+      return {};
+    }
     if (!res.ok) throw Error(res.status===401?'中继主机密钥与摘要不匹配。':'中继暂时无法连接。');
     return res.json();
   }
@@ -278,9 +335,9 @@ class Phone {
         if (signal.aborted || epoch!==this.generation) return;
         if (!this.online) { this.online=true; this.error=''; this.notify(); }
         if (!msg.id) continue;
-        const reply=await this.process(msg);
+        const reply=await this.process(msg,signal);
         if (reply && !signal.aborted && epoch===this.generation)
-          await this.post('reply',{...reply,channels:this.channels()},signal);
+          await this.post('reply',reply,signal);
       } catch(e) {
         if (signal.aborted || epoch!==this.generation) return;
         if (current.signal.aborted) continue;

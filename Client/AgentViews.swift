@@ -69,35 +69,51 @@ struct AgentGlyph: View {
 
 struct AgentChooser: View {
     @EnvironmentObject var ws: Workspace
+
     var body: some View {
+        let sid = ws.library.selected
+        let options = ws.options
+        let agents = ws.agents
+        let bots = ws.enabledBots
+        let current = agents.first { $0.id == options.agent }
+        let selection = current.map { agent in
+            let name = ws.bot(options).map { $0.name + " · " + agent.title } ?? agent.title
+            return name + " · " + status(agent)
+        }
         Menu {
-            ForEach(ws.agents) { agent in
-                let picked = ws.options.agent == agent.id && ws.options.botID == nil
+            ForEach(agents) { agent in
+                let picked = options.agent == agent.id && options.botID == nil
                 Button {
+                    guard ws.library.selected == sid else { return }
                     ws.chooseAgent(agent.id)
                 } label: {
-                    let ready = agent.available ? agent.host : ws.isChecking(agent.id) ? "检查中" : "待连接"
                     Label(
-                        agent.title + "   ·   " + ready,
+                        agent.title + " · " + status(agent),
                         systemImage: picked ? "checkmark" : agent.capabilities.transport == "api" ? "server.rack" : agent.host == "远程 Mac" ? "network" : "desktopcomputer")
                 }
+                .accessibilityAddTraits(picked ? .isSelected : [])
             }
-            if !ws.enabledBots.isEmpty {
+            if !bots.isEmpty {
                 Divider()
-                ForEach(ws.enabledBots) { b in
+                ForEach(bots) { b in
+                    let picked = options.botID == b.id
                     Button {
-                        ws.options = ws.botOptions(b)
-                        ws.focusID += 1
+                        guard ws.library.selected == sid else { return }
+                        ws.chooseBotInCurrentConversation(b.id)
                     } label: {
                         Label(
-                            b.name + "   ·   " + AgentInfo.short(b.options.agent),
-                            systemImage: ws.options.botID == b.id ? "checkmark" : "person.crop.square")
+                            b.name + " · " + AgentInfo.short(b.options.agent) + " · " + b.options.mode.title,
+                            systemImage: picked ? "checkmark" : "person.crop.square")
                     }
+                    .accessibilityAddTraits(picked ? .isSelected : [])
                 }
             }
-            Divider()
-            if !ws.agents.isEmpty { Button("多人协作…") { ws.prepareTeam() } }
-            Button("管理智能体和 Bot…") { ws.settingsPage = .agents }
+            if !agents.isEmpty {
+                Divider()
+                Button("多人协作…") { if ws.library.selected == sid { ws.prepareTeam() } }
+            }
+            Button(agents.isEmpty ? "启用智能体或添加模型 API…" : "管理智能体…") { ws.settingsPage = .agents }
+            Button("管理 Bot…") { ws.settingsPage = .bots }
         } label: {
             ViewThatFits(in: .horizontal) {
                 chooserLabel(maxWidth: 95, showTitle: true)
@@ -106,12 +122,21 @@ struct AgentChooser: View {
             }
             .font(.system(size: 12.5, weight: .medium)).frame(height: 28).padding(.horizontal, 4)
         }.menuStyle(.borderlessButton).menuIndicator(.visible).fixedSize(horizontal: false, vertical: true)
-            .tint(nil).accessibilityLabel(
-                ws.isEnabled(ws.options.agent)
-                    ? "切换智能体，" + (ws.bot(ws.options)?.name ?? AgentInfo.short(ws.options.agent)) : "选择智能体"
-            )
+            .tint(nil).accessibilityLabel(current == nil ? "选择智能体" : "切换智能体或 Bot")
+            .accessibilityValue(selection ?? ws.disabledMessage(options.agent))
             .accessibilityIdentifier("agentChooser")
-            .help("切换智能体或 Bot，在当前对话中继续聊天")
+            .help(selection.map { $0 + "\n切换智能体或 Bot，在当前对话中继续聊天" } ?? ws.disabledMessage(options.agent))
+    }
+
+    private func status(_ agent: AgentInfo) -> String {
+        if ws.isChecking(agent.id) { return "检查中" }
+        if agent.available { return agent.host }
+        if agent.host == "待设置" { return "待设置" }
+        if agent.capabilities.userAPI { return "配置有误" }
+        if agent.authState == "missing" || agent.authState == "signedOut" {
+            return agent.loginLabel ?? "待连接"
+        }
+        return "待连接"
     }
 
     private func chooserLabel(maxWidth: CGFloat, showTitle: Bool) -> some View {
@@ -122,14 +147,31 @@ struct AgentChooser: View {
                     Text(ws.bot(ws.options)?.name ?? AgentInfo.short(ws.options.agent))
                         .lineLimit(1).truncationMode(.middle).frame(maxWidth: maxWidth, alignment: .leading)
                 }
-            } else {
+            } else if showTitle {
                 Text("选择智能体").lineLimit(1)
+            } else {
+                Image(systemName: "cpu").frame(width: 16, height: 16)
             }
         }.fixedSize(horizontal: true, vertical: false)
     }
 }
 
 extension Workspace {
+    func chooseBotInCurrentConversation(_ id: String) {
+        guard let bot = enabledBots.first(where: { $0.id == id }) else { return }
+        let previous = options
+        if previous.botID == nil {
+            var preferences = library.agentPreferences ?? [:]
+            preferences[previous.agent] = previous
+            library.agentPreferences = preferences
+        }
+        // Keep the session's access choice even when the Bot was saved in another conversation.
+        var next = botOptions(bot)
+        next.codexAccess = previous.codexAccess ?? library.defaults.codexAccess
+        options = next
+        focusID += 1
+    }
+
     func isChecking(_ id: String) -> Bool {
         isEnabled(id) && source(id) == nil && (id == "claude" ? checking : agentChecks.contains(id) || localAgents[id] == nil)
     }
@@ -206,19 +248,24 @@ struct AgentSettings: View {
     @State private var replacing = false
 
     private var accounts: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let hasAgents = !ws.enabledIDs.isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("官方客户端")
                     .font(.system(size: 19, weight: .semibold)).monospacedDigit()
                 Spacer()
                 Button { ws.connect() } label: {
                     Label("刷新连接", systemImage: "arrow.clockwise")
-                }.buttonStyle(SoftStyle()).disabled(ws.agents.isEmpty).opacity(ws.agents.isEmpty ? 0.5 : 1)
+                }.buttonStyle(SoftStyle()).disabled(!hasAgents).opacity(hasAgents ? 1 : 0.5)
                 Button { addingAPI = true } label: {
                     Label("添加模型 API", systemImage: "plus")
                 }.buttonStyle(SolidStyle()).accessibilityIdentifier("addModelSource")
             }
-            Text("通过官方命令行检查登录状态。停用后不再查询该账号，原有对话和设置会保留。")
+            Text(
+                !hasAgents
+                    ? "尚未启用智能体。打开右侧开关或添加模型 API，即可开始对话。"
+                    : "通过官方命令行检查登录状态。停用后不再查询该账号，原有对话和设置会保留。"
+            )
                 .font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.top, 6).padding(.bottom, 12)
             ForEach(AgentInfo.ids.filter { AgentCapabilities.lookup($0).transport != "api" }, id: \.self) { id in
                 DividerLine()
@@ -227,7 +274,7 @@ struct AgentSettings: View {
             HStack {
                 Text("模型 API").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text("密钥仅保存在本机钥匙串").font(.system(size: 12)).foregroundStyle(Ink.muted)
+                Text("密钥仅保存在本机").font(.system(size: 12)).foregroundStyle(Ink.muted)
             }.padding(.top, 16).padding(.bottom, 9)
             ForEach(AgentInfo.ids.filter { AgentCapabilities.lookup($0).transport == "api" }, id: \.self) { id in
                 DividerLine()
@@ -236,7 +283,7 @@ struct AgentSettings: View {
             }
         }.onAppear {
             if !ws.isEnabled("deepseek") && ws.booted {
-                ws.hasDeepSeekKey = DeepSeekKeychain.containsKey
+                ws.loadDeepSeekKey()
             }
         }
     }
@@ -250,6 +297,7 @@ struct AgentSettings: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(agent.title).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                        .help(agent.title).layoutPriority(1)
                     if checking {
                         Waiting(size: 10)
                     } else if enabled {
@@ -263,12 +311,13 @@ struct AgentSettings: View {
                     CapabilityButton(agent: agent)
                     if !agent.version.isEmpty {
                         Text(agent.version).font(.system(size: 11.5)).foregroundStyle(Ink.hint)
+                            .lineLimit(1).truncationMode(.middle).help(agent.version)
                     }
                 }
                 Text(checking ? "正在检查连接和模型…"
                      : agent.available ? agent.message + "  ·  \(agent.models.count) 个模型" : agent.message)
                     .font(.system(size: 12)).foregroundStyle(!enabled || checking || agent.available ? Ink.muted : Ink.amber)
-                    .lineLimit(2).textSelection(.enabled)
+                .lineLimit(2).textSelection(.enabled).help(agent.message)
             }
             Spacer(minLength: 6)
             if agent.id == "claude" {
@@ -286,6 +335,9 @@ struct AgentSettings: View {
                         ws.chooseAgent(agent.id)
                         dismiss()
                     }.buttonStyle(SoftStyle())
+                        .accessibilityLabel((selected ? "已选择 " : "使用 ") + agent.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("chooseAgent." + agent.id)
                 }
             }
             Toggle(agent.title, isOn: Binding(get: { ws.isEnabled(agent.id) }, set: { ws.setEnabled(agent.id, $0) }))
@@ -298,8 +350,9 @@ struct AgentSettings: View {
         let saved = ws.hasDeepSeekKey
         HStack(spacing: 10) {
             if saved && !replacing {
-                Label("API Key 已存入本机钥匙串", systemImage: "key.fill")
+                Label("API Key 已保存到本机文件", systemImage: "key.fill")
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                    .help("密钥以明文保存在当前用户的 MiniCode/Credentials/deepseek.key 中。")
                 Spacer()
                 Button("更换") { replacing = true }.buttonStyle(SoftStyle())
                 Button("删除密钥") { ws.updateDeepSeekKey("") }.buttonStyle(SoftStyle())
@@ -313,8 +366,19 @@ struct AgentSettings: View {
                 Button(ws.isEnabled("deepseek") ? "保存" : "保存并启用", action: saveKey)
                     .buttonStyle(SolidStyle()).disabled(key.trimmed.isEmpty).opacity(key.trimmed.isEmpty ? 0.5 : 1)
             }
-        }.padding(.leading, 38).padding(.trailing, 2)
-        if let issue = ws.keychainError {
+        }.padding(.leading, 38).padding(.trailing, 2).disabled(ws.migratingDeepSeekKey)
+        if !saved && key.isEmpty {
+            HStack(spacing: 8) {
+                Button(ws.migratingDeepSeekKey ? "正在迁移…" : "从钥匙串迁移") {
+                    Task { await ws.migrateDeepSeekKey() }
+                }
+                .buttonStyle(.plain).foregroundStyle(Ink.accent).disabled(ws.migratingDeepSeekKey)
+                .accessibilityIdentifier("migrateDeepSeekKey")
+                Text("密钥以明文保存在本机，仅当前用户可读写。")
+                    .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+            }.font(.system(size: 12)).padding(.leading, 38)
+        }
+        if let issue = ws.deepSeekKeyError {
             Text(issue).font(.system(size: 12)).foregroundStyle(Ink.amber).padding(.leading, 38)
         }
     }
@@ -322,26 +386,35 @@ struct AgentSettings: View {
     private func saveKey() {
         guard !key.trimmed.isEmpty else { return }
         ws.updateDeepSeekKey(key)
-        if ws.keychainError == nil {
+        if ws.deepSeekKeyError == nil {
             key = ""
             replacing = false
         }
     }
 
     private var botList: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let enabled = ws.enabledIDs
+        let current = ws.options.agent
+        let initialAgent = [current, ws.library.defaults.agent].first(where: enabled.contains) ?? enabled.first
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("我的 Bot").font(.system(size: 19, weight: .semibold))
                 Spacer()
                 Button {
-                    editing = BotProfile(options: ws.preset(ws.isEnabled(ws.options.agent) ? ws.options.agent : ws.library.defaults.agent))
+                    if let id = initialAgent { editing = BotProfile(options: ws.preset(id)) }
                 } label: {
                     Label("新建 Bot", systemImage: "plus")
-                }.buttonStyle(SolidStyle()).disabled(ws.agents.isEmpty)
+                }.buttonStyle(SolidStyle()).disabled(initialAgent == nil).opacity(initialAgent == nil ? 0.5 : 1)
             }
             Text("保存常用分工和长期备注。打开 Bot 继续当前项目的上次对话，也可以新开一条。")
                 .font(.system(size: 12)).foregroundStyle(Ink.muted)
-            if ws.bots.isEmpty { Text("暂无 Bot").padding(.top, 16).foregroundStyle(Ink.muted) }
+            if enabled.isEmpty {
+                Label("请先在「模型与智能体」中启用一个智能体，再创建或使用 Bot。", systemImage: "cpu")
+                    .font(.system(size: 13)).foregroundStyle(Ink.muted).padding(.top, 12)
+            } else if ws.bots.isEmpty {
+                Label("点「新建 Bot」，保存常用的模型、职责和长期备注。", systemImage: "person.crop.square")
+                    .font(.system(size: 13)).foregroundStyle(Ink.muted).padding(.top, 12)
+            }
             ForEach(ws.bots) { bot in
                 DividerLine().padding(.top, 5)
                 HStack(spacing: 13) {
@@ -349,6 +422,7 @@ struct AgentSettings: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
                             Text(bot.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                                .truncationMode(.middle).help(bot.name)
                             Text(AgentInfo.short(bot.options.agent) + " · " + bot.options.mode.title)
                                 .foregroundStyle(Ink.muted).lineLimit(1)
                         }
@@ -359,6 +433,7 @@ struct AgentSettings: View {
                     Spacer(minLength: 6)
                     if ws.isEnabled(bot.options.agent) {
                         Button("对话") { ws.startBot(bot) }.buttonStyle(SoftStyle())
+                            .accessibilityLabel("与" + bot.name + "对话")
                     } else {
                         Text("智能体已停用").font(.system(size: 12)).foregroundStyle(Ink.muted)
                     }
@@ -375,7 +450,7 @@ struct AgentSettings: View {
                         Button("移除 Bot，保留对话", role: .destructive) { ws.removeBot(bot.id) }
                     } label: {
                         Image(systemName: "ellipsis").frame(width: 23, height: 23)
-                    }.compactMenu()
+                    }.compactMenu().accessibilityLabel(bot.name + "的更多操作")
                 }.frame(minHeight: 57)
             }
         }
@@ -423,7 +498,16 @@ private struct BotEditor: View {
 struct AgentOptionsForm: View {
     @EnvironmentObject var ws: Workspace
     @Binding var options: Options
+    @State private var searchingModels = false
+    private func selectModel(_ id: String) {
+        var next = options
+        next.model = id
+        next.effort = ws.effort(for: next)
+        options = next
+    }
+
     var body: some View {
+        let agent = ws.info(options.agent)
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Picker(
@@ -440,12 +524,14 @@ struct AgentOptionsForm: View {
                 }.frame(width: 155)
             }
             HStack {
-                Picker("模型", selection: $options.model) {
-                    Text(options.agent == "claude" ? ws.catalog.defaultTitle : ws.info(options.agent).autoTitle).tag(
+                Picker("模型", selection: Binding(get: { options.model }, set: selectModel)) {
+                    Text(options.agent == "claude" ? ws.catalog.defaultTitle : agent.autoTitle).tag(
                         "")
-                    ForEach(ws.info(options.agent).models) { model in Text(model.title).tag(model.id) }
+                    ForEach(agent.menuModels(selected: options.model)) { model in
+                        Text(model.menuTitle(for: agent)).tag(model.id)
+                    }
                     if !options.model.isEmpty
-                        && !ws.info(options.agent).models.contains(where: { $0.id == options.model })
+                        && !agent.models.contains(where: { $0.id == options.model })
                     {
                         Text(options.model).tag(options.model)
                     }
@@ -456,6 +542,15 @@ struct AgentOptionsForm: View {
                         Text(ws.library.customModel.trimmed).tag(ws.library.customModel.trimmed)
                     }
                 }.frame(maxWidth: .infinity)
+                if agent.hasLargeDirectory {
+                    IconAction("magnifyingglass", "搜索全部 \(agent.models.count) 个模型") { searchingModels = true }
+                        .sheet(isPresented: $searchingModels) {
+                            ModelSearchSheet(agent: agent, selected: options.model) { selectModel($0) }
+                        }
+                }
+                if ws.offersCodexFast(options) {
+                    CodexSpeedButton(choice: $options.codexFast)
+                }
                 Picker("思考", selection: Binding(get: { ws.effort(for: options) }, set: { options.effort = $0 })) {
                     ForEach(ws.levels(options), id: \.self) { e in Text(Options.strength(e)).tag(e) }
                 }.frame(width: 155)
@@ -533,10 +628,11 @@ struct PhonePane: View {
                     VStack(alignment: .leading, spacing: 13) {
                         Text(phone.link.isEmpty
                              ? (phone.devices.isEmpty ? "配对手机" : "已配对，可在手机继续")
-                             : (phone.direct ? "用 iPhone 上的 Liny 扫码" : "用手机相机或 Liny 扫码"))
+                                : (phone.direct ? "用手机上的 Liny 扫码" : "用手机相机或 Liny 扫码")
+                        )
                             .font(.system(size: 16, weight: .semibold))
                         Text(phone.direct
-                             ? "让 iPhone 和这台 Mac 连接同一网络，保持 Mac 唤醒并运行 Liny。若找不到主机，可把地址改为 Mac 的局域网 IP。"
+                                ? "让手机和这台 Mac 连接同一网络，保持 Mac 唤醒并运行 Liny。若找不到主机，可把地址改为 Mac 的局域网 IP。"
                              : "可在能访问中继的网络上使用 Liny 或网页版。请保持 Mac 唤醒、联网并运行 Liny。")
                             .font(.system(size: 13)).lineSpacing(4).foregroundStyle(Ink.muted).fixedSize(
                                 horizontal: false, vertical: true)
@@ -573,11 +669,12 @@ struct PhonePane: View {
                             }
                             Spacer()
                             Button("断开配对") { phone.revoke(device.id) }.buttonStyle(SoftStyle())
+                                .accessibilityLabel("断开与" + device.name + "的配对")
                         }
                     }
                 }
             } else if !editing && phone.config != nil {
-                Text(phone.direct ? "开启后，用 iPhone 上的 Liny 扫码。" : "开启后，Mac 会连接中继。")
+                Text(phone.direct ? "开启后，用手机上的 Liny 扫码。" : "开启后，Mac 会连接中继。")
                     .foregroundStyle(Ink.muted)
             }
         }
@@ -631,16 +728,16 @@ private struct PhoneConnectionEditor: View {
             }.pickerStyle(.segmented).labelsHidden().frame(width: 270)
                 .onChange(of: direct) { _, _ in error = "" }
             if direct {
-                Text("使用 iPhone 上的 Liny 直接连接这台 Mac，无需额外服务器。")
+                Text("iPhone 和 Android 手机都可以用 Liny 直连这台 Mac，无需额外服务器。")
                     .foregroundStyle(Ink.muted)
                 LabeledContent("主机与端口") {
                     TextField("Mac.local:19028", text: $local).textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("phone.directAddress")
                 }
-                Text("填写 iPhone 能访问的本机地址，可使用局域网 IP 或本机名称。")
+                Text("填写手机能访问的本机地址，可使用局域网 IP 或本机名称。")
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
             } else {
-                Text("使用 iPhone 或网页跨网络连接。在自己的 Mac、服务器或容器上部署 Relay，使用独立的 HTTPS 域名。")
+                Text("使用手机 App 或网页跨网络连接。在自己的 Mac、服务器或容器上部署 Relay，使用独立的 HTTPS 域名。")
                     .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                 LabeledContent("中继地址") {
                     TextField("https://link.example.com", text: $relay).textFieldStyle(.roundedBorder)
@@ -664,7 +761,10 @@ private struct PhoneConnectionEditor: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !phone.devices.isEmpty {
-                Text("已配对设备会保留。改地址后，可在 iPhone 连接设置中更新地址，网页版请从新网址扫码。")
+                Text(
+                    "已配对设备会保留。地址变化后，在手机 App 中选「更改连接地址」，粘贴新地址或扫描新二维码。"
+                        + (direct ? "网页版需要 HTTPS 中继。" : "更换中继网址后，网页版需重新扫码配对。")
+                )
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -682,5 +782,8 @@ private struct PhoneConnectionEditor: View {
             relay = phone.savedRelay
             secret = ""
         }
+        .onChange(of: local) { _, _ in error = "" }
+        .onChange(of: relay) { _, _ in error = "" }
+        .onChange(of: secret) { _, _ in error = "" }
     }
 }

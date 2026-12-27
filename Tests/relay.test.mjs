@@ -3,7 +3,7 @@
 // relay on a loopback-only, kernel-assigned port. All keys exist only in memory.
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, webcrypto } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -347,4 +347,72 @@ test("invalid host authorization, media type, JSON and envelope shape give proto
   await json(post("/link/request", "{"), 400);
   await json(post("/link/request", {}), 400);
   await json(post("/link/request", { id: "1".repeat(32), channel: "2".repeat(64), packet: "short" }), 400);
+});
+
+function relayStreams() {
+  // Invoke the handler with deterministic streams, with no listening sockets.
+  const host = device();
+  const [handle] = relay(hash(host.token)).listeners("request");
+  return (path, data) => {
+    const res = Object.assign(new EventEmitter(), {
+      setTimeout() {},
+      writeHead(status) { this.status = status; this.headersSent = true; },
+      end(body) { this.body = JSON.parse(body); this.writableFinished = this.writableEnded = true; this.emit("close"); }
+    });
+    const done = handle({
+      method: "POST", url: "/link/" + path,
+      headers: { "content-type": "application/json", authorization: "Bearer " + host.token },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(await data)); }
+    }, res);
+    return { res, done };
+  };
+}
+
+test("a late poll body cannot retire a new phone or restore a stale route", async () => {
+  const incoming = relayStreams(), old = device(), current = device();
+  const hello = phone => ({ channels: [phone.channel], hello: true });
+  const msg = phone => ({ channel: phone.channel, id: randomBytes(16).toString("hex"), packet: "a".repeat(40) });
+  const delayed = Promise.withResolvers();
+  const stale = incoming("poll", delayed.promise);
+  const newer = incoming("poll", hello(current));
+  await newer.done;
+  assert.equal(newer.res.status, 200);
+  const waiting = incoming("request", msg(current));
+  await waiting.done;
+  try {
+    delayed.resolve(hello(old));
+    await stale.done;
+    assert.equal(stale.res.status, 200);
+    assert.equal(waiting.res.status, undefined, "current phone still waiting for the desktop");
+    const removed = incoming("request", msg(old));
+    await removed.done;
+    try { assert.equal(removed.res.status, 401); }
+    finally { removed.res.emit("close"); }
+  } finally { waiting.res.emit("close"); }
+});
+
+test("a late poll body cannot roll back the channels published by a pairing reply", async () => {
+  const incoming = relayStreams(), code = device(), phone = device();
+  const host = incoming("poll", { channels: [code.channel] });
+  await host.done;
+  const request = incoming("request", {
+    id: randomBytes(16).toString("hex"), channel: code.channel, packet: "a".repeat(40)
+  });
+  await request.done;
+  const delayed = Promise.withResolvers();
+  const stale = incoming("poll", delayed.promise);
+  const reply = incoming("reply", {
+    ...replyEnvelope(code, host.res.body, { token: phone.token }), channels: [phone.channel]
+  });
+  await reply.done;
+  assert.equal(request.res.status, 200);
+  assert.equal(reply.res.status, 200);
+  delayed.resolve({ channels: [code.channel], hello: true });
+  await stale.done;
+  const read = incoming("request", {
+    id: randomBytes(16).toString("hex"), channel: phone.channel, packet: "a".repeat(40)
+  });
+  await read.done;
+  try { assert.equal(read.res.status, undefined, "the newly paired phone remains routable"); }
+  finally { read.res.emit("close"); }
 });

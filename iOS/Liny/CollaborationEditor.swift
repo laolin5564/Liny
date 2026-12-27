@@ -1,8 +1,6 @@
 import SwiftUI
 
-enum ManualTaskFlow: String, CaseIterable {
-    case parallel, synthesis, relay, review
-
+extension ManualTaskFlow {
     var title: String {
         switch self {
         case .parallel: "直接并行"
@@ -47,15 +45,29 @@ enum ManualTaskFlow: String, CaseIterable {
 struct AssignmentField: View {
     @Binding var target: Target
     let identifier: String
+    var required = false
 
     var body: some View {
         TextField(
-            "分工（可选）",
+            required ? "分工（必填）" : "分工（可选）",
             text: Binding(get: { target.assignment ?? "" }, set: { target.assignment = $0.isEmpty ? nil : $0 }),
             axis: .vertical
         )
         .lineLimit(1...5)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+// A text field can deliver the final edit after its row has moved or been removed.
+// Resolve the original slot for each edit, including multiple copies of the same agent.
+extension Binding where Value == [Target] {
+    func member(_ row: Target) -> Binding<Target> {
+        Binding<Target>(
+            get: { self.wrappedValue.first { $0.id == row.id } ?? row },
+            set: { value in
+                guard let index = self.wrappedValue.firstIndex(where: { $0.id == row.id }) else { return }
+                self.wrappedValue[index] = value
+            })
     }
 }
 
@@ -69,11 +81,16 @@ struct RoleEditor: View {
             Section {
                 Text(draft.flow.explanation)
                     .font(.subheadline).foregroundStyle(.secondary)
+                if draft.flow == .review && draft.targets.count == 2 {
+                    Label("还缺一位复核人。可在成员菜单中复制一位，再调整顺序。", systemImage: "person.badge.plus")
+                        .font(.subheadline)
+                }
             } header: {
                 Text(draft.flow.title)
             }
-            ForEach($draft.targets) { $target in
+            ForEach(draft.targets) { target in
                 let id = target.id
+                let member = $draft.targets.member(target)
                 Section {
                     HStack(spacing: 4) {
                         AgentIcon(provider: target.provider, model: target.model)
@@ -117,9 +134,9 @@ struct RoleEditor: View {
                     .buttonStyle(.borderless)
                     if target.botID.isEmpty {
                         let provider = catalog.providers.first { $0.id == target.provider }
-                        ModelSettings(provider: provider, target: $target, identifier: "role." + id)
+                        ModelSettings(provider: provider, target: member, identifier: "role." + id)
                     }
-                    AssignmentField(target: $target, identifier: "role.assignment." + id)
+                    AssignmentField(target: member, identifier: "role.assignment." + id)
                 } header: {
                     Text(draft.stage(for: target) ?? "")
                 }
@@ -152,7 +169,7 @@ struct CollaborationEditor: View {
             initialValue: members.wrappedValue.map { target in
                 var row = target
                 row.slotID = UUID().uuidString
-                if catalog.supportsLiny2 && row.memberID == nil { row.memberID = newRequestID() }
+                if row.memberID == nil { row.memberID = newRequestID() }
                 return row
             })
     }
@@ -167,16 +184,33 @@ struct CollaborationEditor: View {
                             Text(catalog.name(host))
                         }
                     }
-                    addMember
+                    if catalog.providers.isEmpty {
+                        Label("暂无可邀请的平台，请在电脑上检查智能体设置。", systemImage: "person.2")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        addMember
+                    }
                 } footer: {
-                    if let problem {
-                        Label(problem, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    if !catalog.supportsLiny2 && hasDetails {
+                        Text("当前电脑不支持前置成员和修改范围。完成后会保留设置，也可在这里清除。")
+                    } else if rows.contains(where: { $0.dependencies?.isEmpty == false }) {
+                        Text("助手会等前置成员完成后再开始，最后由主持人汇总。")
                     } else {
                         Text("助手并行工作，由主持人汇总回复。可重复添加同一平台，分别选择模型和分工。")
                     }
                 }
-                ForEach($rows) { $target in
+                if !catalog.supportsLiny2 && hasDetails {
+                    Button("清除前置成员和修改范围") {
+                        for index in rows.indices {
+                            rows[index].dependencies = nil
+                            rows[index].writeScopes = nil
+                        }
+                    }
+                }
+                let names = catalog.compositionLabels(rows)
+                ForEach(rows) { target in
                     let id = target.id
+                    let member = $rows.member(target)
                     let index = rows.firstIndex { $0.id == id } ?? 0
                     let provider = catalog.providers.first { $0.id == target.provider }
                     Section {
@@ -192,10 +226,10 @@ struct CollaborationEditor: View {
                             .buttonStyle(.borderless)
                             .accessibilityIdentifier("collaboration.remove.\(index)")
                         }
-                        ModelSettings(provider: provider, target: $target, identifier: "collaboration.\(index)")
-                        AssignmentField(target: $target, identifier: "collaboration.assignment.\(index)")
+                        ModelSettings(provider: provider, target: member, identifier: "collaboration.\(index)")
+                        AssignmentField(target: member, identifier: "collaboration.assignment.\(index)")
                         if catalog.supportsLiny2 {
-                            CrewOptions(target: $target, peers: peers(except: id), identifier: "\(index)")
+                            CrewOptions(target: member, peers: peers(except: id, names: names), identifier: "\(index)")
                         }
                     } header: {
                         Text("助手 \(index + 1)")
@@ -216,13 +250,23 @@ struct CollaborationEditor: View {
         }
         .navigationTitle("本轮协作")
         .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) {
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding().background(.bar)
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("取消") { dismiss() }
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("完成") {
-                    members = Target.crew(rows, detailed: catalog.supportsLiny2)
+                    // Retain existing scopes when a reconnect temporarily changes the catalog.
+                    // Plain invitations still use the backwards-compatible route.
+                    members = Target.crew(rows, detailed: true)
                     dismiss()
                 }
                 .disabled(problem != nil)
@@ -232,11 +276,15 @@ struct CollaborationEditor: View {
     }
 
     private var problem: String? { catalog.supportsLiny2 ? Target.crewProblem(rows) : nil }
+    private var hasDetails: Bool {
+        rows.contains { $0.dependencies?.isEmpty == false || $0.assigned.writeScopes != nil }
+    }
 
-    private func peers(except id: String) -> [CrewPeer] {
-        rows.enumerated().compactMap { index, row in
+    private func peers(except id: String, names: [String]) -> [CrewPeer] {
+        zip(rows, names).enumerated().compactMap { index, pair in
+            let (row, name) = pair
             guard row.id != id, let member = row.memberID else { return nil }
-            return CrewPeer(id: member, name: "助手 \(index + 1) · " + catalog.name(row))
+            return CrewPeer(id: member, name: "助手 \(index + 1) · " + name)
         }
     }
 
@@ -276,7 +324,7 @@ struct CollaborationEditor: View {
         rows.append(
             Target(
                 provider: provider.id, mode: host.mode, slotID: UUID().uuidString,
-                memberID: catalog.supportsLiny2 ? newRequestID() : nil))
+                memberID: newRequestID()))
     }
 }
 

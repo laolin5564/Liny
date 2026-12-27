@@ -462,6 +462,23 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(list(self.workspace.iterdir()), [])
         return turn
 
+    def test_codex_fast_is_a_model_capability_separate_from_effort(self):
+        for fields, supported in [
+            (dict(service_tiers=[dict(id="priority", description="private")]), True),
+            (dict(service_tiers=[dict(id="ultrafast"), None]), False),
+            (dict(service_tiers=[], additional_speed_tiers=["fast"]), False),
+            (dict(additional_speed_tiers=["fast"]), True),
+            (dict(additional_speed_tiers=[]), False),
+            (dict(service_tiers="priority"), None),
+            ({}, None),
+        ]:
+            with self.subTest(fields=fields):
+                row = dict(slug="demo", visibility="list", supported_reasoning_levels=["ultra"], **fields)
+                model, = cli._codex_rows({"models": [row]})
+                self.assertIs(model.get("supportsFast"), supported)
+                self.assertEqual(model["efforts"], ["ultra"])
+                self.assertNotIn("private", json.dumps(model))
+
     def test_probe_account_catalog_visibility_and_bundled_fallback(self):
         cached = self.home / ".codex/models_cache.json"
         cached.parent.mkdir()
@@ -604,6 +621,25 @@ class ProviderTests(unittest.TestCase):
             ],
             [77, 6, 14, 3],
         )
+
+    def test_codex_speed_override_is_scoped_to_new_turns(self):
+        for fast, tier in ((True, "priority"), (False, "default"), (None, None)):
+            for resume in (False, True):
+                with self.subTest(fast=fast, resume=resume):
+                    self.events.clear()
+                    self.invoke(
+                        model="gpt-demo", effort="ultra", native=self.sid if resume else "",
+                        resume=resume, **({} if fast is None else dict(codexFast=fast)),
+                    )
+                    seen = self.record()
+                    self.assertEqual(seen["method"], "thread/resume" if resume else "thread/start")
+                    self.assertEqual(seen["turn"]["effort"], "ultra")
+                    self.assertEqual(seen["turn"].get("serviceTierForTurn"), tier)
+                    self.assertEqual("serviceTierForTurn" in seen["turn"], fast is not None)
+                    self.assertNotIn("serviceTierForTurn", seen["thread"])
+                    self.assertNotIn("serviceTier", seen["thread"])
+                    self.assertNotIn("serviceTier", seen["turn"])
+                    self.assertEqual(self.reduced()["native"], self.sid)
 
     def test_codex_access_is_explicit_on_start_and_resume_in_each_work_mode(self):
         policies = [
@@ -983,6 +1019,288 @@ class ProviderTests(unittest.TestCase):
         self.assertTrue((self.home / "term").exists())
         self.assertEqual(discarded, [])
         self.assertEqual(self.reduced()["blocks"][-1]["body"], "完成 📘")
+
+
+class ProviderStreamTests(unittest.TestCase):
+    def test_grok_anonymous_rows_do_not_collide_with_explicit_message_ids(self):
+        cases = (
+            ([("msg-1", "甲"), (None, "乙"), (None, "丙"), ("msg-1", "甲丁")], ["甲丁", "乙", "丙"]),
+            ([(None, "甲"), ("msg-0", "乙"), ("msg-0", "乙丙")], ["甲", "乙丙"]),
+        )
+        for rows, expected in cases:
+            events = []
+            stream = cli.Stream("grok", "demo", "", events.append)
+            for key, body in rows:
+                stream._grok(dict(type="assistant", message=dict(id=key, content=body)))
+            turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+            for row in frames.coalesce_deltas(events):
+                frames.reduce_frame(turn, row)
+            self.assertEqual([item["body"] for item in turn["blocks"]], expected)
+
+    def test_grok_cumulative_journal_writes_each_character_once(self):
+        events = []
+        stream = cli.Stream("grok", "demo", "", events.append, prefix="resume-1-")
+        sid = str(uuid.uuid4())
+        stream._init(sid)
+        answer = ""
+        parts = [f"第{i:04}段 中文+ABC🌱 " for i in range(256)]
+        for part in parts:
+            answer += part
+            row = dict(type="assistant", message=dict(id="a", content=answer))
+            stream.line(json.dumps(row))
+        stream._grok(dict(
+            type="result", session_id=sid, result=answer, duration_ms=1000,
+            usage=dict(input_tokens=17, output_tokens=31, cache_read_input_tokens=9),
+        ))
+        stream.finish(0)
+        journal = [json.loads(localrun._encode(row)) for row in events]
+        self.assertEqual(len(journal), len(parts) + 2)
+        self.assertEqual(journal[1]["message"]["content"], [dict(type="text", text=parts[0])])
+        self.assertTrue(all(row["type"] == "stream_event" for row in journal[2:-1]))
+        self.assertEqual(
+            [row["event"]["delta"]["text"] for row in journal[2:-1]], parts[1:]
+        )
+        self.assertEqual(journal[-1]["result"], "")
+        for batch in (1, 16, len(journal)):
+            turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+            for start in range(0, len(journal), batch):
+                for row in frames.coalesce_deltas(journal[start : start + batch]):
+                    frames.reduce_frame(turn, row)
+                # A restarted reader has only its saved turn and the unread tail.
+                turn = json.loads(json.dumps(turn))
+                if start + batch > 1:
+                    (block,) = turn["blocks"]
+                    self.assertEqual(block["id"], "resume-1-a/0")
+                    self.assertEqual(block["body"], "".join(parts[: start + batch - 1]))
+            self.assertEqual((turn["native"], turn["liveModel"]), (sid, "demo"))
+            self.assertEqual(
+                (turn["inputTokens"], turn["outputTokens"], turn["cachedTokens"]),
+                (17, 31, 9),
+            )
+
+    def test_grok_overwrites_switches_tools_and_interrupted_replay(self):
+        events = []
+        stream = cli.Stream("grok", "demo", "", events.append)
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+
+        def snapshot(key, text, expected, *blocks):
+            start = len(events)
+            content = [dict(type="text", text=text), *blocks]
+            message = dict(id=key, role="assistant", content=content)
+            stream._grok(dict(type="message", message=message))
+            rows = events[start:]
+            self.assertEqual([row["type"] for row in rows], expected)
+            for row in rows:
+                frames.reduce_frame(turn, row)
+            self.assertEqual(
+                {b["id"]: b["body"] for b in turn["blocks"] if b["kind"] == "text"},
+                {key + "/0": value for key, value in stream.texts.items()},
+            )
+
+        snapshot("a", "哈", ["assistant"])
+        snapshot("a", "哈", [])
+        snapshot("a", "哈哈", ["stream_event"])
+        snapshot("a", "哈", ["assistant"])
+        snapshot("a", "改", ["assistant"])
+        snapshot("b", "改", ["assistant"])
+        snapshot("a", "改写", ["assistant"])
+        snapshot("a", "改写\n", ["stream_event"])
+        tool = dict(type="tool_use", id="t", name="bash", input=dict(command="demo"))
+        snapshot("a", "改写\n了", ["stream_event", "assistant"], tool)
+        snapshot("a", "改写\n了。", ["assistant"], tool)
+        turn["blocks"].append(frames.block("s", "steer", "继续"))
+        snapshot("a", "改写\n了。🌱", ["stream_event"])
+        with self.assertRaises(cli.PublicError):
+            stream.finish(1)
+        self.assertNotIn("result", [e["type"] for e in events])
+        frames.finish_blocks(turn, False)
+        self.assertEqual([b["id"] for b in turn["blocks"]], ["a/0", "b/0", "t", "s"])
+        self.assertEqual([b["body"] for b in turn["blocks"][:2]], ["改写\n了。🌱", "改"])
+        self.assertEqual(turn["blocks"][2]["state"], "stopped")
+
+    def test_cli_failure_clean_before_worker_log_without_rewriting_success(self):
+        events = []
+        stream = cli.Stream("codex", "demo", "", events.append)
+        marker = "synthetic_example_012345"
+        plain = "Authorization: Bearer " + marker
+        stream._tool("a", "Bash", {})
+        stream._output("a", plain, True)
+        self.assertNotIn(marker, json.dumps(events))
+        stream._tool("b", "Read", {})
+        stream._output("b", plain, False)
+        self.assertEqual(events[-1]["message"]["content"][0]["content"], plain)
+
+    def test_late_tool_name_restores_output_without_reopening_call(self):
+        events = []
+        stream = cli.Stream("grok", "", "", events.append)
+        stream._output("a", "early output")
+        stream._tool("a", None, {})
+        self.assertFalse(stream.in_flight)
+        stream._tool("a", "bash", {"command": "demo"})
+        stream._output("a", "early output")
+        self.assertFalse(stream.in_flight)
+        self.assertFalse(stream.pending_outputs)
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+        for event in events:
+            frames.reduce_frame(turn, event)
+        (tool,) = turn["blocks"]
+        self.assertEqual(
+            (tool["name"], tool["state"], tool["detail"]),
+            ("Bash", "ok", "early output"),
+        )
+
+    def test_out_of_range_counters_cannot_abort_the_final_response(self):
+        events = []
+        stream = cli.Stream("agy", "", "", events.append)
+        stream._complete(
+            dict(
+                duration_seconds=1e308,
+                usage=dict(input_tokens=float("inf"), output_tokens=2**64),
+            ),
+            "已完成",
+        )
+        self.assertEqual(stream.texts, {"answer": "已完成"})
+        self.assertEqual(stream.result["usage"]["input_tokens"], 0)
+        self.assertEqual(stream.result["usage"]["output_tokens"], 0)
+
+    def test_grok_early_result_and_replayed_use_do_not_leave_a_busy_tool(self):
+        events = []
+        stream = cli.Stream("grok", "", "", events.append, prefix="next-")
+        _, call, result, _, _ = grok()
+        for frame in (result, call, call, result):
+            stream.line(json.dumps(frame))
+        self.assertEqual([e["type"] for e in events], ["assistant", "user"])
+        # A later summary can add a description, but must preserve the
+        # original command, terminal state and output.
+        summary = dict(
+            type="tool_call", id="tool_1", name="bash", input=dict(description="list")
+        )
+        stream.line(json.dumps(summary))
+        self.assertFalse(stream.in_flight)
+        self.assertNotIn("not-saved", json.dumps(events))
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+        for event in events:
+            frames.reduce_frame(turn, event)
+        (tool,) = turn["blocks"]
+        self.assertEqual(
+            (tool["id"], tool["body"], tool["state"], tool["detail"]),
+            ("next-tool_1", "ls", "ok", "ok"),
+        )
+
+    def test_replayed_tool_status_preserves_failure_and_late_detail(self):
+        events = []
+        stream = cli.Stream("grok", "", "", events.append)
+        stream._tool("a", "bash", {"command": "demo"})
+        stream._output("a", "")
+        stream._output("a", "", True)
+        stream._output("a", "fail", True)
+        stream._output("a", "failed", True)
+        stream._output("a", "ok")
+        stream._output("a", "", True)
+        block = events[-1]["message"]["content"][0]
+        self.assertTrue(block["is_error"])
+        self.assertEqual(block["content"], "failed")
+
+    def test_codex_late_delta_cannot_extend_a_completed_message(self):
+        events = []
+        stream = cli.Stream("codex", "", "", events.append)
+        stream._delta("a", "哈")
+        stream._delta("a", "哈")
+        stream.codex_item(dict(type="agentMessage", id="a", text="哈哈"), True)
+        stream._delta("b", "下")
+        stream._delta("a", "哈")
+        stream._delta("b", "文")
+        self.assertEqual(stream.texts, {"a": "哈哈", "b": "下文"})
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+        for event in events:
+            frames.reduce_frame(turn, event)
+        self.assertEqual([b["body"] for b in turn["blocks"]], ["哈哈", "下文"])
+
+
+class ProviderFinalizationTests(unittest.TestCase):
+    def test_late_agy_model_updates_existing_session_only_once(self):
+        events = []
+        sid = str(uuid.uuid4())
+        stream = cli.Stream("agy", "requested", "", events.append)
+        stream.line(json.dumps(dict(
+            event="step_update",
+            step_update=dict(conversation_id=sid, step_type="user_input", state="DONE"),
+        )))
+        for model in ("reported", "reported", "", "invalid label"):
+            stream.line(json.dumps(dict(event="init", conversation_id=sid, init=dict(model=model))))
+        with self.assertRaises(cli.PublicError):
+            stream._init(str(uuid.uuid4()), "wrong-session")
+        with self.assertRaises(cli.PublicError):
+            stream._init(sid, "claude-test")
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+        for event in events:
+            frames.reduce_frame(turn, event)
+        self.assertEqual([e["model"] for e in events], ["requested", "reported"])
+        self.assertEqual((turn["native"], turn["liveModel"]), (sid, "reported"))
+
+    def test_single_agy_response_rewrites_in_place_and_ignores_late_delta(self):
+        events = []
+        stream = cli.Stream("agy", "demo", "", events.append, prefix="resume-2-")
+        stream._init(str(uuid.uuid4()))
+        step = dict(step_type="agent_response", step_index=2)
+        for delta in ("正确日期", " 4 月 1 日"):
+            stream._agy(dict(event="step_update", step_update=dict(step, text_delta=delta)))
+        result = dict(status="SUCCESS", response="正确日期 4 月 2 日")
+        stream._agy(dict(event="result", result=result))
+        stream._agy(dict(event="step_update", step_update=dict(step, text_delta="迟到")))
+        stream.finish(0)
+        turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+        for event in events:
+            frames.reduce_frame(turn, event)
+        self.assertEqual(stream.texts, {"step-2": "正确日期 4 月 2 日"})
+        self.assertEqual(
+            [(b["id"], b["body"]) for b in turn["blocks"]],
+            [("resume-2-step-2/0", "正确日期 4 月 2 日")],
+        )
+
+    def test_agy_separate_progress_and_summary_keep_tool_order(self):
+        progress = dict(step_index=1, step_type="agent_response", text_delta="检查")
+        tool = dict(
+            step_index=2, step_type="tool", state="DONE", tool_name="bash",
+            tool_info=dict(parameters=dict(command="demo"), output="ok"),
+        )
+        later = dict(step_index=3, step_type="agent_response", text_delta="完成")
+        for steps, summary, expected in (
+            ([progress, tool], "摘要", ["检查", "demo", "摘要"]),
+            ([progress, dict(later, text_delta="")], "摘要", ["检查", "摘要"]),
+            ([progress, tool, later], "摘要", ["检查", "demo", "完成", "摘要"]),
+            ([progress, tool, later], "检查\n完成\n", ["检查", "demo", "完成"]),
+        ):
+            with self.subTest(steps=len(steps), summary=summary):
+                turn = dict(blocks=[], _seq=0, _mid="m0", native="")
+                stream = cli.Stream("agy", "demo", "", lambda event: frames.reduce_frame(turn, event))
+                stream._init(str(uuid.uuid4()))
+                for step in steps:
+                    stream._agy(dict(event="step_update", step_update=step))
+                stream._agy(dict(event="result", result=dict(status="SUCCESS", response=summary)))
+                stream.finish(0)
+                self.assertEqual([b["body"] for b in turn["blocks"]], expected)
+                if tool in steps:
+                    self.assertEqual(turn["blocks"][1]["detail"], "ok")
+
+    def test_invalid_optional_usage_preserves_valid_aliases_and_final_reply(self):
+        for invalid in (None, True, -2, "unknown", 2**64, 1.5, ["invalid"]):
+            with self.subTest(invalid=invalid):
+                events = []
+                stream = cli.Stream("agy", "demo", "", events.append)
+                stream._init(str(uuid.uuid4()))
+                stream._complete(dict(usage=dict(
+                    input_tokens=invalid, output_tokens=4,
+                    cache_read_input_tokens=invalid, cached_input_tokens=5,
+                    cache_creation_input_tokens=invalid, cache_write_input_tokens=3,
+                )), "正常回复")
+                stream.finish(0)
+                self.assertEqual(stream.texts, {"answer": "正常回复"})
+                self.assertEqual(events[-1]["type"], "result")
+                self.assertEqual(events[-1]["usage"], dict(
+                    input_tokens=0, output_tokens=4,
+                    cache_read_input_tokens=5, cache_creation_input_tokens=3,
+                ))
 
 
 if __name__ == "__main__":

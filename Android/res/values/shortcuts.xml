@@ -1,0 +1,4 @@
+<resources>
+    <string name="shortcut_inbox">待处理问题</string>
+    <string name="shortcut_compose">写新任务</string>
+</resources>

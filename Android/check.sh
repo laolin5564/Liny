@@ -13,7 +13,9 @@ node Android/web/prepare.mjs "$TMP/web"
 node --check "$TMP/web/app.js"
 node --check "$TMP/web/bridge.js"
 CP="$ZXING:$OUT/lib/json-20250517.jar"
-javac -encoding UTF-8 -d "$TMP" -cp "$CP" Android/src/org/liny/phone/{PhoneLink,QrDecoder}.java Android/test/*.java
+javac -encoding UTF-8 -d "$TMP" -cp "$CP" Android/src/org/liny/phone/{PhoneLink,QrDecoder,PairingState,DraftWriter}.java Android/test/*.java
+
+java -cp "$TMP:$CP" org.liny.phone.DraftWriterTest
 
 # Trust a disposable loopback certificate in this test JVM only.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' -addext 'subjectAltName=IP:127.0.0.1' \

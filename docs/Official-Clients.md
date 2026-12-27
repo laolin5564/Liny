@@ -13,6 +13,14 @@
 
 刷新不会发起对话、执行登录、导出令牌、读取浏览器 Cookie 或替换已有账号。模型目录可能包含客户端内置项。能看到某个名称并不代表当前账号有权调用该模型。Liny 只展示已识别的套餐和必要的模型字段，不把 CLI 输出的账号邮箱、工作区名或原始认证响应存入会话。
 
+## ChatGPT 快速模式
+
+选择「ChatGPT · Codex」，点击输入框里模型名旁的闪电。紫色实心闪电表示已开启，再点一次恢复标准速度。也可以在模型菜单中切换。新对话默认使用标准速度，对话会记住自己的选择。快速模式可以和 Ultra 等思考强度同时使用，会更快消耗额度。具体速度与可用性取决于模型和套餐，见 [OpenAI 速度说明](https://learn.chatgpt.com/docs/agent-configuration/speed)。
+
+- 选择在下一轮发送时生效。排队的消息保留发送时的速度，给当前回答追加引导仍使用该轮的速度。任务详情可查看请求的速度。
+- 使用手机连接新版电脑端时，在 ChatGPT 模型设置中切换。协作成员可以分别设置。模型目录明确标注不支持时隐藏开关。
+- Liny 通过 [Codex App Server](https://learn.chatgpt.com/docs/app-server) 的单轮参数选择速度，不修改 Codex 的全局偏好或原生会话设置。旧版 CLI 可能忽略速度选择。请更新 CLI 并刷新连接。
+
 ## 找不到客户端时
 
 Liny 查找用户目录下的常见命令位置、Homebrew、系统 PATH 和部分桌面应用内置入口。支持 `~/.local/bin`、`~/.grok/bin`、`~/.codex/packages/standalone/current/bin`，以及 ChatGPT 桌面应用内的 Codex CLI。在 Claude 主机上也会检查桌面应用管理的 `~/Library/Application Support/Claude/claude-code/` 下的版本目录，兼容带构建哈希与不带哈希的两种布局。

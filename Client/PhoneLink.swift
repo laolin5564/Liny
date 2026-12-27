@@ -78,6 +78,20 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
+// A missing receipt is not a rejection. A retry must keep its original
+// request ID, even if the engine has already committed the operation.
+enum PendingDispatch: LocalizedError {
+    case restoring, receipt, disconnected
+
+    var errorDescription: String? {
+        switch self {
+        case .restoring: return "Mac 正在恢复对话，请稍后重试。"
+        case .receipt: return "暂未收到处理回执。刷新后可用原请求重试。"
+        case .disconnected: return "连接已断开，重新连接后请刷新进度。"
+        }
+    }
+}
+
 @MainActor final class PhoneLink: ObservableObject {
     @Published private(set) var online = false
     @Published private(set) var connecting = false
@@ -100,6 +114,10 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
     private var epoch = 0
     private var used = Set<String>()
     private var readIDs = [String]()
+    fileprivate var historyIndexes = [String: PhoneHistoryIndex]()
+    // Preserved across reconnects. Once replay has completed the Mac keeps a
+    // readable snapshot even if the engine temporarily stops.
+    var hasReplayedHistory = false
     var devices: [PairedPhone] { config?.devices ?? [] }
     var enabled: Bool { config?.enabled == true }
     static var suggestedDirect: String {
@@ -115,7 +133,10 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
     private var channels: [String] { devices.map(\.id) + (pairCode.isEmpty ? [] : [PhoneBox.channel(pairCode)]) }
     var label: String {
         if !enabled { return config == nil ? "未配置" : "已关闭" }
-        if online { return devices.isEmpty ? "等待扫码" : "\(devices.count) 台已配对" }
+        if online {
+            if !devices.isEmpty { return "\(devices.count) 台已配对" }
+            return pairCode.isEmpty ? "未配对" : "等待扫码"
+        }
         return connecting ? "连接中" : direct ? "未连接" : "正在重连"
     }
     func start(workspace: Workspace) {
@@ -207,6 +228,7 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
         listener = nil
         for peer in peers.values { peer.cancel() }
         peers.removeAll()
+        historyIndexes.removeAll()
         connecting = false
         online = false
     }
@@ -274,6 +296,7 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
                     case .ready: self.online = true; self.connecting = false; self.issue = ""
                     case .waiting:
                         self.online = false
+                        self.connecting = true
                         self.issue = "等待本机网络可用。"
                     case .failed:
                         self.stop()
@@ -333,6 +356,15 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
         }
         return object
     }
+    static func failureReply(_ error: Error, fallback: String) -> (status: Int, body: [String: Any]) {
+        if let pending = error as? PendingDispatch {
+            // Earlier iPhones interpret any status >= 400 with a string "error"
+            // as definitive, dropping retries. A separate notice retains their outbox.
+            return (503, ["message": pending.localizedDescription, "retryable": true])
+        }
+        return (400, ["error": (error as? DispatchFailure)?.localizedDescription ?? fallback])
+    }
+
     /// Run only authenticated operations on known projects. The only fields
     /// the relay may provide outside the envelope are the channel and request id.
     func process(_ envelope: [String: Any], separateDiff: Bool = false) async -> [String: Any]? {
@@ -368,10 +400,8 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
                     let value = try await ws.mobile(method: method, path: path, body: body, device: channel)
                     message = ["status": 200, "body": value]
                 } catch {
-                    message = [
-                        "status": 400,
-                        "body": ["error": (error as? DispatchFailure)?.localizedDescription ?? "无法加载差异。"],
-                    ]
+                    let failure = Self.failureReply(error, fallback: "无法加载差异。")
+                    message = ["status": failure.status, "body": failure.body]
                 }
                 guard generation == self.epoch, self.devices.contains(where: { $0.id == channel }),
                     let data = try? PhoneBox.seal(message, secret: secret, id: id)
@@ -402,11 +432,15 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
                 result = ["ok": true]
             } else {
                 if Date().timeIntervalSince(lastSeen[channel] ?? .distantPast) > 15 { lastSeen[channel] = Date() }
-                result = try await ws.mobile(method: method, path: path, body: body, device: channel)
+                let generation = epoch
+                result = try await ws.mobile(method: method, path: path, body: body, device: channel) {
+                    self.epoch == generation && self.devices.contains { $0.id == channel }
+                }
             }
         } catch {
-            code = 400
-            result = ["error": (error as? DispatchFailure)?.localizedDescription ?? "无法执行这项请求。"]
+            let failure = Self.failureReply(error, fallback: "无法执行这项请求。")
+            code = failure.status
+            result = failure.body
         }
         // The Mac can revoke a phone while a direct request awaits the engine.
         // Pairing and self-revocation intentionally retire their own channels.
@@ -421,6 +455,11 @@ private final class RefuseRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 @MainActor final class PendingPhoneDiff {
+    // Swift String equality folds NFC/NFD. Git can track both spellings in one turn.
+    static func key(_ jid: String, _ path: String) -> Data {
+        Data((jid + "/" + path).utf8)
+    }
+
     var readers: [CheckedContinuation<String?, Never>] = []
     func finish(_ text: String?) {
         let pending = readers
@@ -438,6 +477,64 @@ private func isJobID(_ s: String) -> Bool {
     s.utf8.count == 32 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
 
+/// The inner JSON and the sealed envelope both use base64. Four MiB of
+/// image bytes leave room for the prompt in the existing eight MiB envelope.
+private enum PhoneImages {
+    static let maxBytes = 4 * 1024 * 1024
+
+    // Keep large JSON serialization, image processing and file writes off the UI actor.
+    static func signature(_ body: [String: Any]) async throws -> String {
+        guard JSONSerialization.isValidJSONObject(body),
+            let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys, .withoutEscapingSlashes])
+        else { throw DispatchFailure("请检查图片和任务内容。") }
+        return PhoneBox.encode(Data(SHA256.hash(data: data)))
+    }
+
+    static func discard(_ attachments: [Attachment]) {
+        for image in attachments { try? FileManager.default.removeItem(at: image.url) }
+    }
+
+    static func stage(_ rows: [[String: Any]]) async throws -> [Attachment] {
+        var attachments = [Attachment]()
+        var remaining = maxBytes
+        let tooLarge = DispatchFailure("图片合计超过 4 MiB，请压缩或分开发送。")
+        do {
+            for (index, row) in rows.enumerated() {
+                let invalid = DispatchFailure("无法读取第 \(index + 1) 张图片，请重新选择 PNG 或 JPEG 图片。")
+                guard let text = row["data"] as? String, !text.isEmpty else { throw invalid }
+                guard text.utf8.count <= ((remaining + 2) / 3) * 4 else { throw tooLarge }
+                guard let raw = Data(base64Encoded: text) ?? PhoneBox.decode(text) else { throw invalid }
+                guard raw.count <= remaining else { throw tooLarge }
+                remaining -= raw.count
+                guard raw.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10])
+                    || raw.starts(with: [0xff, 0xd8, 0xff]),
+                    let image = try? ImagePayload.prepare(raw)
+                else { throw invalid }
+                // Never use a phone-supplied path, ID or extension for storage.
+                let label = ((row["name"] as? String ?? "") as NSString).lastPathComponent.trimmed
+                let name = label.isEmpty ? "手机图片 \(index + 1)" : label
+                let dest = Identity.media.appendingPathComponent(Identity.new() + "." + image.ext)
+                do { try image.data.write(to: dest, options: .atomic) }
+                catch { throw DispatchFailure("Mac 无法保存图片，请检查可用空间后重试。") }
+                attachments.append(Attachment(kind: "image", name: name, path: dest.path))
+            }
+            return attachments
+        } catch {
+            discard(attachments)
+            throw error
+        }
+    }
+}
+
+private extension Turn {
+    var unconfirmedPhoneMerge: Bool {
+        guard phase == "done", !files.isEmpty, ["applied", "reverted", "unchanged"].contains(merge)
+        else { return false }
+        if !mergeError.isEmpty || !conflicts.isEmpty { return true }
+        return merge == "applied" ? written.isEmpty : !written.isEmpty
+    }
+}
+
 extension CandidateCheck {
     var phoneValue: [String: Any] {
         var row: [String: Any] = [
@@ -449,25 +546,92 @@ extension CandidateCheck {
     }
 }
 
+// Keep row positions and the first group ID. Retaining [Turn] would copy a long conversation
+// on every streaming write. Workspace invalidates the prefix even for an edit to
+// an earlier turn that preserves the number, IDs and order of all rows.
+fileprivate struct PhoneHistoryIndex {
+    struct Slots {
+        var approval, reply, review, goal: Int?
+        var group: String?
+        var questions = [Int]()
+
+        mutating func include(_ turn: Turn, at slot: Int) {
+            let needsReply = turn.needsReply
+            let needsApproval = turn.pendingApproval != nil
+            if needsApproval && approval == nil { approval = slot }
+            if needsApproval || needsReply { questions.append(slot) }
+            if needsReply && reply == nil { reply = slot }
+            if InboxIndex.needsMergeAttention(turn) { review = slot }
+            if turn.goal != nil { goal = slot }
+            if group == nil, let id = turn.groupID, !id.isEmpty { group = id }
+        }
+    }
+
+    let revision: UInt64
+    let details: Bool?
+    let prefix: String?
+    let earlier, all: Slots
+}
+
 @MainActor extension Workspace {
+    private func phoneSlots(_ id: String, pid: String, details: Bool? = nil) -> PhoneHistoryIndex.Slots {
+        guard let rows = turns[id], !rows.isEmpty else { return .init() }
+        let previous = phone.historyIndexes[id]
+        let revision = historyRevision(id)
+        if let previous, previous.revision == revision, details == nil || previous.details == details {
+            return previous.all
+        }
+        // A list poll can arrive between two detail polls. Use the last detail
+        // mode so the list never rotates the phone's cursor on its own.
+        let mode: Bool? = details ?? previous?.details ?? (hasRunningTurn(in: id) ? true : nil)
+        let prefix = rows.count > 1 ? mode.flatMap { phoneTurnsTags(id, pid: pid, details: $0).prefix } : nil
+        var earlier = PhoneHistoryIndex.Slots()
+        if let previous, previous.revision == revision || (prefix != nil && previous.prefix == prefix) {
+            earlier = previous.earlier
+        } else {
+            for i in rows.indices.dropLast() { earlier.include(rows[i], at: i) }
+        }
+        var all = earlier
+        all.include(rows[rows.count - 1], at: rows.count - 1)
+        if let revision {
+            phone.historyIndexes[id] = PhoneHistoryIndex(
+                revision: revision, details: mode, prefix: prefix, earlier: earlier, all: all)
+        }
+        return all
+    }
+
     func phoneTurnStatus(_ turn: Turn) -> String {
-        if turn.phase == "done", let notice = turn.teamNotice, turn.files.isEmpty { return "已汇总 · " + notice }
         if turn.pendingApproval != nil { return "等待你批准" }
         if turn.needsReply { return "等我回答" }
         if turn.interrupted == true || turn.goal != nil { return turn.title }
         if turn.runningCheck != nil { return "正在验收候选方案" }
+        if turn.phase == "done", turn.groupID?.isEmpty == false, turn.files.isEmpty {
+            if turn.responseJID?.isEmpty == false { return "已答复" }
+            // A partial brief can lead to a question, an empty reply, or an
+            // actual summary. Its missing input count alone proves none of them.
+            let delivered = turn.teamHasResult
+            if let notice = turn.teamNotice {
+                return (delivered ? "已汇总" : "已结束 · 未交付") + " · 当时" + notice
+            }
+            if !delivered { return "已结束 · 未交付" }
+        }
         switch localOps[turn.id] {
         case "apply": return "正在合并"
         case "undo": return "正在撤回"
         default: break
         }
+        if turn.unconfirmedPhoneMerge { return "文件结果待核对" }
         if InboxIndex.reviewAlreadyMatched(turn) { return "本机已有相同内容" }
         return turn.phase == "done" && !turn.files.isEmpty ? turn.mergeTitle : turn.title
     }
 
     func phoneGroup(_ sid: String, requests: [Submission]) -> String {
-        turns[sid]?.first(where: { !($0.groupID ?? "").isEmpty })?.groupID
-            ?? requests.first(where: { $0.sid == sid && !($0.groupID ?? "").isEmpty })?.groupID ?? ""
+        if latestGroupIDs[sid] != nil {
+            if let index = phone.historyIndexes[sid], index.revision == historyRevision(sid),
+               let group = index.all.group { return group }
+            if let group = turns[sid]?.first(where: { !($0.groupID ?? "").isEmpty })?.groupID { return group }
+        }
+        return requests.first(where: { $0.sid == sid && !($0.groupID ?? "").isEmpty })?.groupID ?? ""
     }
 
     private func phoneProjectID(_ pid: String) -> String {
@@ -481,13 +645,16 @@ extension CandidateCheck {
         return item.phoneValue
     }
 
-    private func phoneSession(_ s: Conversation, requests: [Submission]) -> [String: Any] {
+    private func phoneSession(
+        _ s: Conversation, pid: String, slots: PhoneHistoryIndex.Slots, requests: [Submission]
+    ) -> [String: Any] {
         let items = turns[s.id] ?? []
         let submitted = requests.first { $0.rejection == nil }
         let rejected = requests.first { $0.rejection != nil }
-        let approval = items.first { $0.pendingApproval != nil }
-        let busy = approval ?? items.first { !$0.done && $0.phase != "queued" } ?? items.first { !$0.done }
-        let local = localOps.isEmpty ? nil : items.last { localOps[$0.id] != nil }
+        let approval = slots.approval.map { items[$0] }
+        let busy = approval ?? runningTurn(in: s.id)
+        let local = localOps.keys.contains { indexedTurn($0, in: s.id) != nil }
+            ? items.last { localOps[$0.id] != nil } : nil
         let activeID = busy?.id ?? submitted?.id ?? local?.id
         let status: String
         if let busy { status = phoneTurnStatus(busy) }
@@ -498,8 +665,18 @@ extension CandidateCheck {
         let attention: (id: String, reason: String)?
         if let approval { attention = (approval.id, status) }
         else if let rejected { attention = (rejected.id, "未发出") }
-        else { attention = InboxIndex.attention(in: items, localOps: localOps) }
-        let pid = phoneProjectID(s.pid)
+        else if local != nil {
+            // A merge can hide the newest review and expose an earlier one.
+            attention = InboxIndex.attention(in: items, localOps: localOps)
+        } else {
+            // Preserve inbox priority without rescanning a long history. Only
+            // the actual latest turn can supply an error.
+            var candidates = [Turn]()
+            if let i = slots.reply { candidates.append(items[i]) }
+            if let i = slots.review { candidates.append(items[i]) }
+            if let last = items.last, last.phase == "error" { candidates.append(last) }
+            attention = candidates.isEmpty ? nil : InboxIndex.attention(in: candidates, localOps: localOps)
+        }
         let selected = s.options
         var result = phoneTarget(selected)
         result["id"] = s.id
@@ -508,20 +685,28 @@ extension CandidateCheck {
         result["updated"] = s.updated
         result["status"] = status
         result["activeID"] = activeID ?? ""
+        // A pending review or an active local operation can belong to an older turn.
+        // Expose the actual tail separately so polling the list never marks it read.
+        if let last = items.last {
+            result["lastTurnID"] = last.id
+            result["lastPhase"] = last.phase
+        }
         result["running"] = activeID != nil
         result["unread"] = s.unread
         result["attentionReason"] = attention?.reason ?? ""
         result["attentionID"] = attention?.id ?? ""
-        result["groupID"] = phoneGroup(s.id, requests: requests)
+        result["groupID"] = slots.group ?? requests.first { !($0.groupID ?? "").isEmpty }?.groupID ?? ""
         result["imported"] = s.imported != nil
-        result["goal"] = phoneValue(items.last(where: { $0.goal != nil })?.goal)
+        result["goal"] = phoneValue(slots.goal.flatMap { items[$0].goal })
         return result
     }
     private func phoneTarget(_ o: Options) -> [String: Any] {
-        [
+        var target: [String: Any] = [
             "provider": o.agent, "botID": o.botID ?? "", "model": o.model, "effort": o.effort, "mode": o.mode.rawValue,
             "auto": o.auto,
         ]
+        if o.agent == "codex" { target["codexFast"] = o.codexFast ?? false }
+        return target
     }
     // The phone chooses a versioned preset. Keep roles, Bot memory and provider
     // settings on the Mac, and resolve the same member order again at dispatch.
@@ -587,20 +772,43 @@ extension CandidateCheck {
         }
     }
 
-    private func phoneStatus() -> [String: Any] {
-        let projects = recentProjects.filter { $0.path != Identity.chat.path }.map { ["id": $0.id, "name": $0.name] }
+    private func phoneStatus(knownProviders: String) -> [String: Any] {
+        let chatPath = Identity.chat.path
+        let projects = recentProjects.filter { $0.path != chatPath }.map { ["id": $0.id, "name": $0.name] }
         let pending = Dictionary(grouping: library.pending, by: \.sid)
-        let sessions = ordered.map { phoneSession($0, requests: pending[$0.id] ?? []) }
-        let activeSessions = Set(ordered.map(\.id))
+        let conversations = ordered
+        let scratch = Set(library.projects.lazy.filter { $0.path == chatPath }.map(\.id))
+        var questions = [Turn]()
+        var activeSessions = Set<String>()
+        let sessions = conversations.map { row in
+            let pid = scratch.contains(row.pid) ? "scratch" : row.pid
+            let slots = phoneSlots(row.id, pid: pid)
+            if activeSessions.insert(row.id).inserted, !slots.questions.isEmpty, let items = turns[row.id] {
+                for i in slots.questions { questions.append(items[i]) }
+            }
+            return phoneSession(row, pid: pid, slots: slots, requests: pending[row.id] ?? [])
+        }
+        for id in phone.historyIndexes.keys where !activeSessions.contains(id) {
+            phone.historyIndexes[id] = nil
+        }
+        // Match the desktop inbox's approval-first order, then time and ID.
+        let cards = questions.sorted {
+            if ($0.pendingApproval != nil) != ($1.pendingApproval != nil) { return $0.pendingApproval != nil }
+            return ($0.started, $0.id) < ($1.started, $1.id)
+        }.flatMap { turn in turn.inboxQuestions(pid: conversation(turn.sid)?.pid ?? "") }
         let roster = enabledBots.map { bot -> [String: Any] in
             var obj = phoneTarget(bot.options)
             obj["name"] = bot.name
             obj["id"] = bot.id
             return obj
         }
-        let providers = agents.map { agent -> [String: Any] in
-            let models = memberModels(agent.id).map { model -> [String: Any] in
-                ["id": model.id, "title": model.title, "efforts": model.efforts]
+        let available = agents
+        let tag = phoneProvidersTag(available)
+        let providers: [[String: Any]] = knownProviders == tag ? [] : available.map { agent -> [String: Any] in
+            let models = memberModels(for: agent).map { model -> [String: Any] in
+                    var row: [String: Any] = ["id": model.id, "title": model.title, "efforts": model.efforts]
+                    if agent.id == "codex" { row["supportsFast"] = model.supportsFast }
+                    return row
             }
             let capabilities = AgentCapabilities.lookup(agent.id)
             // Diagnostics can contain a local path, SSH alias or API origin.
@@ -609,7 +817,7 @@ extension CandidateCheck {
                 : agent.message.contains("登录") ? "请在 Mac 检查登录状态。" : "请在 Mac 检查连接设置。"
             let version = agent.version.range(of: #"^[0-9]+(?:\.[0-9]+){0,3}$"#, options: .regularExpression) != nil
                 ? agent.version : ""
-            return [
+                var row: [String: Any] = [
                 "images": capabilities.images, "modes": capabilities.modes,
                 "steering": capabilities.steering, "mcp": capabilities.mcp,
                 "resume": capabilities.resume, "quota": capabilities.quota,
@@ -617,20 +825,30 @@ extension CandidateCheck {
                 "host": agent.host == "本机" ? "Mac" : agent.host,
                 "version": version, "models": models, "defaultModel": agent.defaultModel ?? "",
             ]
+                if agent.id == "codex" { row["supportsCodexFast"] = true }
+                return row
         }
         return [
             "projects": projects, "sessions": sessions, "providers": providers, "bots": roster,
+            "providersTag": tag, "providersUnchanged": knownProviders == tag,
+            "imageSend": true, "imageMaxBytes": PhoneImages.maxBytes, "receiptLookup": true,
             "teamPresets": phoneTeams().map(\.item), "orchestration": true, "liny2": true,
-            "questions": inboxQuestions.filter { activeSessions.contains($0.sid) }.map(phoneQuestion),
+            "questions": cards.map(phoneQuestion),
             "selected": library.selected ?? "",
             "revision": Int(Date().timeIntervalSince1970 * 1000),
         ]
     }
-    private func phoneTurn(_ t: Turn, details: Bool, active: Turn?) -> [String: Any] {
+    private func phoneTurn(_ t: Turn, details: Bool, active: Turn?, preview: Bool = false) -> [String: Any] {
         let activity = t.blocks.last(where: { $0.kind == "tool" && $0.state == "busy" })
         let ordered = details && t.blocks.contains { ["steer", "subagent", "consult"].contains($0.kind) }
+        // The common streaming case is one long text block. Reuse its backing
+        // string instead of filtering, mapping and joining the same bytes.
+        let answer: String
+        if ordered { answer = "" }
+        else if t.blocks.count == 1, let step = t.blocks.first { answer = step.kind == "text" ? step.body : "" }
+        else { answer = t.answer }
         var data: [String: Any] = [
-            "id": t.id, "prompt": t.prompt, "answer": ordered ? "" : t.answer, "provider": t.agent, "botName": t.botName ?? "",
+            "id": t.id, "prompt": t.prompt, "answer": answer, "provider": t.agent, "botName": t.botName ?? "",
             "model": t.shortModel, "status": phoneTurnStatus(t), "running": !t.done,
             "phase": t.phase, "localOp": localOps[t.id] ?? "",
             "canCancel": t.canCancel, "canApply": t.canApply && localOps[t.id] == nil,
@@ -639,6 +857,29 @@ extension CandidateCheck {
             "groupID": t.groupID ?? "", "assignment": t.assignment ?? "",
         ]
         data["files"] = t.files.map { f -> [String: Any] in ["path": f.path, "plus": f.plus, "minus": f.minus] }
+        if !preview, !t.files.isEmpty {
+            // The session may have switched providers. shortModel is a display label, not a sendable ID.
+            var target: [String: Any] = [
+                "provider": t.agent, "model": t.model, "effort": t.effort,
+                "mode": t.mode.rawValue, "botID": t.botID ?? "",
+            ]
+            if !(t.botID ?? "").isEmpty { target["auto"] = t.auto }
+            else if t.agent == "codex" { target["codexFast"] = t.codexFast ?? false }
+            data["reviewTarget"] = target
+        }
+        // Only the engine's settled batch journal knows which paths were written.
+        // In particular a matched path did not become ours to undo.
+        if !preview, !t.files.isEmpty, t.phase == "done", localOps[t.id] == nil {
+            if !t.unconfirmedPhoneMerge {
+                data["merge"] = t.merge
+                data["written"] = t.written
+            }
+            data["conflicts"] = t.conflicts
+            data["pendingPaths"] = t.pendingPaths
+            data["mergeError"] = t.mergeError
+        }
+        let imageCount = t.attachments.filter(\.isImage).count
+        if imageCount > 0 { data["imageCount"] = imageCount }
         data["verification"] = t.verifications?.last?.phoneValue
         data["teamFlow"] = t.teamFlow?.rawValue
         data["goal"] = phoneValue(t.goal)
@@ -651,7 +892,7 @@ extension CandidateCheck {
             ]
         }
         if t.needsReply || t.pendingApproval != nil {
-            let pid = library.sessions.first(where: { $0.id == t.sid })?.pid ?? ""
+            let pid = conversation(t.sid)?.pid ?? ""
             data["questions"] = t.inboxQuestions(pid: pid).map(phoneQuestion)
         }
         guard details else { return data }
@@ -668,7 +909,9 @@ extension CandidateCheck {
                     row["provider"] = step.kind == "consult" ? "codex" : step.provider
                     row["state"] = step.state
                     row["detail"] = step.detail
-                    row["canStop"] = step.kind == "subagent" && t.cancelMemberRequest(step.id) != nil
+                    // The member is already in hand. Searching the full block
+                    // list again for each member makes a large team quadratic.
+                    row["canStop"] = step.kind == "subagent" && step.state == "busy" && t.phase == "run" && t.canCancel
                     if step.kind == "subagent" {
                         row["memberID"] = step.memberID ?? step.id
                         row["followUpJID"] = step.followUpJID
@@ -734,7 +977,13 @@ extension CandidateCheck {
         {
             throw DispatchFailure("此模型不在当前列表里，请重新选择。")
         }
-        let o = Options(mode: mode, model: model, effort: target["effort"] as? String ?? "", auto: auto, provider: key)
+        var o = Options(mode: mode, model: model, effort: target["effort"] as? String ?? "", auto: auto, provider: key)
+        if key == "codex", let value = target["codexFast"] {
+            guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                throw DispatchFailure("请重新选择 ChatGPT 的响应速度。")
+            }
+            o.codexFast = flag.boolValue
+        }
         return Recipient(options: o)
     }
 
@@ -759,13 +1008,25 @@ extension CandidateCheck {
         return member
     }
 
-    private func phoneSend(_ body: [String: Any], device: String, advanced: Bool, work: Bool) throws -> [String: Any] {
+    private func phoneSend(
+        _ body: [String: Any], device: String, advanced: Bool, work: Bool, withImages: Bool,
+        isCurrent: () -> Bool
+    ) async throws -> [String: Any] {
         guard let id = body["requestID"] as? String, isJobID(id),
             let pid = body["pid"] as? String, let prompt = body["prompt"] as? String,
             let targets = body["targets"] as? [[String: Any]]
         else { throw DispatchFailure("请检查项目和任务内容。") }
         let recordKey = device + "/" + id
-        if let receipt = library.mobileReceipts?[recordKey] { return ["sids": receipt.sids, "jids": receipt.jids] }
+        guard body["attachments"] == nil, withImages || body["images"] == nil else {
+            throw DispatchFailure("图片需要通过图文发送，请更新手机端后重试。")
+        }
+        let signature = withImages ? try await PhoneImages.signature(body) : nil
+        func previous() throws -> [String: Any]? {
+            guard let receipt = library.mobileReceipts?[recordKey] else { return nil }
+            guard receipt.imageSignature == signature else { throw DispatchFailure("原请求内容已变，请重新发送。") }
+            return ["sids": receipt.sids, "jids": receipt.jids]
+        }
+        if let receipt = try previous() { return receipt }
         let sid = (body["sid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let invalid = DispatchFailure("请检查分工、协作成员和引导目标。")
         let hasRoles = targets.contains { $0["assignment"] != nil }
@@ -773,10 +1034,39 @@ extension CandidateCheck {
             ["memberID", "followUpJID", "dependencies", "writeScopes"].contains { item[$0] != nil }
         }
         let guests = body["collaborators"] as? [[String: Any]] ?? []
+        // A retry may arrive before the phone's first catalog poll. Resolve saved
+        // receipts above, and leave ordinary sends available during cold replay.
+        if !ready && !phone.hasReplayedHistory, sid != nil,
+           body["steerTo"] != nil || guests.contains(where: { $0["followUpJID"] != nil })
+           || targets.contains(where: { !(($0["botID"] as? String) ?? "").isEmpty }) {
+            throw PendingDispatch.restoring
+        }
         guard !targets.contains(where: hasMemberMetadata),
             work || !guests.contains(where: hasMemberMetadata) else { throw invalid }
         let hasOptions = ["teamFlow", "collaborators", "steerTo"].filter { body[$0] != nil }
         var draft = Draft(text: prompt)
+        var accepted = false
+        defer { if !accepted { PhoneImages.discard(draft.attachments) } }
+        if withImages {
+            guard targets.count == 1, let target = targets.first, !hasRoles, hasOptions.isEmpty,
+                body["teamPreset"] == nil, body["goalCommand"] == nil, body["sessionRefs"] == nil,
+                body["sid"] is String, let provider = target["provider"] as? String, !provider.isEmpty
+            else { throw DispatchFailure("图文请发给一位支持图片的智能体，使用普通发送或排队。") }
+            guard AgentCapabilities.lookup(provider).images else {
+                throw DispatchFailure("这个智能体不支持图片，请切换到支持图片的智能体。")
+            }
+            if let bot = target["botID"] as? String, !bot.isEmpty, !(target["auto"] is Bool) {
+                throw DispatchFailure("请刷新 Bot 配置后再发送图片。")
+            }
+            guard let images = body["images"] as? [[String: Any]], !images.isEmpty else {
+                throw DispatchFailure("没有收到图片，请重新选择后发送。")
+            }
+            draft.attachments = try await PhoneImages.stage(images)
+            // A concurrent retry may have committed while ImageIO was running.
+            // From this point through dispatch, resolve current targets synchronously.
+            guard isCurrent(), !closing else { throw DispatchFailure("手机连接已变更，请重新连接。") }
+            if let receipt = try previous() { return receipt }
+        }
         if work {
             guard targets.count == 1, !hasRoles, body["teamPreset"] == nil,
                 body["teamFlow"] == nil, body["steerTo"] == nil else { throw invalid }
@@ -862,25 +1152,56 @@ extension CandidateCheck {
         }
         let result = try dispatch(
             content: draft, pid: pid, sid: sid, recipients: members, requestID: recordKey, flow: flow,
-            verificationCommand: verificationCommand, phone: true, collaborators: collaborators, steerTo: steerTo)
+            verificationCommand: verificationCommand, phone: true, collaborators: collaborators, steerTo: steerTo,
+            imageSignature: signature)
+        accepted = true
         return ["sids": result.sids, "jids": result.jids]
     }
 
-    func mobile(method: String, path: String, body: [String: Any], device: String) async throws -> [String: Any] {
+    func mobile(
+        method: String, path: String, body: [String: Any], device: String, isCurrent: () -> Bool = { true }
+    ) async throws -> [String: Any] {
         guard path.hasPrefix("/"), !path.hasPrefix("//"), let parts = URLComponents(string: path) else {
             throw DispatchFailure("操作地址无效。")
         }
         func query(_ name: String) -> String { parts.queryItems?.first(where: { $0.name == name })?.value ?? "" }
-        func visible(_ id: String) -> Conversation? { library.sessions.first { $0.id == id && !$0.archived } }
+        func visible(_ id: String) -> Conversation? {
+            guard let row = conversation(id), !row.archived else { return nil }
+            return row
+        }
         func knownTurn(_ id: String) throws -> Turn {
             guard let t = turns.values.lazy.compactMap({ $0.first(where: { $0.id == id }) }).first,
                 visible(t.sid) != nil
             else { throw DispatchFailure("找不到这项任务。") }
             return t
         }
+        // The listener starts before the engine replays its first journal.
+        // Returning [] would erase pending answers and mark incomplete sessions
+        // as read. Pairing, revocation and the durable send outbox stay available.
+        if !ready && !phone.hasReplayedHistory {
+            switch (method, parts.path) {
+            case ("GET", "/state"), ("GET", "/session"), ("GET", "/sources"), ("GET", "/diff"),
+                ("POST", "/action"):
+                throw PendingDispatch.restoring
+            default: break
+            }
+        }
         switch (method, parts.path) {
-        case ("GET", "/state"): return phoneStatus()
+        case ("GET", "/state"): return phoneStatus(knownProviders: query("knownProviders"))
+        case ("GET", "/receipt"):
+            // This route must never schedule work or mark the conversation as read.
+            // A missing record can also mean the original send is still in flight.
+            let request = query("id")
+            guard isJobID(request) else { throw DispatchFailure("请检查原发送编号。") }
+            guard let record = library.mobileReceipts?[device + "/" + request] else {
+                return ["found": false, "requestID": request]
+            }
+            return [
+                "found": true, "requestID": request, "sids": record.sids, "jids": record.jids,
+                "hasImages": record.imageSignature != nil,
+            ]
         case ("POST", "/answer"):
+            guard ready else { throw PendingDispatch.restoring }
             guard let qid = body["id"] as? String, let stamp = body["requestID"] as? String, isJobID(stamp)
             else { throw DispatchFailure("缺少原问题或请求编号。") }
             let turn = try knownTurn(body["jid"] as? String ?? "")
@@ -892,36 +1213,61 @@ extension CandidateCheck {
             guard let s = visible(query("id")) else { throw DispatchFailure("这段对话已归档或不存在。") }
             let preview = parts.path == "/sources"
             let details = preview || query("details") == "1"
-            let active = phoneActiveTurn(s.id)
-            var rows = (turns[s.id] ?? []).map { turn in
-                var row = phoneTurn(turn, details: details, active: active)
-                // The source chooser can cite every check by ID. Keep the ordinary
-                // conversation poll and its latest result compatible with older phones.
-                if preview {
-                    if let checks = turn.verifications, checks.count > 1 {
-                        row["earlierVerifications"] = checks.dropLast().reversed().map(\.phoneValue)
-                    }
-                    row["files"] = turn.files.filter { !$0.binary }.map { file -> [String: Any] in
-                        ["path": file.path, "plus": file.plus, "minus": file.minus]
-                    }
-                }
-                return row
-            }
             let requests = library.pending.filter { $0.sid == s.id }
-            for item in requests {
-                let data: [String: Any] = [
-                    "id": item.jid, "prompt": item.prompt, "answer": "", "provider": item.agent,
-                    "botName": item.botName ?? "",
-                    "phase": item.rejection == nil ? "pending" : "rejected", "localOp": "",
-                    "status": item.rejection == nil ? "正在提交" : "未发出", "running": item.rejection == nil,
-                    "error": item.rejection ?? "",
-                    "files": [], "model": item.model, "canCancel": false, "canApply": false, "canUndo": false,
-                    "activity": "", "groupID": item.groupID ?? "", "assignment": item.assignment ?? "",
-                ]
-                rows.append(data)
-            }
+            // The session, team, journal and unread state can change separately
+            // from the history. Pending sends and local actions always get a full reply.
             if !preview { markRead(s.id) }
-            var result: [String: Any] = ["session": phoneSession(visible(s.id) ?? s, requests: requests), "turns": rows]
+            let current = visible(s.id) ?? s
+            let pid = phoneProjectID(current.pid)
+            let slots = phoneSlots(s.id, pid: pid, details: preview ? nil : details)
+            var result: [String: Any] = ["session": phoneSession(current, pid: pid, slots: slots, requests: requests)]
+            let local = localOps.keys.contains { indexedTurn($0, in: s.id) != nil }
+            let tags = !preview && requests.isEmpty && !local
+                ? phoneTurnsTags(s.id, pid: pid, details: details) : nil
+            let known = query("knownTurns")
+            if let tags { result["turnsTag"] = tags.tag }
+            if let prefix = tags?.prefix { result["prefixTag"] = prefix }
+            if let tags, known == tags.tag {
+                result["turnsUnchanged"] = true
+            } else if let prefix = tags?.prefix, query("knownPrefix") == prefix, isJobID(known),
+                      let history = turns[s.id], let last = history.last {
+                result["turnCount"] = history.count
+                // A prefix can only be issued when every earlier turn is done.
+                let active = !last.done && last.phase != "queued" ? last : nil
+                result["lastTurn"] = phoneTurn(last, details: details, active: active)
+            } else {
+                let active = phoneActiveTurn(s.id)
+                var rows = (turns[s.id] ?? []).map { turn in
+                    var row = phoneTurn(turn, details: details, active: active, preview: preview)
+                    // The source chooser can cite every check by ID. Keep the ordinary
+                    // conversation poll and its latest result compatible with older phones.
+                    if preview {
+                        if let checks = turn.verifications, checks.count > 1 {
+                            row["earlierVerifications"] = checks.dropLast().reversed().map(\.phoneValue)
+                        }
+                        row["files"] = turn.files.filter { !$0.binary }.map { file -> [String: Any] in
+                            ["path": file.path, "plus": file.plus, "minus": file.minus]
+                        }
+                    }
+                    return row
+                }
+                for item in requests {
+                    var data: [String: Any] = [
+                        "id": item.jid, "prompt": item.prompt, "answer": "", "provider": item.agent,
+                        "botName": item.botName ?? "",
+                        "phase": item.rejection == nil ? "pending" : "rejected", "localOp": "",
+                        "status": item.rejection == nil ? "正在提交" : "未发出", "running": item.rejection == nil,
+                        "error": item.rejection ?? "",
+                        "files": [], "model": item.model, "canCancel": false, "canApply": false, "canUndo": false,
+                        "activity": "", "groupID": item.groupID ?? "", "assignment": item.assignment ?? "",
+                    ]
+                    let imageCount = item.attachments.filter(\.isImage).count
+                    if imageCount > 0 { data["imageCount"] = imageCount }
+                    rows.append(data)
+                }
+                result["turns"] = rows
+                if !preview { result["turnCount"] = rows.count }
+            }
             if details {
                 if !preview { result["team"] = phoneTeam(for: s) }
                 result["journal"] = phoneValue(journals[s.id])
@@ -930,8 +1276,11 @@ extension CandidateCheck {
         case ("GET", "/diff"):
             let t = try knownTurn(query("id"))
             let file = query("path")
-            guard ready, t.files.contains(where: { $0.path == file }) else { throw DispatchFailure("此文件不在本轮变更里。") }
-            let key = t.id + "/" + file
+            guard ready else { throw PendingDispatch.restoring }
+            guard let source = visible(t.sid), t.files.contains(where: { $0.path.utf8.elementsEqual(file.utf8) })
+            else { throw DispatchFailure("此文件不在本轮变更里。") }
+            let pid = phoneProjectID(source.pid)
+            let key = PendingPhoneDiff.key(t.id, file)
             let diff: String? = await withCheckedContinuation { continuation in
                 if let waiting = pendingDiff[key] {
                     waiting.readers.append(continuation)
@@ -947,9 +1296,21 @@ extension CandidateCheck {
                 }
             }
             guard let diff else { throw DispatchFailure("差异正在加载，请重试。") }
-            return ["text": diff]
-        case ("POST", "/send"), ("POST", "/compose"), ("POST", "/work"):
-            return try phoneSend(body, device: device, advanced: parts.path == "/compose", work: parts.path == "/work")
+            // Bind the exact displayed patch, including headers and line endings.
+            // A large preview must not block the UI while computing its version.
+            let revision = await Task.detached(priority: .userInitiated) {
+                SHA256.hash(data: Data(diff.utf8)).map { String(format: "%02x", $0) }.joined()
+            }.value
+            // A phone checking a previously viewed file needs its current
+            // version, not another transfer of the entire patch.
+            if query("meta") == "1" {
+                return ["pid": pid, "sid": t.sid, "jid": t.id, "path": file, "revision": revision]
+            }
+            return ["text": diff, "pid": pid, "sid": t.sid, "jid": t.id, "path": file, "revision": revision]
+        case ("POST", "/send"), ("POST", "/compose"), ("POST", "/work"), ("POST", "/send-images"):
+            return try await phoneSend(
+                body, device: device, advanced: parts.path == "/compose", work: parts.path == "/work",
+                withImages: parts.path == "/send-images", isCurrent: isCurrent)
         case ("POST", "/action"):
             let t = try knownTurn(body["id"] as? String ?? "")
             let op = body["action"] as? String ?? ""
@@ -959,7 +1320,7 @@ extension CandidateCheck {
                 try phoneRetryTeam(t)
                 return ["ok": true]
             }
-            guard ready else { throw DispatchFailure("Mac 正在恢复本地服务，请稍后重试。") }
+            guard ready else { throw PendingDispatch.restoring }
             switch op {
             case "cancel" where t.canCancel, "apply" where t.canApply, "undo" where t.canUndo,
                 "recover" where t.phase == "error" && t.recoverable == true:
@@ -986,7 +1347,8 @@ extension CandidateCheck {
                         provider: options.agent, model: requestModel(options), effort: effort(for: options),
                         assignment: (item["assignment"] as? String)?.trimmed ?? "",
                         codexAccess: options.agent == "codex" ? (t.codexAccess ?? library.defaults.codexAccess) : nil,
-                        memberID: recipient.slotID, followUpJID: recipient.followUpJID,
+                        codexFast: codexSpeed(for: options), memberID: recipient.slotID,
+                        followUpJID: recipient.followUpJID,
                         dependencies: recipient.dependencies, writeScopes: recipient.writeScopes)
                 }
                 try await control(action)

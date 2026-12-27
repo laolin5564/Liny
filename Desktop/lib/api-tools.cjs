@@ -4,6 +4,7 @@ const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { setImmediate: yieldToLoop } = require("node:timers/promises");
 const { APIError, check, redact } = require("./api-common.cjs");
 
 const text = { type: "string" };
@@ -32,6 +33,22 @@ const labels = {
   write_file: "写入文件", replace_text: "替换文本", run_command: "执行命令", read_tool_output: "回读输出",
 };
 const previewSize = 16384;
+const scanLines = 8192;
+
+// Keep positions in Unicode characters without expanding the entire output into an array.
+function indexOutput(value) {
+  if (!/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(value)) return value;
+  const pages = value.match(new RegExp(".{1," + previewSize + "}", "gsu"));
+  return {
+    length: (pages.length - 1) * previewSize + Array.from(pages.at(-1)).length,
+    slice(start, end) {
+      const page = Math.floor(start / previewSize);
+      const offset = start % previewSize;
+      const text = pages.slice(page, Math.ceil(end / previewSize)).join("");
+      return Array.from(text).slice(offset, offset + end - start).join("");
+    },
+  };
+}
 
 function shell(platform, env) {
   if (platform !== "win32") return { file: "/bin/sh", args: ["-s"] };
@@ -143,6 +160,19 @@ async function read(file, signal) {
   catch { throw new APIError("需要 UTF-8 文件。"); }
 }
 
+async function skipLines(value, offset, count, signal) {
+  for (let i = 0; i < count && offset < value.length; i++) {
+    if (i && i % scanLines === 0) {
+      await yieldToLoop();
+      check(signal);
+    }
+    const end = value.indexOf("\n", offset);
+    if (end < 0) return value.length;
+    offset = end + 1;
+  }
+  return offset;
+}
+
 async function save(file, value, signal) {
   const info = await fs.stat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
   if (info && !info.isFile()) throw new APIError("目标不是普通文件。");
@@ -171,10 +201,23 @@ async function search(root, dir, query, signal) {
       let body;
       try { body = await read(location, signal); }
       catch { check(signal); continue; }
-      const lines = body.split(/\r?\n/);
-      for (const [i, line] of lines.entries()) {
-        if (line.includes(query)) matches.push(path.relative(root, location) + ":" + (i + 1) + ":" + line);
+      if (!body.includes(query)) continue;
+      const prefix = path.relative(root, location) + ":";
+      const batch = [];
+      for (let start = 0, number = 1; start < body.length; number++) {
+        const lf = body.indexOf("\n", start);
+        const end = lf < 0 ? body.length : lf;
+        const line = body.slice(start, lf >= 0 && body[end - 1] === "\r" ? end - 1 : end);
+        if (line.includes(query)) batch.push(prefix + number + ":" + line);
+        start = end + 1;
+        if (number % scanLines === 0) {
+          if (batch.length) matches.push(batch.join("\n"));
+          batch.length = 0;
+          await yieldToLoop();
+          check(signal);
+        }
       }
+      if (batch.length) matches.push(batch.join("\n"));
     }
   }
   await visit(dir);
@@ -215,7 +258,10 @@ async function projectTools({ cwd, mode, signal, onStep, key }) {
     if (name === "read_file") {
       if (args.end_line < (args.start_line || 1)) throw new APIError("行号范围有误。");
       const value = await read(await target(root, args.path), signal);
-      return value.split(/(?<=\n)/).slice((args.start_line || 1) - 1, args.end_line).join("");
+      const skip = (args.start_line || 1) - 1;
+      const start = await skipLines(value, 0, skip, signal);
+      const end = args.end_line ? await skipLines(value, start, args.end_line - skip, signal) : value.length;
+      return value.slice(start, end);
     }
     if (name === "read_tool_output") {
       const value = outputs.get(args.output_id);
@@ -251,12 +297,18 @@ async function projectTools({ cwd, mode, signal, onStep, key }) {
     onStep(redact(labels[name] + (args.path ? " · " + args.path : ""), key));
     check(signal);
     try {
-      const result = redact(await invoke(name, args), key);
+      const raw = await invoke(name, args);
+      check(signal);
+      if (name === "read_tool_output") return raw; // Already redacted before indexing.
+      const result = redact(raw, key);
       if (result.length <= previewSize) return result;
+      const indexed = indexOutput(result);
+      if (indexed.length <= previewSize) return result;
       const id = "output-" + (outputs.size + 1);
-      outputs.set(id, result);
-      return result.slice(0, previewSize / 2) + "\n…共 " + result.length +
-        " 字符，调用 read_tool_output 回读，output_id=" + id + "…\n" + result.slice(-previewSize / 2);
+      outputs.set(id, indexed);
+      return indexed.slice(0, previewSize / 2) + "\n…共 " + indexed.length +
+        " 字符，调用 read_tool_output 回读，output_id=" + id + "…\n" +
+        indexed.slice(indexed.length - previewSize / 2, indexed.length);
     } catch (error) {
       check(signal);
       return "错误：" + (error instanceof APIError ? error.message : "请检查路径、文件和操作权限。");

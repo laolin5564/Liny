@@ -126,9 +126,10 @@ def register(adapter: Provider) -> Provider:
 
 
 def get(provider: str) -> Provider:
-    if not isinstance(provider, str) or provider not in _PROVIDERS:
+    adapter = _PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if adapter is None:
         raise ValueError("未知智能体，请从已连接的列表选择。")
-    return _PROVIDERS[provider]
+    return adapter
 
 
 def ids() -> tuple[str, ...]:
@@ -240,7 +241,31 @@ def _connection(adapter: Provider, transport, key, profile=None) -> dict:
 
 def probe(provider: str, *, transport=None, key="", profile=None) -> dict:
     adapter = get(provider)
-    return adapter.probe(provider, **_connection(adapter, transport, key, profile))
+    info = adapter.probe(provider, **_connection(adapter, transport, key, profile))
+    # Claude's device protocol permits multiple aliases for the same model.
+    if not adapter.local or adapter.custom or not isinstance(info, dict):
+        return info
+    if not isinstance(info.get("models"), list):
+        return info
+    # A signed-in CLI can have a temporarily empty directory. Preserve its
+    # availability and auth verdict independently of model-specific metadata.
+    rows = {}
+    for row in info["models"]:
+        mid = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(mid, str) or not mid or mid in rows:
+            continue
+        offered = row.get("efforts")
+        levels = []
+        if isinstance(offered, (list, tuple)):
+            for level in offered:
+                if level in adapter.efforts and level not in levels:
+                    levels.append(level)
+        rows[mid] = dict(row, efforts=levels)
+    result = dict(info, models=list(rows.values()))
+    default = result.get("defaultModel", "")
+    if not isinstance(default, str) or (default and default not in rows):
+        result["defaultModel"] = ""
+    return result
 
 
 def read_quota(provider: str, *, transport=None, key="") -> dict:

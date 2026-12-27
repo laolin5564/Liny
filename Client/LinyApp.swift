@@ -28,9 +28,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct LinyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var ws = Workspace.shared
+    @State private var panel: WorkspacePanel?
+
     var body: some Scene {
         Window("Liny", id: "workspace") {
-            RootView().environmentObject(ws)
+            RootView()
+                .environmentObject(ws)
+                .environment(\.workspacePanel, $panel)
+                .sheet(item: $panel) { target in
+                    switch target {
+                    case .conversations: ConversationSwitcher(ws: ws)
+                    case .draft(let id): DraftEditorSheet(ws: ws, session: id)
+                    }
+                }
                 .preferredColorScheme(
                     ws.library.appearance == "light" ? .light : ws.library.appearance == "dark" ? .dark : nil
                 )
@@ -62,8 +72,12 @@ struct LinyApp: App {
                 Button("我的 Bot") { ws.settingsPage = .bots }.keyboardShortcut("b", modifiers: [.command, .option])
                 Button("手机控制") { ws.settingsPage = .phone }.keyboardShortcut("m", modifiers: [.command, .shift])
                 Divider()
+                Button("查找当前对话…") { ws.findOpen = true }.keyboardShortcut("f")
                 Button("搜索对话") { ws.search() }.keyboardShortcut("k")
                 Button("回到输入框") { ws.focusID += 1 }.keyboardShortcut("l")
+                Button("切回上次查看的标签") { ws.returnToPreviousTab() }
+                    .keyboardShortcut("j", modifiers: [.option, .command])
+                    .disabled(ws.previousOpenTab == nil)
                 Button("上一个对话") { ws.moveSelection(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
                 Button("下一个对话") { ws.moveSelection(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
                 Divider()
@@ -81,12 +95,14 @@ struct LinyApp: App {
                 Button(ws.isEnabled("claude") ? "刷新模型连接" : "刷新智能体连接") { ws.connect() }.keyboardShortcut("r", modifiers: [.command, .shift])
             }
             CommandMenu("工作区") {
-                WorkspaceMenuItems(ws: ws)
+                WorkspaceMenuItems(ws: ws).environment(\.workspacePanel, $panel)
             }
             CommandMenu("模型") {
+                // Resolve the catalog once per menu update, keeping gaps in the numbered shortcuts.
+                let shortcuts = ws.isEnabled("claude") ? ws.catalog.shortcuts : []
                 ForEach(Options.versions.indices, id: \.self) { i in
                     let slot = Options.versions[i]
-                    if ws.isEnabled("claude"), let item = ws.catalog.shortcuts.first(where: { $0.alias == slot.0 || $0.id == slot.1 }) {
+                    if let item = shortcuts.first(where: { $0.alias == slot.0 || $0.id == slot.1 }) {
                         Button {
                             ws.chooseClaudeModel(item.id)
                         } label: {

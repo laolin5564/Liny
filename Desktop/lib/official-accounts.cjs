@@ -39,10 +39,10 @@ function validPlan(id, plan) {
 }
 function models(report, rows, preferred) {
   const unique = new Map()
-  for (const [id, title] of rows) {
+  for (const [id, title, supportsFast] of rows) {
     if (typeof id !== 'string' || !modelID.test(id) || unique.has(id)) continue
     const label = typeof title === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} ()._+\[\]/:-]*$/u.test(title) ? title : id
-    unique.set(id, { id, title: label })
+    unique.set(id, { id, title: label, ...(typeof supportsFast === 'boolean' && { supportsFast }) })
   }
   report.models = [...unique.values()]
   report.defaultModel = unique.has(preferred) ? preferred : (report.models[0]?.id || '')
@@ -119,65 +119,92 @@ const initialize = () => ({
   params: { clientInfo: { name: 'liny', title: 'Liny', version: '1.0.0' }, capabilities: { experimentalApi: true } }
 })
 
+function readCodexAccount(io) {
+  io.send({ method: 'initialized' })
+  io.send({ id: 2, method: 'account/read', params: { refreshToken: false } })
+}
+
+function checkCodexAccount(info, { result, error }) {
+  if (error) {
+    verify('codex', error.message || '')
+  } else {
+    const account = result?.account
+    if (account === null) throw authError('codex', 'signedOut')
+    if (account?.type === 'apiKey') throw authError('codex', 'key')
+    if (account?.type && account.type !== 'chatgpt') throw authError('codex', 'unknown')
+    if (account?.type === 'chatgpt') {
+      info.authState = 'official'
+      info.plan = validPlan('codex', account.planType)
+    }
+  }
+  if (info.authState !== 'official') throw authError('codex', 'unknown')
+}
+
+// app-server uses camelCase. The bundled CLI catalog uses snake_case.
+// An old CLI with no tier metadata doesn't establish lack of support.
+function codexFastSupport(item) {
+  const tiers = item.serviceTiers ?? item.service_tiers
+  const speeds = item.additionalSpeedTiers ?? item.additional_speed_tiers
+  if (Array.isArray(tiers)) return tiers.some(t => t?.id === 'priority')
+  if (Array.isArray(speeds)) return speeds.includes('fast')
+  return undefined
+}
+
 async function codex(info, query, file, signal, probing) {
   const status = await query(['login', 'status'])
   verify('codex', status.raw)
+  // Older clients may lack account/read. Use login status as a fallback, but
+  // honor an explicit app-server account on both the settings and send paths.
   if (status.code === 0 && /^\s*logged in (?:using|with|via) chatgpt\b/im.test(status.raw)) info.authState = 'official'
-  if (!probing && info.authState === 'official') return
+  // Sending completes the check inside the app-server that owns the turn.
+  if (!probing) return
   const pages = new Set(), found = []
-  let preferred
+  let preferred, pendingId = 1
   await optional(() => execute(file, ['app-server'], {
     signal, input: initialize(), interactive: true, timeout: 9000,
     onFrame(frame, io) {
-      if (frame.method || frame.id == null) return
+      if (frame.method || frame.id !== pendingId) return
       if (frame.error) {
         verify('codex', frame.error.message || '')
         return io.done()
       }
+      pendingId++
       if (frame.id === 1) {
-        io.send({ method: 'initialized' })
-        io.send({ id: 2, method: 'account/read', params: { refreshToken: false } })
+        readCodexAccount(io)
       } else if (frame.id === 2) {
-        const account = frame.result?.account
-        if (account === null) throw authError('codex', 'signedOut')
-        if (account?.type === 'apiKey') throw authError('codex', 'key')
-        if (account?.type && account.type !== 'chatgpt') throw authError('codex', 'unknown')
-        if (account?.type === 'chatgpt') {
-          info.authState = 'official'
-          info.plan = validPlan('codex', account.planType)
-        }
-        if (!probing || info.authState !== 'official') return io.done()
-        io.send({ id: 3, method: 'model/list', params: {} })
-      } else if (frame.id === 3) {
+        checkCodexAccount(info, frame)
+        io.send({ id: pendingId, method: 'model/list', params: {} })
+      } else {
         const { data, nextCursor } = frame.result || {}
         if (Array.isArray(data)) for (const item of data) {
           if (!item || item.hidden) continue
           const model = item.model || item.id
           if (item.isDefault) preferred = model
-          found.push([model, item.displayName])
+          found.push([model, item.displayName, codexFastSupport(item)])
         }
         models(info, found, preferred)
         if (typeof nextCursor !== 'string' || !nextCursor || pages.has(nextCursor)) return io.done()
         pages.add(nextCursor)
-        io.send({ id: 3, method: 'model/list', params: { cursor: nextCursor } })
+        io.send({ id: pendingId, method: 'model/list', params: { cursor: nextCursor } })
       }
     }
   }))
   if (info.authState !== 'official') throw authError('codex', 'unknown')
-  if (probing && !info.models.length) {
+  if (!info.models.length) {
     const list = await optional(() => query(['debug', 'models', '--bundled']))
     const rows = list?.code === 0 && json(list.stdout).models
-    if (Array.isArray(rows)) models(info, rows.filter(m => m?.visibility === 'list').map(m => [m.slug, m.display_name]))
+    if (Array.isArray(rows)) models(info, rows.filter(m => m?.visibility === 'list').map(m => [m.slug, m.display_name, codexFastSupport(m)]))
   }
 }
 
+const agyNetwork = /timeout|timed out|network|connection|deadline exceeded|no such host|temporary failure in name resolution|ENOTFOUND|EAI_AGAIN|bad gateway|service unavailable/i
 async function agy(info, query, probing) {
   const help = await optional(() => query(['login', '--help']))
   if (help?.code === 0 && /^\s*--status(?:\s|$)/m.test(help.raw)) {
     const status = await optional(() => query(['login', '--status']))
     if (status) {
       verify('agy', status.raw)
-      if (status.code === 1 && !/timeout|network|connection|deadline exceeded/i.test(status.raw)) throw authError('agy', 'signedOut')
+      if (status.code === 1 && !agyNetwork.test(status.raw)) throw authError('agy', 'signedOut')
       if (status.code === 0) info.authState = 'official'
     }
   }
@@ -244,6 +271,7 @@ async function inspect(id, signal, probing) {
     if (id === 'agy') await agy(info, query, probing)
     if (id === 'grok') help = await grok(info, query)
     check(signal)
+    if (id === 'codex' && !probing) return { info, file, help }
     info.available = true
     info.message = info.authState === 'official'
       ? (info.plan ? info.plan + ' 已登录。' : '官方账号已登录。')
@@ -260,4 +288,4 @@ async function inspect(id, signal, probing) {
   }
 }
 
-module.exports = { providers, inspect, initialize, modelID, signedOut }
+module.exports = { providers, inspect, initialize, readCodexAccount, checkCodexAccount, modelID, signedOut }

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "name": "返回列表回归测试",
+  "description": "检查搜索词、按笔记 ID 定位，以及原笔记被删除后的返回位置。",
+  "trigger": "afterChanges",
+  "requires": ["shell"],
+  "command": "node verify.mjs"
+}

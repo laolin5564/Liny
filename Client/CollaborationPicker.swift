@@ -193,9 +193,12 @@ struct RoutingHint: View {
         let groups = groups
         let invite = route.members.count > 6 ? "将邀请 \(route.members.count) 位" : "将邀请"
         let prefix = route.choose.map { $0 > 0 ? "将从中选 \($0) 位" : invite } ?? invite
-        let summary = route.planning ? "\(host) 先分工再汇总" : "\(host) 汇总"
+        let swarm = route.swarm == true
+        let summary = swarm ? "\(host) 拆解任务，空闲成员自动领取" : route.planning ? "\(host) 先分工再汇总" : "\(host) 汇总"
         let summaryHelp =
-            route.planning
+            swarm
+            ? "主持人阅读需求文档和任务清单，拆成任务池。成员做完一项再领一项，失败的任务换人重做，最后由主持人整合"
+            : route.planning
             ? "主持人先给成员划分互不重叠的任务，成员同时执行，最后由主持人合并改动并答复"
             : "成员同时执行各自的任务，最后由主持人合并改动并答复"
         VStack(alignment: .leading, spacing: 6) {
@@ -366,6 +369,15 @@ struct CollaborationEditor: View {
                 }
                 .buttonStyle(SoftStyle()).fixedSize().keyboardShortcut(.cancelAction)
             }
+            let summary = PlannedWriter.summary(
+                members.enumerated().map { $1.writer($0, repository: ws.current?.pid ?? "") },
+                readOnly: ws.options.mode == .ask)
+            if !summary.isEmpty {
+                ScrollView {
+                    Text(summary).foregroundStyle(Ink.amber).frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }.frame(maxHeight: 66)
+            }
             Text("成员默认并行。选好前置任务后，后续成员会拿到前置成员的成果。")
                 .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 6) {
@@ -496,7 +508,8 @@ private struct InvitedMemberEditor: View {
                 if ws.isEnabled(agent.id) {
                     modelMenu(agent)
                     Spacer(minLength: 0)
-                    if ws.offersCodexFast(member.options) {
+                    if member.options.agent == "codex" { CodexAccountPicker(choice: $member.options.codexAccount) }
+                if ws.offersCodexFast(member.options) {
                         CodexSpeedButton(choice: $member.options.codexFast)
                     }
                     let levels = ws.levels(member.options)

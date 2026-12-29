@@ -67,17 +67,17 @@ class Consultation:
         self.available = False
         self.follow_up = settings.get("followUp", False)
 
-    def prepare(self, frame, user):
-        """Direct requests should work even if the model would answer on its own."""
+    def prepare(self, frame):
+        """Return direct consultation material separately from the original request."""
         if self.settings.get("managed"):
-            return user
+            return ""
         if self.question:
             self.context += "\n本轮较早的用户消息：" + json.dumps(
                 self.question, ensure_ascii=False
             )
             if self.result:
                 self.context += "\n" + self.result
-        self.question = next(
+        self.question = frame["user"]["text"].strip() if frame.get("version") == 1 else next(
             (
                 part["text"].strip()
                 for part in reversed(frame["message"]["content"])
@@ -93,13 +93,7 @@ class Consultation:
             (direct or (_MENTION.search(text) and _INTENT.search(text)))
             and not _NEGATIVE.search(text)
         )
-        if not self.available or not direct:
-            return user
-        answer = self.ask()
-        content = user["content"]
-        if isinstance(content, str):
-            return dict(user, content=content + "\n\n" + answer)
-        return dict(user, content=[*content, {"type": "text", "text": answer}])
+        return self.ask() if self.available and direct else ""
 
     def tools(self):
         return [_TOOL] if self.available and not self.result else []

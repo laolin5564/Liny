@@ -117,9 +117,9 @@ struct ThreadReadingHistory {
         }
     }
 
-    // The search sheet runs its own keyboard and layout. Its temporary
-    // viewport must not turn an older reading position into "follow latest".
-    func holdForSearch() -> ThreadReadingAnchor? {
+    // Keyboard changes and the search sheet temporarily resize the transcript.
+    // Preserve the earlier reading position while the viewport settles.
+    func holdPosition() -> ThreadReadingAnchor? {
         guard readingHistory, let anchor = restoring ?? visible else { return nil }
         flush()
         restoring = anchor

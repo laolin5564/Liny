@@ -410,13 +410,15 @@ struct GroupMember: Identifiable {
         let botID = turn.botID.flatMap { $0.isEmpty ? nil : $0 }
         let options = Options(
             mode: turn.mode, model: turn.model, effort: turn.effort, auto: turn.auto, provider: turn.agent,
-            botID: botID, codexAccess: turn.codexAccess, codexFast: turn.codexFast)
+            botID: botID, codexAccess: turn.codexAccess, codexFast: turn.codexFast, codexAccount: turn.codexAccount)
+        try validateAccount(options)
         if botID != nil, bot(options)?.options.agent != turn.agent {
             throw DispatchFailure("Bot 配置已更改，请重新选择成员。")
         }
-        var retry = turn.retryContent
-        if turn.questionSource != nil {
-            retry.text = answeredThread(turn).map { $0.retryContent.text }.joined(separator: "\n\n")
+        let origin = revisionRoot(turn)
+        var retry = origin.retryContent
+        if origin.questionSource != nil {
+            retry.text = answeredThread(origin).map { $0.retryContent.text }.joined(separator: "\n\n")
         }
         var request = submission(
             sid: turn.sid, project: project, content: retry,
@@ -524,9 +526,16 @@ extension Turn {
         phase == "done" && runningCheck == nil && (goal != nil || teamFlow == .competition || !files.isEmpty)
     }
 
-    func verifyRequest(command: String) -> [String: String]? {
+    func verifyRequest(command: String, repeating check: CandidateCheck? = nil) -> [String: String]? {
         guard canVerify, TeamFlow.validCheckCommand(command) else { return nil }
-        return ["op": "verify", "jid": id, "command": command]
+        var request = ["op": "verify", "jid": id, "command": command]
+        if let check, check.command.utf8.elementsEqual(command.utf8), let workflowID = check.workflowID,
+            let name = check.workflowName {
+            request["workflowID"] = workflowID
+            request["workflowName"] = name
+            request["requestID"] = Identity.new()
+        }
+        return request
     }
 
     var stopCheckRequest: [String: String]? {
@@ -657,7 +666,8 @@ struct CompetitionComparison {
         let inputs = members.map { $0.turn?.teamInputs ?? $0.pending?.teamInputs ?? [] }
         let referenced = Set(inputs.joined())
         var inputOwners = [String: String]()
-        var rows = members.map { member -> [String: Any] in
+        let plan = ExecutionNode.plan(members) { groupJobIDs(group, in: $0) }
+        var rows = members.enumerated().map { index, member -> [String: Any] in
             let turn = member.turn
             let status = turn.map { item in
                 if item.pendingApproval != nil { return "待批准" }
@@ -668,6 +678,8 @@ struct CompetitionComparison {
             let pendingStage = member.flow == .competition ? nil : member.pending?.phoneStage
             var row: [String: Any] = [
                 "id": member.id, "sid": member.sid, "name": member.name,
+                "planStage": plan[index].stage, "attempt": plan[index].attempt,
+                "previousInputs": plan[index].previousInputs, "affectedBy": plan[index].affectedBy,
                 "stage": pendingStage ?? member.stage ?? "并行",
                 "status": status,
                 "phase": turn?.phase ?? (member.waiting ? "pending" : "rejected"),
@@ -679,6 +691,16 @@ struct CompetitionComparison {
             if !member.issue.isEmpty { row["issue"] = member.issue.teamExcerpt }
             if let turn {
                 row["timing"] = TeamUsageSummary.timing(turn, at: now)
+                row["executionHost"] = turn.location
+                row["changedFiles"] = turn.files.map(\.path)
+                if turn.canReviseDelivery && localOps[turn.id] == nil {
+                    row["canRevise"] = true
+                    row["revisionTargets"] = enabledIDs
+                    let notes = library.reviewNotes[turn.id]
+                    if !notes.isEmpty { row["revisionNotes"] = notes.map(\.revisionLabel) }
+                    row["revisionCheckID"] = turn.verifications?.last?.id
+                }
+                row["revisionOf"] = turn.revisionOf
                 row["verification"] = turn.verifications?.last?.phoneValue
                 row["snapshot"] = turn.teamSnapshot.map { String($0.prefix(8)) }
                 row["preview"] = turn.phoneResult
@@ -694,15 +716,13 @@ struct CompetitionComparison {
                     row["hint"] = plan.hint
                 }
             }
-            // A member retains one provider across retries. Exclude unrelated
-            // follow-ups in that session and never add totals across providers.
+            // Keep dependency ownership after handoff. Never sum usage across providers.
             if referenced.contains(member.id) { inputOwners[member.id] = member.sid }
             var usage = UsageTotals()
             for jid in groupJobIDs(group, in: member.sid) {
-                guard let item = indexedTurn(jid, in: member.sid), project.matchesFolder(item.project),
-                    item.agent == member.agent else { continue }
+                guard let item = indexedTurn(jid, in: member.sid), project.matchesFolder(item.project) else { continue }
                 if referenced.contains(item.id) { inputOwners[item.id] = member.sid }
-                usage.add(item)
+                if item.agent == member.agent { usage.add(item) }
             }
             if usage.tasks > 0 {
                 row["usage"] = usage.phoneUsage
@@ -788,5 +808,278 @@ private extension UsageTotals {
         if unreported > 0 { lines.append("\(unreported) 次未上报用量") }
         if pending > 0 { lines.append("\(pending) 次等待用量数据") }
         return lines.joined(separator: "\n")
+    }
+}
+
+/// Scopes belong to a repository. Compare whole components and exclude writers
+/// ordered by a dependency chain, including chains passing through reviewers.
+struct PlannedWriter {
+    let id, repository, name, assignment: String
+    let scopes, dependencies: [String]
+
+    var readOnly: Bool {
+        assignment.drop(while: { " 【[（(".contains($0) }).hasPrefix("只读")
+    }
+
+    struct Match: Equatable {
+        let first, second, path: String
+    }
+
+    static func intersections(_ rows: [Self], flow: TeamFlow = .parallel, readOnly: Bool = false) -> [Match] {
+        guard !readOnly, flow != .competition, flow != .relay else { return [] }
+        let byID = Dictionary(rows.map { ($0.id, $0.dependencies) }, uniquingKeysWith: { a, _ in a })
+        var waits = [String: Set<String>]()
+        var result = [Match]()
+        typealias Path = (parts: [String], name: String)
+        var previous = [(member: Self, paths: [Path])]()
+        for row in rows where !row.readOnly && !row.scopes.isEmpty {
+            var todo = row.dependencies, seen = Set<String>()
+            while let id = todo.popLast() {
+                if seen.insert(id).inserted { todo += byID[id] ?? [] }
+            }
+            waits[row.id] = seen
+            let paths: [Path] = row.scopes.compactMap { raw in
+                let name = raw.trimmed
+                let pieces = name.folding(options: .caseInsensitive, locale: nil)
+                    .split(separator: "/").filter { $0 != "." }.map(String.init)
+                guard !name.isEmpty, !name.hasPrefix("/"), !pieces.contains("..") else { return nil }
+                return (pieces, name)
+            }
+            for (other, theirs) in previous where other.repository == row.repository &&
+                !seen.contains(other.id) && waits[other.id]?.contains(row.id) != true
+            {
+                var shown = Set<String>()
+                for a in paths {
+                    for b in theirs where a.parts.starts(with: b.parts) || b.parts.starts(with: a.parts) {
+                        let shared = a.parts.count >= b.parts.count ? a : b
+                        if shown.insert(shared.parts.joined(separator: "/")).inserted {
+                            result.append(Match(first: other.id, second: row.id, path: shared.name))
+                        }
+                    }
+                }
+            }
+            previous.append((row, paths))
+        }
+        return result
+    }
+
+    static func summary(_ rows: [Self], readOnly: Bool) -> String {
+        guard !readOnly else { return "" }
+        let labels = Dictionary(rows.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        var lines = intersections(rows).map {
+            "预计重叠 · " + $0.path + "　" + (labels[$0.first] ?? "") + "、" + (labels[$0.second] ?? "")
+        }
+        let unknown = rows.filter { !$0.readOnly && $0.scopes.isEmpty }.map(\.name)
+        if !unknown.isEmpty { lines.append("未声明范围 · " + unknown.joined(separator: "、")) }
+        return lines.joined(separator: "\n")
+    }
+}
+
+extension DraftMember {
+    func writer(_ index: Int, repository: String) -> PlannedWriter {
+        PlannedWriter(id: id, repository: repository, name: "\(index + 1) · " + AgentInfo.short(options.agent),
+                      assignment: assignment, scopes: writeScopes ?? [], dependencies: dependencies ?? [])
+    }
+}
+
+extension TeamProposal {
+    func writePlan(repository: String, readOnly: Bool) -> String {
+        PlannedWriter.summary(members.enumerated().map { index, item in
+            PlannedWriter(id: item.id, repository: repository, name: "\(index + 1) · " + AgentInfo.short(item.provider),
+                          assignment: item.assignment, scopes: item.writeScopes ?? [], dependencies: item.dependencies ?? [])
+        }, readOnly: readOnly)
+    }
+}
+
+extension ReviewNote {
+    var revisionLabel: String { id.file + " · " + id.location.label + "\n" + message }
+}
+
+extension Turn {
+    var canReviseDelivery: Bool {
+        groupID?.isEmpty == false && !files.isEmpty && teamHasResult && mode != .ask
+            && runningCheck == nil && recoverable != true && responseJID == nil
+    }
+}
+
+@MainActor extension Workspace {
+    private func revisionRoot(_ turn: Turn) -> Turn {
+        var source = turn, seen = Set<String>()
+        while let prior = source.revisionOf, seen.insert(prior).inserted,
+              let original = indexedTurn(prior, in: turn.sid), original.groupID == turn.groupID {
+            source = original
+        }
+        return source
+    }
+
+    /// A revision is a separate, manually applied delivery in the same seat.
+    /// Its source is explicit even after reconnecting or handing off to another model.
+    @discardableResult
+    func reviseDelivery(_ turn: Turn, feedback: String, handoff: String = "",
+                        checkID: String? = nil, notes: [ReviewNote] = [], receipt: String? = nil) throws -> String {
+        if let receipt, let prior = library.mobileReceipts?[receipt], prior.sids == [turn.sid],
+           let jid = prior.jids.first { return jid }
+        guard let group = turn.groupID, let session = conversation(turn.sid), !session.archived,
+              let project = project(session.pid), project.matchesFolder(turn.project),
+              let current = groupMembers(group, visibleIn: project).first(where: { $0.sid == turn.sid })?.turn,
+              current.id == turn.id, current.canReviseDelivery, localOps[turn.id] == nil
+        else { throw DispatchFailure("该成员已有新任务，或旧交付无法恢复。请刷新后查看。") }
+        var options = Options(mode: current.mode, model: current.model, effort: current.effort, auto: false,
+                              provider: current.agent, botID: current.botID.flatMap { $0.isEmpty ? nil : $0 },
+                              codexAccess: current.codexAccess, codexFast: current.codexFast, codexAccount: current.codexAccount)
+        if !handoff.isEmpty {
+            guard enabledIDs.contains(handoff) else { throw DispatchFailure("转交目标不可用。") }
+            options = preset(handoff)
+            options.mode = current.mode
+            options.auto = false
+        } else {
+            guard isEnabled(current.agent) else { throw DispatchFailure("原成员已停用，请选择转交目标。") }
+            if options.botID != nil && bot(options)?.options.agent != current.agent {
+                throw DispatchFailure("原 Bot 配置已更改，可选择其他成员接手。")
+            }
+        }
+        let checks = current.verifications ?? []
+        let check = checkID.map { id in checks.first { $0.id == id } } ?? checks.last
+        if checkID != nil && check == nil { throw DispatchFailure("所选验收记录已经变化。") }
+        guard !feedback.trimmed.isEmpty || !notes.isEmpty || check?.passedCheck == false else {
+            throw DispatchFailure("请填写要修改的问题，或选择一条批注。")
+        }
+        var review = ReviewNotes()
+        for note in notes { review.set(note, for: turn.id) }
+        var message = "基于 \(current.person) 的交付 \(current.id.prefix(8)) 继续修改，保留已有成果。\n"
+        if !feedback.trimmed.isEmpty { message += "\n用户反馈\n" + feedback.trimmed }
+        if let check {
+            message += "\n\n验收记录 · " + check.checkTitle + "\n" + (check.workflowName ?? check.command)
+            if !check.passedCheck { message += "\n失败日志（末尾）\n" + String(check.output.suffix(6000)) }
+        }
+        var content = revisionRoot(current).retryContent
+        content.text = review.append(to: message, for: turn.id) + "\n\n原任务\n" + content.text
+        try validate(content, for: options, project: project)
+        var request = submission(sid: current.sid, project: project, content: content,
+                                 options: options, group: group, assignment: current.assignment ?? "")
+        request.auto = false
+        request.teamFlow = current.teamFlow
+        request.teamInputs = current.teamInputs
+        request.verificationCommand = current.verificationCommand
+        request.revisionOf = current.id
+        request.revisionCheck = check?.id
+        request.solo = true
+        library.pending.append(request)
+        if let receipt {
+            if library.mobileReceipts == nil { library.mobileReceipts = [:] }
+            library.mobileReceipts?[receipt] = PhoneReceipt(sids: [turn.sid], jids: [request.id])
+        }
+        guard save() else {
+            library.pending.removeAll { $0.id == request.id }
+            if let receipt { library.mobileReceipts?[receipt] = nil }
+            throw DispatchFailure("无法保存续改任务，请重试。")
+        }
+        if ready { bridge.post(request) } else { connect() }
+        return request.id
+    }
+}
+
+/// The seat (sid) survives retries. Each edge, including a missing input, names
+/// the exact attempt (jid) whose result the consumer received.
+struct ExecutionNode: Identifiable {
+    var id: String { member.id }
+    let member: GroupMember
+    let title: String
+    let attempt: Int
+    let stage: Int
+    let inputs: [String]
+    let previousInputs: [String]
+    let affectedBy: [String]
+
+    static func plan(_ members: [GroupMember], history: (String) -> [String]) -> [Self] {
+        let titles = members.map { $0.tabLabel(in: members) }
+        let inputs = members.map { $0.turn?.teamInputs ?? $0.pending?.teamInputs ?? [] }
+        let relevant = Set(inputs.joined())
+        var owners = [String: Int]()
+        let attempts = members.enumerated().map { index, item in
+            let jobs = history(item.sid)
+            for job in jobs where relevant.contains(job) { owners[job] = index }
+            owners[item.id] = index
+            return jobs.count + (jobs.last == item.id ? 0 : 1)
+        }
+        // Topological order also covers an input listed after its consumer.
+        var finished = [Int: Self]()
+        var pending = Array(members.indices)
+        while !pending.isEmpty {
+            let slot = pending.firstIndex { i in
+                inputs[i].compactMap { owners[$0] }.allSatisfy { finished[$0] != nil }
+            } ?? 0
+            let index = pending.remove(at: slot)
+            let item = members[index]
+            let missing = Set(item.turn?.teamMissing ?? [])
+            var stage = 1, names = [String](), affected = [String](), previous = [String]()
+            for id in inputs[index] {
+                guard let source = owners[id], let node = finished[source] else {
+                    affected.append("缺少前序 " + id.prefix(8))
+                    continue
+                }
+                names.append(node.title)
+                stage = max(stage, node.stage + 1)
+                if id != node.id {
+                    previous.append(node.title)
+                    if missing.contains(id) { affected.append(node.title) }
+                    continue
+                }
+                let parent = node.member
+                let failed = !parent.waiting && parent.turn?.teamHasResult != true &&
+                    parent.turn?.needsReply != true && parent.turn?.pendingApproval == nil
+                if missing.contains(id) || failed { affected.append(node.title) }
+                else { affected += node.affectedBy }
+            }
+            var seen = Set<String>()
+            finished[index] = Self(member: item, title: titles[index], attempt: attempts[index], stage: stage,
+                                   inputs: names, previousInputs: previous,
+                                   affectedBy: affected.filter { seen.insert($0).inserted })
+        }
+        return members.indices.compactMap { finished[$0] }
+    }
+
+    var host: String { member.turn?.location ?? "待派发" }
+    var files: [String] { member.turn?.files.map(\.path) ?? [] }
+    var dependencySummary: String {
+        var rows = [String]()
+        if !inputs.isEmpty { rows.append("前序 · " + inputs.joined(separator: "、")) }
+        if !previousInputs.isEmpty { rows.append("沿用旧版 · " + previousInputs.joined(separator: "、")) }
+        if !affectedBy.isEmpty { rows.append("受影响 · " + affectedBy.joined(separator: "、")) }
+        return rows.joined(separator: "\n")
+    }
+}
+
+extension ExecutionNode {
+    /// Self-contained, read-only snapshot. Never embed prompts, logs or project root paths.
+    static func report(_ nodes: [Self], now: Date = .now) -> String {
+        func escaped(_ text: String) -> String {
+            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        let stages = Dictionary(grouping: nodes, by: \.stage)
+        var html = """
+        <!doctype html><html lang="zh-CN"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>Liny · 执行计划</title>
+        <style>body{font:15px/1.5 system-ui;color:#263449;background:#f4f7fc;margin:4vw}
+        main{display:flex;gap:20px}section{min-width:275px;flex:1}article{background:white;padding:16px;
+        margin-bottom:12px;border-radius:12px;white-space:pre-line;overflow-wrap:anywhere}
+        h2{color:#365dc2;font-size:16px}@media(max-width:640px){main{display:block}}</style>
+        <body><h1>Liny · 执行计划</h1>只读快照 · \(escaped(now.formatted()))<main>
+        """
+        for stage in stages.keys.sorted() {
+            html += "<section><h2>阶段 \(stage)</h2>"
+            for node in stages[stage] ?? [] {
+                let member = node.member
+                let lines = [node.host + " · " + member.status, node.dependencySummary,
+                             member.turn?.teamTiming(at: now.timeIntervalSince1970) ?? "",
+                             node.files.joined(separator: "、")].filter { !$0.isEmpty }
+                html += "<article><strong>\(escaped(node.title)) · 第 \(node.attempt) 次</strong>\n"
+                html += escaped(lines.joined(separator: "\n")) + "</article>"
+            }
+            html += "</section>"
+        }
+        return html + "</main></body></html>"
     }
 }

@@ -319,7 +319,15 @@ if ($op eq 'steer') {
     open my $guard,'>>',"$job/steer.lock" or die "job_lock\n";
     flock($guard,LOCK_EX) or die "job_lock\n";
     my $order=read_one("$job/steer.order");
-    answer('accepted') if grep { $_ eq $mid } split / /,$order;
+    if (grep { $_ eq $mid } split / /,$order) {
+        # The inbox, not the SSH client process, owns the original receipt.
+        # Compare parsed frames so different JSON key order survives reconnect.
+        my $old=eval { decode_json(read_one("$job/steer.$mid")) };
+        my $json=JSON::PP->new->canonical->utf8;
+        answer('conflict') unless ref($old) eq 'HASH'
+            && $json->encode($old) eq $json->encode($frame);
+        answer('accepted');
+    }
     answer('inactive') if -e "$job/status" || -e "$job/steer.closed";
     write_file("$job/steer.$mid",$line);
     write_file("$job/steer.order",($order ? "$order " : '')."$mid\n");

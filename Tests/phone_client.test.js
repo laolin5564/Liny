@@ -2671,6 +2671,9 @@ test("new options stay hidden on an older Mac, and a plain message keeps the ori
     const c = client(url => url === "/send" ? { sids: [s.id], jids: ["j"] } : f.serve(url), { code: "test-pair" });
     await settle();
     assert.equal(c.$("extras").hidden, !enabled);
+    assert.equal(c.$("promptOption").hidden, true);
+    c.$("promptOption").fire();
+    assert.ok(!c.calls.some(row => row.url === "/prompts"));
     assert.equal(/目标 ·/.test(c.$("sessions").textContent), !!enabled);
     await openMain(c);
     assert.equal(/第 1 轮|定向追问/.test(c.$("turns").textContent), !!enabled);
@@ -2682,6 +2685,298 @@ test("new options stay hidden on an older Mac, and a plain message keeps the ori
     const body = c.calls.find(row => row.url === "/send").body;
     assert.deepEqual(Object.keys(body).sort(), ["auto", "pid", "prompt", "requestID", "sid", "targets"]);
   }
+});
+
+function phoneTemplateFixture() {
+  const f = modern();
+  f.index.promptTemplates = true;
+  f.items = [
+    { id: "prompt-id", version: "one", command: "/review", kind: "prompt", description: "审查修改",
+      hint: "<文件>", source: "项目 · .liny/prompts/review.md" },
+    { id: "skill-id", version: "two", command: "/skill:triage", kind: "skill", description: "排查问题",
+      hint: "", source: "个人 · .liny/skills/triage" }
+  ];
+  const serve = f.serve;
+  f.serve = (url, body) => url === "/prompts" ? { items: f.items }
+    : url === "/prompt" ? { text: "展开内容\n" + body.args }
+    : ["/send", "/work"].includes(url) ? { sids: ["main"], jids: ["j"] } : serve(url);
+  return f;
+}
+function selectPhoneTemplate(c, command) {
+  const row = c.$("panel").find(node => node.tag === "button" &&
+    node.find(el => el.className === "title" && el.textContent === command));
+  assert.ok(row, "Missing template " + command);
+  row.fire();
+}
+const fillPhoneTemplate = c => findButton(c.$("panel"), "填入草稿").fire();
+
+test("project template lookup appends editable text without dispatching, preserving hosts and members", async () => {
+  const f = phoneTemplateFixture(), c = client(f.serve, { code: "test-pair" });
+  await settle();
+  const { $ } = c;
+  assert.equal($("promptOption").hidden, false);
+  const draft = "/review 这行是正文\n保留第二行  ";
+  c.type(draft);
+  $("crewOption").fire();
+  findButton($("panel"), "添加 Codex").fire();
+  fill(c, "分工（可选）", "写测试");
+  $("close").fire();
+  $("promptOption").fire();
+  await settle();
+  assert.deepEqual(c.calls.at(-1), { url: "/prompts", auth: "Bearer test-device", body: { pid: "p", sid: "" } });
+  assert.match($("panel").textContent, /审查修改.*项目 · .liny\/prompts\/review.md.*排查问题.*个人/);
+  selectPhoneTemplate(c, "/review");
+  assert.match($("panel").textContent, /<文件>/);
+  const args = '  "文件 A"  \n<文件 B> ';
+  fill(c, "参数", args);
+  await refresh(c);
+  fillPhoneTemplate(c);
+  await settle();
+  assert.deepEqual(c.calls.at(-1), { url: "/prompt", auth: "Bearer test-device",
+    body: { pid: "p", sid: "", id: "prompt-id", version: "one", args } });
+  assert.equal($("sheet").open, false);
+  assert.equal($("prompt").value, draft + "\n\n展开内容\n" + args);
+  assert.equal($("prompt").readOnly, false);
+  assert.equal(workCalls(c).length, 0);
+  c.type($("prompt").value + "再改一下");
+  $("composer").fire("submit");
+  await settle();
+  const [body] = workCalls(c);
+  assert.equal(body.prompt, draft + "\n\n展开内容\n" + args + "再改一下");
+  assert.equal(body.targets[0].provider, "claude");
+  assert.equal(body.collaborators[0].assignment, "写测试");
+});
+
+test("a continuation recognizes a single slash command, retains raw arguments and sends through /send", async () => {
+  const f = phoneTemplateFixture(), c = client(f.serve, { code: "test-pair" });
+  await settle();
+  c.type("新任务");
+  await openMain(c);
+  const args = '"中文 参数"   末尾  ';
+  c.type("/skill:triage " + args);
+  c.$("promptOption").fire();
+  await settle();
+  assert.equal(c.$("panelTitle").textContent, "/skill:triage");
+  assert.equal(c.$("panel").find(n => n.tag === "textarea").value, args);
+  assert.deepEqual(c.calls.at(-1).body, { pid: "p", sid: "main" });
+  fillPhoneTemplate(c);
+  await settle();
+  assert.deepEqual(c.calls.at(-1).body, { id: "skill-id", version: "two", pid: "p", sid: "main", args });
+  assert.equal(c.$("prompt").value, "展开内容\n" + args);
+  assert.equal(c.calls.some(r => r.url === "/send"), false);
+  c.$("composer").fire("submit");
+  await settle();
+  const message = c.calls.find(r => r.url === "/send").body;
+  assert.equal(message.sid, "main");
+  assert.equal(message.prompt, ("展开内容\n" + args).trim());
+  c.$("back").fire();
+  await settle();
+  assert.equal(c.$("prompt").value, "新任务");
+});
+
+test("template catalog pages, searches beyond the first page, keeps arguments on return and refreshes a changed source", async () => {
+  const f = phoneTemplateFixture(), c = client(f.serve, { code: "test-pair" });
+  f.items.unshift(...Array.from({ length: 62 }, (_, i) => ({ ...f.items[0], command: "/n" + i, id: String(i) })));
+  await settle();
+  const { $ } = c;
+  c.type("/path/to/file");
+  $("promptOption").fire();
+  await settle();
+  assert.doesNotMatch($("panel").textContent, /triage/);
+  findButton($("panel"), "显示更多").fire();
+  selectPhoneTemplate(c, "/skill:triage");
+  fill(c, "参数", "输入");
+  $("panelBack").fire();
+  assert.match($("panel").textContent, /triage/);
+  const search = $("panel").find(node => node.type === "search");
+  search.value = "个人";
+  search.fire("input");
+  assert.doesNotMatch($("panel").textContent, /review/);
+  selectPhoneTemplate(c, "/skill:triage");
+  const normal = c.window.miniRequest;
+  c.window.miniRequest = async () => ({ ok: false, status: 409, json: async () => ({ error: "技能已变更" }) });
+  fillPhoneTemplate(c);
+  await settle();
+  assert.equal($("prompt").value, "/path/to/file");
+  assert.match($("panel").textContent, /技能已变更/);
+  c.window.miniRequest = normal;
+  f.items.at(-1).version = "new";
+  findButton($("panel"), "刷新目录").fire();
+  await settle();
+  selectPhoneTemplate(c, "/skill:triage");
+  assert.equal($("panel").find(n => n.tag === "textarea").value, "输入");
+  fillPhoneTemplate(c);
+  await settle();
+  assert.equal(c.calls.at(-1).body.version, "new");
+  assert.equal($("prompt").value, "/path/to/file\n\n展开内容\n输入");
+});
+
+test("delayed catalog replies cannot override a refresh, and an offline read can be retried without a send receipt", async () => {
+  const f = phoneTemplateFixture(), old = Promise.withResolvers();
+  let reads = 0;
+  const c = client((url, body) => url === "/prompts" && !reads++ ? old.promise : f.serve(url, body), { code: "test-pair" });
+  await settle();
+  const { $ } = c;
+  $("project").fire();
+  findButton($("panel"), "无项目对话").fire();
+  c.type("原文");
+  $("promptOption").fire();
+  findButton($("panel"), "刷新目录").fire();
+  await settle();
+  assert.deepEqual(c.calls.at(-1).body, { pid: "scratch", sid: "" });
+  old.resolve({ items: [] });
+  await settle();
+  selectPhoneTemplate(c, "/review");
+  c.window.navigator.onLine = false;
+  c.window.fire("offline");
+  fillPhoneTemplate(c);
+  await settle();
+  assert.match($("panel").textContent, /离线/);
+  assert.equal(c.calls.some(r => r.url === "/prompt"), false);
+  assert.equal($("prompt").value, "原文");
+  c.window.navigator.onLine = true;
+  await refresh(c);
+  fillPhoneTemplate(c);
+  await settle();
+  assert.equal(c.calls.at(-1).body.pid, "scratch");
+  assert.match($("prompt").value, /原文\n\n展开内容/);
+  assert.ok(!c.calls.some(r => r.body?.requestID || r.url.startsWith("/receipt")));
+});
+
+test("old expansions cannot write after cancel, edits, route, project, pairing, capability or network changes", async () => {
+  for (const change of ["cancel", "edits", "route", "project", "peer", "legacy", "offline", "sessionMoved"]) {
+    const f = phoneTemplateFixture(), held = Promise.withResolvers();
+    const c = client((url, body) => url === "/prompt" ? held.promise : f.serve(url, body), { code: "test-pair" });
+    await settle();
+    if (change === "sessionMoved") await openMain(c);
+    const { $ } = c;
+    c.type("/review 原稿");
+    $("promptOption").fire();
+    await settle();
+    fillPhoneTemplate(c);
+    assert.equal(c.calls.at(-1).url, "/prompt");
+    if (change === "cancel") $("close").fire();
+    if (change === "edits") { c.type("改动"); c.type("/review 原稿"); }
+    if (change === "route") { await openMain(c); c.type("/review 原稿"); }
+    if (change === "project") { $("project").fire(); findButton($("panel"), "无项目对话").fire(); }
+    if (change === "peer") {
+      c.local.setItem("minicode.token", "second-device");
+      c.window.fire("storage", { key: "minicode.token", newValue: "second-device" });
+      await settle();
+      c.type("/review 原稿");
+    }
+    if (change === "legacy") { delete f.index.promptTemplates; await refresh(c); assert.ok($("promptOption").hidden); }
+    if (change === "offline") c.window.fire("offline");
+    if (change === "sessionMoved") { f.index.sessions[0].pid = "scratch"; await refresh(c); }
+    held.resolve({ text: "过期内容" });
+    await settle();
+    assert.equal($("prompt").value, "/review 原稿", change);
+  }
+});
+
+test("a prompt reply cannot edit a parked draft while the pairing change event is delayed", async () => {
+  const f = phoneTemplateFixture(), held = Promise.withResolvers();
+  const c = client((url, body) => url === "/prompt" ? held.promise : f.serve(url, body), { code: "test-pair" });
+  await settle();
+  c.type("/review 原稿");
+  c.$("promptOption").fire();
+  await settle();
+  fillPhoneTemplate(c);
+  c.local.setItem("minicode.token", "second-device");
+  held.resolve({ text: "过期内容" });
+  await settle();
+  assert.equal(c.$("sheet").open, false);
+  assert.equal(c.$("prompt").value, "");
+  assert.equal(c.calls.at(-1).auth, "Bearer second-device");
+  c.local.setItem("minicode.token", "test-device");
+  c.window.fire("storage", { key: "minicode.token", newValue: "test-device" });
+  await settle();
+  assert.equal(c.$("prompt").value, "/review 原稿");
+});
+
+test("an empty or malformed template reply never clears the draft or triggers a fallback send", async () => {
+  const f = phoneTemplateFixture();
+  let list = { items: [] }, result = {};
+  const c = client((url, body) => url === "/prompts" ? list : url === "/prompt" ? result : f.serve(url, body),
+    { code: "test-pair" });
+  await settle();
+  c.type("保留原文");
+  const panel = c.$("panel");
+  c.$("promptOption").fire();
+  await settle();
+  assert.match(panel.textContent, /没有可用/);
+  list = { items: [{ kind: "prompt", command: "/bad" }] };
+  findButton(panel, "刷新目录").fire();
+  await settle();
+  assert.match(panel.textContent, /目录不完整/);
+  list = { items: f.items };
+  findButton(panel, "刷新目录").fire();
+  await settle();
+  selectPhoneTemplate(c, "/review");
+  for (result of [{}, { text: "   " }, { text: 42 }]) {
+    fillPhoneTemplate(c);
+    await settle();
+    assert.match(panel.textContent, /未收到展开内容/);
+    assert.equal(c.$("prompt").value, "保留原文");
+  }
+  assert.ok(!c.calls.some(row => row.url === "/send" || row.body?.requestID));
+});
+
+test("bundled Android prompt requests can be cancelled by back and parameter edits, with only the newest expansion used", async () => {
+  const f = phoneTemplateFixture(), requests = [];
+  const c = client((url, body) => {
+    if (url !== "/prompt") return f.serve(url, body);
+    const pending = Promise.withResolvers();
+    requests.push(pending);
+    return pending.promise;
+  }, { androidComposer: true });
+  await settle();
+  const { $, window } = c;
+  c.type("/skill:triage 参数");
+  $("promptOption").fire();
+  await settle();
+  let discarded = 0;
+  const discard = window.LinyPhone.discard;
+  window.LinyPhone.discard = id => { discarded++; discard(id); };
+  fillPhoneTemplate(c);
+  window.androidBack();
+  await settle();
+  assert.equal(discarded, 1);
+  selectPhoneTemplate(c, "/skill:triage");
+  fillPhoneTemplate(c);
+  fill(c, "参数", "修正参数");
+  await settle();
+  assert.equal(discarded, 2);
+  fillPhoneTemplate(c);
+  assert.equal(c.calls.at(-1).body.args, "修正参数");
+  requests[2].resolve({ text: "最新结果" });
+  await settle();
+  for (const request of requests.slice(0, 2)) request.resolve({ text: "过期" });
+  await settle();
+  assert.equal($("prompt").value, "最新结果");
+  assert.equal(discarded, 3);
+});
+
+test("Android template expansion preserves attached images and saved text across relaunch", async () => {
+  const p = nativeImageFixture();
+  p.f.index.promptTemplates = true;
+  const c = await p.launch(phoneTemplateFixture().serve);
+  c.type("保留附件");
+  const id = p.select(c);
+  c.$("promptOption").fire();
+  await settle();
+  selectPhoneTemplate(c, "/review");
+  fill(c, "参数", "图像");
+  fillPhoneTemplate(c);
+  await settle();
+  assert.deepEqual(p.writes.map(row => row.url), ["/prompts", "/prompt"]);
+  assert.deepEqual(p.writes[0].body, { pid: "p", sid: "A" });
+  const fresh = await p.launch(() => ({ sids: ["A"], jids: ["photo"] }));
+  assert.equal(fresh.$("prompt").value, "保留附件\n\n展开内容\n图像");
+  fresh.$("composer").fire("submit");
+  await settle();
+  assert.equal(p.writes.at(-1).url, "/send-images");
+  assert.deepEqual(p.writes.at(-1).body.imageRefs, [id]);
 });
 
 test("a goal with a referenced session uses /work and repeats one envelope after a lost receipt and a reload", async () => {
@@ -11496,4 +11791,243 @@ test("M113 Android foreground refresh shows the next question while the old rece
   assert.equal(editor.value, "未发的新回复");
   assert.equal(c.calls.filter(r => r.body).length, 1, "no automatic resubmission or answer");
   assert.equal(c.calls.some(r => r.url.startsWith("/session?")), false);
+});
+
+test("Fleet keeps same-ID conversations, drafts, receipt owners and unread state on their own computers", async () => {
+  const first = fixture(), second = fixture();
+  first.add("same").unread = true;
+  second.add("same").running = true;
+  second.add("answer").attentionReason = "等我回答";
+  const delayed = [];
+  let c, offline = false, hold = false;
+  c = client((url, body) => {
+    const a = c.calls.at(-1).auth === "Bearer first-device";
+    if (url === "/pair") return { token: "second-device" };
+    if (a && offline) throw Error("offline");
+    if (url === "/send" && a) return new Promise(resolve => delayed.push(resolve));
+    if (url.startsWith("/receipt?")) {
+      assert.equal(a, true);
+      return { pending: true };
+    }
+    if (a && hold && url === "/state") return new Promise(resolve => delayed.push(resolve));
+    return (a ? first : second).serve(url);
+  }, { local: memory([["minicode.token", "first-device"]]), initial: { sid: "same" } });
+  await settle();
+  c.type("电脑一的草稿");
+  c.location.hash = "#pair=second";
+  c.window.fire("hashchange");
+  await settle();
+  const panel = c.$("panel");
+  const show = async () => { c.$("computers").fire(); await settle(); };
+  const row = name => panel.find(n => n.className === "row computer-task" && n.textContent.startsWith("same" + name));
+  await show();
+  assert.match(panel.textContent, /待处理 · 1.*运行中 · 1.*完成 · 1/);
+  assert.match(row("电脑 1").textContent, /未读/);
+  assert.doesNotMatch(row("电脑 2").textContent, /未读/);
+  assert.equal(c.calls.filter(x => x.url.startsWith("/session?")).length, 1);
+  findButton(panel, "只看这台").fire();
+  await settle();
+  assert.ok(row("电脑 1"));
+  assert.ok(!row("电脑 2"));
+  findButton(panel, "备注").fire();
+  panel.find(n => n.tag === "input").value = "客厅";
+  findButton(panel, "保存").fire();
+  await settle();
+  assert.ok(row("客厅"));
+  findButton(panel, "查看全部").fire();
+  await settle();
+  row("电脑 2").fire();
+  await settle();
+  assert.equal(c.$("prompt").value, "");
+  c.type("电脑二的草稿");
+  c.$("back").fire();
+  await settle();
+  offline = true;
+  await show();
+  assert.match(panel.textContent, /离线/);
+  assert.ok(row("电脑 2"));
+  offline = false;
+  findButton(panel, "刷新").fire();
+  await settle();
+  row("客厅").fire();
+  await settle();
+  assert.equal(c.$("prompt").value, "电脑一的草稿");
+  assert.equal(c.calls.at(-1).auth, "Bearer first-device");
+  c.$("composer").fire("submit");
+  c.$("back").fire();
+  await settle();
+  await show();
+  row("电脑 2").fire();
+  await settle();
+  delayed.shift()({ sids: ["same"], jids: ["late"] });
+  await settle();
+  assert.equal(c.$("prompt").value, "电脑二的草稿");
+  assert.doesNotMatch(c.tab.getItem("minicode.work"), /电脑一的草稿|late/);
+  c.$("back").fire();
+  await settle();
+  hold = true;
+  await show();
+  row("电脑 2").fire();
+  delayed.shift()(first.index);
+  await settle();
+  assert.equal(c.$("sheet").open, false);
+  assert.equal(c.calls.at(-1).auth, "Bearer second-device");
+  assert.equal(c.$("prompt").value, "电脑二的草稿");
+});
+
+test("phone shows planned overlap and adjusts scopes without replacing the original split", async () => {
+  const f = modern();
+  const t = { id: hex("a"), prompt: "拆分", answer: "分工", provider: "claude", running: false,
+    teamProposal: { members: [{ provider: "codex", enabled: true }, { provider: "codex", enabled: true }],
+      writePlan: "预计重叠 · src/test", scopePlan: [
+        { writeScopes: ["./src"], dependencies: [] }, { writeScopes: ["Src//test"], dependencies: [] }] } };
+  f.turns.main.push(t);
+  const c = client((url, body) => url === "/action" ? { ok: true } : f.serve(url), { code: "test-pair" });
+  await settle();
+  await openMain(c);
+  assert.match(c.$("turns").textContent, /预计重叠/);
+  findButton(c.$("turns"), "调整范围与顺序").fire();
+  assert.match(c.$("panel").textContent, /预计重叠/);
+  fill(c, "2 · Codex", "tests");
+  assert.doesNotMatch(c.$("panel").textContent, /预计重叠/);
+  findButton(c.$("panel"), "按调整后的分工开始").fire();
+  await settle();
+  const [body] = commandCalls(c);
+  assert.equal(body.action, "startTeam");
+  assert.equal(body.scopePlan[1].writeScopes[0], "tests");
+});
+
+test("phone shows affected attempts and sends revision against the exact candidate", async () => {
+  const { c, team } = reviewPhone(() => ({ ok: true }));
+  const peer = team.members[1];
+  Object.assign(peer, { planStage: 2, executionHost: "示例主机", changedFiles: ["test.txt"], affectedBy: ["前序 A"],
+    canRevise: true, revisionTargets: ["codex"], revisionCheckID: "check-b", attempt: 2, revisionNotes: ["修正示例行"] });
+  await settle();
+  await openMain(c);
+  const panel = openTeamProgress(c);
+  assert.match(panel.textContent, /阶段 2.*第 2 次.*示例主机.*受影响.*前序 A.*test\.txt/);
+  findButton(panel, "仅重测").fire();
+  await settle();
+  assert.deepEqual(commandCalls(c)[0], { id: peer.id, action: "retestDelivery", checkID: "check-b" });
+  const note = panel.find(n => n.type === "checkbox");
+  note.checked = true;
+  note.fire("change");
+  fill(c, "需要修正的问题", "修复指定版本");
+  findButton(panel, "发送续改").fire();
+  await settle();
+  const body = commandCalls(c)[1];
+  assert.deepEqual(body, { id: peer.id, action: "reviseDelivery", requestID: body.requestID,
+    checkID: "check-b", handoff: "", text: "修复指定版本", notes: ["修正示例行"] });
+});
+
+test("Fleet routes the selected Codex account with its own same-ID draft after a round trip", async () => {
+  const f = modern();
+  Object.assign(f.index.sessions[0], { provider: "codex", model: "selected", codexAccount: "default" });
+  Object.assign(f.index.providers[1], { defaultAccount: "default",
+    accounts: [{ id: "default", title: "主账号" }, { id: "work", title: "工作" }] });
+  const c = client((url, body) => {
+    if (url === "/pair" && body.code === "extra") return { token: "extra-host" };
+    if (url === "/send") return { sids: ["main"] };
+    return f.serve(url);
+  }, { code: "first" });
+  await settle();
+  await openMain(c);
+  c.$("settings").fire();
+  phoneSetting(c.$, "账号", "work");
+  c.$("close").fire();
+  c.type("主机一选择工作账号");
+  c.location.hash = "#pair=extra";
+  c.window.fire("hashchange");
+  await settle();
+  await openMain(c);
+  c.$("settings").fire();
+  assert.equal(phoneSetting(c.$, "账号").value, "default");
+  c.$("close").fire();
+  c.type("主机二选择主账号");
+  c.$("composer").fire("submit");
+  await settle();
+  c.$("back").fire();
+  await settle();
+  c.$("computers").fire();
+  await settle();
+  c.$("panel").find(node => node.className === "row computer-task" && node.textContent.includes("电脑 1")).fire();
+  await settle();
+  assert.equal(c.$("prompt").value, "主机一选择工作账号");
+  c.$("settings").fire();
+  assert.equal(phoneSetting(c.$, "账号").value, "work");
+  c.$("close").fire();
+  c.$("composer").fire("submit");
+  await settle();
+  assert.deepEqual(c.calls.filter(x => x.url === "/send").map(x => [x.auth, x.body.targets[0].codexAccount]), [
+    ["Bearer extra-host", "default"], ["Bearer test-device", "work"]
+  ]);
+});
+
+test("Fleet Android packaged bridge lists peer tasks with native opaque keys and switches through the vault", async () => {
+  const f = modern(), selected = [], renamed = [];
+  const c = client(url => url.startsWith("/computer/") ? f.index : f.serve(url), {
+    android: context => {
+      const source = androidHomeScript(context, {});
+      Object.assign(context.window.LinyPhone, {
+        computers: () => JSON.stringify([{ id: "first", active: true }, { id: "second", alias: "桌面乙" }]),
+        selectComputer: (key, sid) => { selected.push([key, sid]); return true; },
+        renameComputer: (key, alias) => { renamed.push([key, alias]); return true; }
+      });
+      return source;
+    }
+  });
+  await settle();
+  c.$("computers").fire();
+  await settle();
+  const panel = c.$("panel");
+  assert.match(panel.textContent, /桌面乙/);
+  assert.ok(c.calls.some(x => x.url === "/computer/second"));
+  assert.ok(c.calls.every(x => !x.auth && !x.url.startsWith("/session")));
+  findButton(panel, "备注").fire();
+  panel.find(n => n.tag === "input").value = "桌面甲";
+  findButton(panel, "保存").fire();
+  await settle();
+  panel.find(node => node.className === "row computer-task" && node.textContent.includes("桌面乙")).fire();
+  assert.deepEqual(renamed, [["first", "桌面甲"]]);
+  assert.deepEqual(selected, [["second", "main"]]);
+  assert.equal(c.local.getItem("minicode.computers"), null);
+});
+
+test("Fleet keeps answer drafts under their pairing after one computer revokes access", async () => {
+  const f = fixture();
+  addQuestion(f);
+  const c = client((url, body) => {
+    if (url === "/pair" && body.code === "extra") return { token: "extra-host" };
+    if (url === "/revoke" || url === "/answer") return { ok: true };
+    return f.serve(url);
+  }, { code: "first" });
+  await settle();
+  const { $ } = c;
+  findButton($("questions"), "写答复").fire();
+  writeAnswer(c, "只答第一台");
+  $("close").fire();
+  c.location.hash = "#pair=extra";
+  c.window.fire("hashchange");
+  await settle();
+  findButton($("questions"), "写答复").fire();
+  assert.equal($("panel").find(n => n.tag === "textarea").value, "");
+  writeAnswer(c, "只答第二台");
+  $("close").fire();
+  $("connection").fire();
+  await findButton($("panel"), "断开本机配对").fire();
+  assert.equal(c.local.getItem("minicode.token"), null);
+  assert.doesNotMatch(c.local.getItem("minicode.computers"), /extra-host/);
+  assert.equal($("otherComputers").hidden, false);
+  $("otherComputers").fire();
+  await settle();
+  $("panel").find(n => n.className === "row" && n.textContent.includes("电脑 1")).fire();
+  await settle();
+  findButton($("questions"), "继续答复").fire();
+  assert.equal($("panel").find(n => n.tag === "textarea").value, "只答第一台");
+  findButton($("panel"), "发送答复").fire();
+  await settle();
+  const calls = c.calls.filter(r => r.url === "/answer");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].auth, "Bearer test-device");
+  assert.equal(calls[0].body.answer, "只答第一台");
 });

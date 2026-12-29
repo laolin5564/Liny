@@ -362,6 +362,8 @@ enum PendingDispatch: LocalizedError {
             // as definitive, dropping retries. A separate notice retains their outbox.
             return (503, ["message": pending.localizedDescription, "retryable": true])
         }
+        // These errors are authored for the picker. Never expose underlying file paths.
+        if let issue = error as? PromptCatalog.Issue { return (400, ["error": issue.localizedDescription]) }
         return (400, ["error": (error as? DispatchFailure)?.localizedDescription ?? fallback])
     }
 
@@ -468,6 +470,18 @@ enum PendingDispatch: LocalizedError {
     }
 }
 
+/// Both clients resolve the same project, personal resources and built-in defaults.
+@MainActor enum HostPromptCatalog {
+    private static let home = ProcessInfo.processInfo.environment["MINICODE_HOME"]?.isEmpty == false
+        ? Identity.root : FileManager.default.homeDirectoryForCurrentUser
+    private static let bundled = Bundle.main.url(forResource: "PromptDefaults", withExtension: nil)
+
+    static func catalog(project: URL?) -> PromptCatalog {
+        PromptCatalog(project: project?.path == Identity.chat.path ? nil : project, home: home,
+                      quickActions: Identity.root.appendingPathComponent("QuickActions.json"), bundled: bundled)
+    }
+}
+
 private func phoneValue<Value: Encodable>(_ value: Value?) -> Any? {
     guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
     return try? JSONSerialization.jsonObject(with: data)
@@ -542,6 +556,8 @@ extension CandidateCheck {
             "output": String(output.suffix(2800)), "started": started, "ended": ended,
         ]
         if let exitCode { row["exitCode"] = exitCode }
+        row["workflowID"] = workflowID
+        row["workflowName"] = workflowName
         return row
     }
 }
@@ -645,6 +661,20 @@ fileprivate struct PhoneHistoryIndex {
         return item.phoneValue
     }
 
+    /// A new Mac branch may receive its first message from the phone. Carry only
+    /// the registered anchor, never the rest of the Mac draft or an ordinary citation.
+    private func phoneBranchAnchor(_ session: Conversation) -> SessionReference? {
+        guard turns[session.id]?.isEmpty != false,
+              let refs = session.draft.sessionRefs, !refs.isEmpty,
+              !library.pending.contains(where: { $0.sid == session.id }) else { return nil }
+        return refs.first { ref in
+            guard ref.source == .session, let jid = ref.jid, ref.sid != session.id,
+                  let parent = conversation(ref.sid), parent.pid == session.pid,
+                  parent.branchSessionIDs?[jid]?.contains(session.id) == true else { return false }
+            return true
+        }
+    }
+
     private func phoneSession(
         _ s: Conversation, pid: String, slots: PhoneHistoryIndex.Slots, requests: [Submission]
     ) -> [String: Any] {
@@ -681,7 +711,9 @@ fileprivate struct PhoneHistoryIndex {
         var result = phoneTarget(selected)
         result["id"] = s.id
         result["pid"] = pid
-        result["title"] = s.title
+        if items.isEmpty, s.label.isEmpty, let anchor = phoneBranchAnchor(s) {
+            result["title"] = "分支 · " + (conversation(anchor.sid)?.title ?? anchor.title)
+        } else { result["title"] = s.title }
         result["updated"] = s.updated
         result["status"] = status
         result["activeID"] = activeID ?? ""
@@ -705,7 +737,10 @@ fileprivate struct PhoneHistoryIndex {
             "provider": o.agent, "botID": o.botID ?? "", "model": o.model, "effort": o.effort, "mode": o.mode.rawValue,
             "auto": o.auto,
         ]
-        if o.agent == "codex" { target["codexFast"] = o.codexFast ?? false }
+        if o.agent == "codex" {
+            target["codexFast"] = o.codexFast ?? false
+            if o.accountID != nil || activeProfiles.count > 1 { target["codexAccount"] = o.accountID ?? "default" }
+        }
         return target
     }
     // The phone chooses a versioned preset. Keep roles, Bot memory and provider
@@ -825,12 +860,18 @@ fileprivate struct PhoneHistoryIndex {
                 "host": agent.host == "本机" ? "Mac" : agent.host,
                 "version": version, "models": models, "defaultModel": agent.defaultModel ?? "",
             ]
-                if agent.id == "codex" { row["supportsCodexFast"] = true }
+                if agent.id == "codex" {
+                    row["supportsCodexFast"] = true
+                    if activeProfiles.count > 1 {
+                        row["accounts"] = activeProfiles.map { ["id": $0.id, "title": $0.title] }
+                        row["defaultAccount"] = library.defaultCodexAccount ?? "default"
+                    }
+                }
                 return row
         }
         return [
             "projects": projects, "sessions": sessions, "providers": providers, "bots": roster,
-            "providersTag": tag, "providersUnchanged": knownProviders == tag,
+            "providersTag": tag, "providersUnchanged": knownProviders == tag, "promptTemplates": true,
             "imageSend": true, "imageMaxBytes": PhoneImages.maxBytes, "receiptLookup": true,
             "teamPresets": phoneTeams().map(\.item), "orchestration": true, "liny2": true,
             "questions": cards.map(phoneQuestion),
@@ -864,7 +905,10 @@ fileprivate struct PhoneHistoryIndex {
                 "mode": t.mode.rawValue, "botID": t.botID ?? "",
             ]
             if !(t.botID ?? "").isEmpty { target["auto"] = t.auto }
-            else if t.agent == "codex" { target["codexFast"] = t.codexFast ?? false }
+            else if t.agent == "codex" {
+                target["codexFast"] = t.codexFast ?? false
+                if let id = t.codexAccount { target["codexAccount"] = id }
+            }
             data["reviewTarget"] = target
         }
         // Only the engine's settled batch journal knows which paths were written.
@@ -886,8 +930,14 @@ fileprivate struct PhoneHistoryIndex {
         data["interrupted"] = t.interrupted
         data["teamwork"] = t.teamwork
         if let proposal = t.actionableProposal {
-            // The wording is already in the answer. The phone only needs to know whom it would start.
             data["teamProposal"] = [
+                "writePlan": proposal.isPool ? "" : proposal.writePlan(repository: t.project, readOnly: t.mode == .ask),
+                "scopePlan": proposal.members.map { member -> [String: Any] in
+                    let ids = Set(member.dependencies ?? [])
+                    return ["writeScopes": member.writeScopes ?? [],
+                            "readOnly": member.readOnly || t.mode == .ask,
+                            "dependencies": proposal.members.indices.filter { ids.contains(proposal.members[$0].id) }]
+                },
                 "members": proposal.members.map { ["provider": $0.provider, "enabled": isEnabled($0.provider)] as [String: Any] }
             ]
         }
@@ -978,6 +1028,15 @@ fileprivate struct PhoneHistoryIndex {
             throw DispatchFailure("此模型不在当前列表里，请重新选择。")
         }
         var o = Options(mode: mode, model: model, effort: target["effort"] as? String ?? "", auto: auto, provider: key)
+        if key == "codex" {
+            if let value = target["codexAccount"] {
+                guard let id = value as? String, activeProfiles.contains(where: { $0.id == id })
+                else { throw DispatchFailure("账号已停用，请刷新后重新选择。") }
+                o.codexAccount = id == "default" ? nil : id
+            } else {
+                o.codexAccount = continuing == nil ? library.defaultCodexAccount : continuing?.codexAccount
+            }
+        }
         if key == "codex", let value = target["codexFast"] {
             guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
                 throw DispatchFailure("请重新选择 ChatGPT 的响应速度。")
@@ -1105,12 +1164,13 @@ fileprivate struct PhoneHistoryIndex {
             verificationCommand = match.team.verificationCommand
         } else {
             let continuing = sid.flatMap { id -> Options? in
-                guard !phoneGroup(id, requests: library.pending).isEmpty else { return nil }
                 return library.sessions.first { $0.id == id }?.options
             }
             let auto = body["auto"] as? Bool ?? library.defaults.auto
             func recipient(_ row: [String: Any]) throws -> Recipient {
-                var member = try phoneRecipient(row, auto: auto, continuing: continuing)
+                let usesBot = !(row["botID"] as? String ?? "").isEmpty
+                let useSession = !usesBot || sid.map { !phoneGroup($0, requests: library.pending).isEmpty } == true
+                var member = try phoneRecipient(row, auto: auto, continuing: useSession ? continuing : nil)
                 if let raw = row["assignment"] {
                     guard let text = raw as? String else { throw invalid }
                     member.assignment = text.trimmed
@@ -1150,12 +1210,29 @@ fileprivate struct PhoneHistoryIndex {
             }
             members = try targets.map(recipient)
         }
+        if let sid, let session = conversation(sid), let anchor = phoneBranchAnchor(session) {
+            if !ready && !phone.hasReplayedHistory { throw PendingDispatch.restoring }
+            draft.sessionRefs = ([anchor] + (draft.sessionRefs ?? [])).uniqueSources
+        }
         let result = try dispatch(
             content: draft, pid: pid, sid: sid, recipients: members, requestID: recordKey, flow: flow,
             verificationCommand: verificationCommand, phone: true, collaborators: collaborators, steerTo: steerTo,
             imageSignature: signature)
         accepted = true
         return ["sids": result.sids, "jids": result.jids]
+    }
+
+    private func phoneCatalog(pid: String, sid: String) throws -> PromptCatalog {
+        if !sid.isEmpty {
+            guard let s = conversation(sid), !s.archived, phoneProjectID(s.pid) == pid else {
+                throw DispatchFailure("对话已变更，请重新选择。")
+            }
+        }
+        if pid == "scratch" { return HostPromptCatalog.catalog(project: nil) }
+        guard let p = project(pid), !p.hidden, p.path != Identity.chat.path else {
+            throw DispatchFailure("项目已变更，请重新选择。")
+        }
+        return HostPromptCatalog.catalog(project: p.url)
     }
 
     func mobile(
@@ -1181,13 +1258,36 @@ fileprivate struct PhoneHistoryIndex {
         if !ready && !phone.hasReplayedHistory {
             switch (method, parts.path) {
             case ("GET", "/state"), ("GET", "/session"), ("GET", "/sources"), ("GET", "/diff"),
-                ("POST", "/action"):
+                ("POST", "/action"), ("POST", "/prompts"), ("POST", "/prompt"):
                 throw PendingDispatch.restoring
             default: break
             }
         }
         switch (method, parts.path) {
         case ("GET", "/state"): return phoneStatus(knownProviders: query("knownProviders"))
+        case ("POST", "/prompts"), ("POST", "/prompt"):
+            guard let pid = body["pid"] as? String, let sid = (body["sid"] ?? "") as? String else {
+                throw DispatchFailure("请重新选择项目和对话。")
+            }
+            let catalog = try phoneCatalog(pid: pid, sid: sid)
+            let reply: [String: Any]
+            if parts.path == "/prompts" {
+                let items = await Task.detached { catalog.phoneItems(pid: pid) }.value
+                reply = ["items": items]
+            } else {
+                guard let id = body["id"] as? String, let version = body["version"] as? String,
+                      let args = (body["args"] ?? "") as? String else {
+                    throw DispatchFailure("请重新选择模板或技能。")
+                }
+                let text = try await Task.detached {
+                    try catalog.phoneExpansion(pid: pid, id: id, version: version, arguments: args)
+                }.value
+                reply = ["text": text]
+            }
+            guard isCurrent(), !closing, try phoneCatalog(pid: pid, sid: sid) == catalog else {
+                throw DispatchFailure("连接或项目已更改，请重新选择。")
+            }
+            return reply
         case ("GET", "/receipt"):
             // This route must never schedule work or mark the conversation as read.
             // A missing record can also mean the original send is still in flight.
@@ -1316,6 +1416,30 @@ fileprivate struct PhoneHistoryIndex {
             let op = body["action"] as? String ?? ""
             let stale = DispatchFailure("任务状态已更新，请刷新后重试。")
             guard localOps[t.id] == nil else { throw stale }
+            if op == "retestDelivery" {
+                guard ready else { throw PendingDispatch.restoring }
+                guard t.canReviseDelivery, let check = t.verifications?.last,
+                      check.id == body["checkID"] as? String,
+                      let selection = groupSelection(t.groupID ?? "", in: t.sid),
+                      groupMembers(selection).contains(where: { $0.id == t.id }),
+                      let request = t.verifyRequest(command: check.command, repeating: check) else { throw stale }
+                // Only rerun the previously selected script. The phone supplies its ID.
+                sendCheckRequests([request])
+                return ["ok": true]
+            }
+            if op == "reviseDelivery" {
+                guard let request = body["requestID"] as? String, isJobID(request),
+                      let text = body["text"] as? String else { throw stale }
+                let receipt = "revise/" + device + "/" + request
+                let selected = Set(body["notes"] as? [String] ?? [])
+                let notes = library.reviewNotes[t.id].filter { selected.contains($0.revisionLabel) }
+                guard selected.count == notes.count || library.mobileReceipts?[receipt] != nil else {
+                    throw DispatchFailure("所选批注已更改，请刷新后重新选择。")
+                }
+                let result = try reviseDelivery(t, feedback: text, handoff: body["handoff"] as? String ?? "",
+                                                checkID: body["checkID"] as? String, notes: notes, receipt: receipt)
+                return ["ok": true, "jid": result, "requestID": request]
+            }
             if op == "retryTeam" {
                 try phoneRetryTeam(t)
                 return ["ok": true]
@@ -1347,7 +1471,7 @@ fileprivate struct PhoneHistoryIndex {
                         provider: options.agent, model: requestModel(options), effort: effort(for: options),
                         assignment: (item["assignment"] as? String)?.trimmed ?? "",
                         codexAccess: options.agent == "codex" ? (t.codexAccess ?? library.defaults.codexAccess) : nil,
-                        codexFast: codexSpeed(for: options), memberID: recipient.slotID,
+                        codexFast: codexSpeed(for: options), codexAccount: options.accountID, memberID: recipient.slotID,
                         followUpJID: recipient.followUpJID,
                         dependencies: recipient.dependencies, writeScopes: recipient.writeScopes)
                 }
@@ -1355,7 +1479,16 @@ fileprivate struct PhoneHistoryIndex {
             case "startTeam":
                 guard let request = body["requestID"] as? String, isJobID(request) else { throw stale }
                 // A repeated tap after the round was queued has nothing left to do.
-                if t.teamProposal?.state != "started" { try await startProposal(t) }
+                if t.teamProposal?.state != "started" {
+                    var changes: [ProposalScope]?
+                    if let value = body["scopePlan"] {
+                        let data = try JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)
+                        guard let rows = try? JSONDecoder().decode([ProposalScope].self, from: data),
+                              rows.count == t.actionableProposal?.members.count else { throw stale }
+                        changes = rows
+                    }
+                    try await startProposal(t, scopePlan: changes)
+                }
             case "promote":
                 guard isEnabled(t.agent), let target = body["steerTo"] as? String,
                     let request = t.promotion(to: phoneActiveTurn(t.sid)), request["steerTo"] == target

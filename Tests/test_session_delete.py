@@ -120,7 +120,7 @@ class SessionDeletionTests(unittest.TestCase):
         group = uid()
         source = self.send(teamFlow="relay", groupID=group)
         self.client.idle()
-        with block_call(engine.team_brief, "build_brief") as entered:
+        with block_call(engine.team_brief, "build_task_brief") as entered:
             next_job = self.send(sid=uid(), teamFlow="relay", teamInputs=[source], groupID=group)
             self.assertTrue(entered.wait(4))
             self.delete()

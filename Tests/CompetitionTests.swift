@@ -202,6 +202,9 @@ private enum CompetitionTests {
         let group = jobs[0].groupID!
         let good = candidate(jobs[0])
         var failed = candidate(jobs[1])
+        let profile = CodexProfile(title: "测试成员")
+        ws.library.codexProfiles = [profile]
+        failed.codexAccount = profile.id
         failed.verifications?[0].state = "failed"
         failed.verifications?[0].command = "separate retest"
         failed.verifications?[0].exitCode = 1
@@ -213,12 +216,35 @@ private enum CompetitionTests {
         let retry = ws.library.pending[0]
         precondition(retry.id != failed.id && retry.sid == failed.sid && retry.groupID == group)
         precondition(retry.verificationCommand == script && retry.teamFlow == .competition && retry.teamInputs == [])
-        precondition(!retry.auto && retry.attachments == failed.attachments)
+        precondition(!retry.auto && retry.attachments == failed.attachments && retry.codexAccount == profile.id)
         ws.receive(Event(kind: "turn", turn: candidate(retry)))
         ws.receive(Event(kind: "turn", turn: failed))
         let selection = ws.groupSelection(group, in: good.sid)!
         precondition(ws.groupMembers(selection).map(\.id) == [good.id, retry.id])
         precondition(ws.teamRetryLabel(failed) == nil && ws.teamAttempts(selection).count == 3)
+        var delivered = ws.groupMembers(selection)[1].turn!
+        delivered.codexAccount = profile.id
+        delivered.verifications?[0].state = "failed"
+        delivered.verifications?[0].output = "示例失败位置"
+        delivered.verifications?[0].exitCode = 1
+        ws.receive(Event(kind: "turn", turn: delivered))
+        let checkID = delivered.verifications![0].id
+        let jid = try ws.reviseDelivery(delivered, feedback: "修复 B", checkID: checkID, receipt: "try-one")
+        let again = try ws.reviseDelivery(delivered, feedback: "修复 B", checkID: checkID, receipt: "try-one")
+        precondition(jid == again && ws.library.pending.count == 1)
+        let revision = ws.library.pending[0]
+        precondition(revision.id == jid && !revision.auto && revision.revisionOf == retry.id)
+        precondition(revision.codexAccount == profile.id)
+        precondition(revision.revisionCheck == checkID && revision.prompt.contains("示例失败位置"))
+        precondition(revision.sid == failed.sid && revision.groupID == group && revision.prompt.contains("修复 B"))
+        do {
+            _ = try ws.reviseDelivery(delivered, feedback: "重复提交")
+            preconditionFailure("Stale revision was accepted")
+        } catch is DispatchFailure {}
+        ws.receive(Event(kind: "turn", turn: candidate(revision)))
+        ws.receive(Event(kind: "turn", turn: failed))
+        precondition(ws.groupMembers(selection).map(\.id) == [good.id, jid])
+
     }
 
     static func phone(_ ws: Workspace, pid: String) async throws {
@@ -255,12 +281,39 @@ private enum CompetitionTests {
             }
             ws.receive(Event(kind: "turn", turn: turn))
         }
+        let rows = ReviewLine.parse("@@ -1 +1 @@\n-旧行\n+示例行")
+        var note = ReviewNote(file: "one.txt", rows: rows, index: 2)!
+        note.message = "仅修正这一行"
+        ws.library.reviewNotes.set(note, for: jobs[1].id)
         let details = try await ws.mobile(
             method: "GET", path: "/session?id=" + jobs[0].sid + "&details=1", body: [:], device: device)
         let comparison = details["team"] as! [String: Any]
         precondition(comparison["recommendedID"] as? String == jobs[0].id)
         precondition(comparison["passed"] as? Int == 1)
-        precondition((comparison["members"] as? [[String: Any]])?.count == 2)
+        let candidates = comparison["members"] as! [[String: Any]]
+        precondition(candidates.count == 2)
+        let b = candidates[1]
+        precondition(b["canRevise"] as? Bool == true && b["revisionNotes"] as? [String] == [note.revisionLabel])
+        var retest: [String: Any] = ["action": "retestDelivery", "id": jobs[1].id, "checkID": Identity.new()]
+        do {
+            _ = try await ws.mobile(method: "POST", path: "/action", body: retest, device: device)
+            preconditionFailure("Accepted a stale test record")
+        } catch is DispatchFailure {}
+        retest["checkID"] = b["revisionCheckID"]
+        _ = try await ws.mobile(method: "POST", path: "/action", body: retest, device: device)
+        precondition(ws.library.pending.isEmpty)
+        let change: [String: Any] = [
+            "action": "reviseDelivery", "id": jobs[1].id, "requestID": Identity.new(), "text": "",
+            "notes": [note.revisionLabel], "checkID": b["revisionCheckID"] as! String,
+        ]
+        for _ in 0..<2 {
+            _ = try await ws.mobile(method: "POST", path: "/action", body: change, device: device)
+        }
+        precondition(ws.library.pending.count == 1)
+        let revision = ws.library.pending[0]
+        precondition(revision.sid == jobs[1].sid && revision.revisionOf == jobs[1].id)
+        precondition(revision.prompt.contains(note.message) && revision.prompt.contains("示例行"))
+        precondition(ws.library.reviewNotes[jobs[1].id] == [note])
         precondition(
             ws.saveTeamPreset(name: saved.name, members: saved.members, flow: .parallel, verificationCommand: script))
         precondition(ws.teamPresets.last?.verificationCommand == nil)

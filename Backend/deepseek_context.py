@@ -88,9 +88,11 @@ class History:
                     if not isinstance(content, str):
                         raise ValueError
                     message = dict(role=role, text=content)
-                    if role == "assistant":
+                    if row.get("source") == "consultation":
+                        message.update(role="assistant", provider="codex", source="consultation")
+                    elif role == "assistant":
                         message["provider"] = provider
-                    elif i and not content.startswith("Liny 已实际询问 ChatGPT"):
+                    elif i:
                         message["kind"] = "steer"
                     turn.append(message)
                 turns.append(turn)
@@ -102,6 +104,12 @@ class History:
             for number, turn in enumerate(reversed(turns), 1)
             for item in turn
         ]
+
+    def replay(self, budget):
+        """Use actual roles for short histories. A compressed transcript is reference material."""
+        if sum(len(row["text"]) for row in self.messages) <= budget:
+            return [{"role": row["role"], "content": row["text"]} for row in self.messages if row["text"]]
+        return [dict(row, role="assistant") for row in self.quote(budget)]
 
     def quote(self, budget):
         # Quoting avoids replaying previous assistant messages, for which the

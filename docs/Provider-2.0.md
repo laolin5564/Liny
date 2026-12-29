@@ -20,9 +20,19 @@
 - `ids()` 给出智能体目录顺序，`local_ids()` 提供本机工作进程可承接的标识。`names()` 和 `aliases()` 给编排及点名解析共用。别名列表中的第一项用于显示协作成员名称。
 - `catalog()` 只投影可公开的能力字段。引擎在 `ready.capabilities` 发送整个数组，桌面端由 [AgentCapabilities.swift](../Client/AgentCapabilities.swift) 读取。模型列表和账号在线状态沿用独立的 `provider` 与 `device` 事件。旧引擎未发送目录时，桌面端沿用内置目录。
 - `context_chars(provider, model)` 决定历史引用的字符预算。默认与未知智能体均使用 65,536 字符。Claude 显式选择带 `[1m]` 后缀的模型时使用 131,072 字符。这是 Liny 的历史摘取策略，与模型供应商的 token 配额分开计算。适配器可按模型全名或以 `*` 开头的后缀指定预算，按声明顺序命中第一项。
+- `reply_chars(provider, model)` 是一轮资料能够完整送达的上限，为历史预算的 1.5 倍。命令行工具会截断过长的工具结果，各平台的处理方式见[组件约定](Contracts.md)。新的命令行适配器可用 `CLIAdapter.reply_env` 指定放宽上限的环境变量，数值以字节计，按本轮资料的大小设置。
 - `probe()` 调用各自的无对话探测。Claude 使用选定执行位置的 `doctor()`，本机 CLI 使用已有登录检查，DeepSeek 查询模型。额度来源由 `quota_sources()` 给出，`read_quota()` 只调用对应适配器。
 - `run_local()` 派发本机任务，沿用工作副本、取消、原生会话、事件和临时文件生命周期。Claude 由选定位置的传输层发起。DeepSeek 和自定义 API 的密钥沿匿名管道送入该工作进程，只交给对应适配器。能力声明、协作预设和任务选项不携带密钥。
-- 项目工具和 MCP 分开声明。开发模式还需满足 `supports_mcp(provider, mode)` 和用户的服务配置。[mcp_inject.py](../Backend/mcp_inject.py) 的 `MCPProfile` 提供参数或临时项目配置、适用模式和附加参数。Codex 使用 app-server 参数，Antigravity 与 Grok 在本轮副本临时创建配置，已有配置不会被覆盖。Claude 支持本机与 SSH 套接字桥接，DeepSeek 和启用工具的自定义 API 复用本机工具会话。
+- 项目工具和 MCP 分开声明。开发模式还需满足 `supports_mcp(provider, mode)` 和用户的服务配置。[mcp_inject.py](../Backend/mcp_inject.py) 的 `MCPProfile` 提供参数或临时项目配置、适用模式和附加参数。Codex 使用 app-server 参数，Antigravity 与 Grok 在本轮副本临时创建配置，已有配置不会被覆盖。`asks_always` 表示调用 MCP 工具在任何模式下都要先授权，后台运行时必须随参数放行。Claude 支持本机与 SSH 套接字桥接，DeepSeek 和启用工具的自定义 API 复用本机工具会话。
+
+### Grok 命令行的特别之处
+
+以下行为在本机 Grok 0.2.93 上用合成模型核对过，升级后需要重新确认。
+
+- 它不执行自己的权限模式。问答和编辑模式用 `--tools` 限定能用的工具，与 Claude 的范围一致，不含终端命令和联网搜索。名称须是它的内部名称，写错一个就无法启动。
+- 遇到需要确认的操作时，它以 `Cancelled` 结束整轮，退出码仍是 0。Liny 按失败处理，说明原因，不写回文件。
+- 输出只有文字、思考和结束事件，不报告工具步骤和用量。思考内容不显示。会话编号要到结束事件才给出，与请求的编号不符时拒绝结果。
+- `--no-subagents` 在开发模式下不起作用，它仍可能启动自己的子任务。
 
 ## 新增一个离线适配器
 

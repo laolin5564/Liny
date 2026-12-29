@@ -8,11 +8,13 @@ or deletions of a source never change what the model receives.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import time
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 import changes
@@ -26,6 +28,10 @@ ITEM = 16000
 TOTAL = 60000
 RECENT_TURNS = 4
 SUMMARY = 6000
+
+CONTEXT_SOURCE = "session_ref"
+AUTHORITY = "reference"
+_ATTACHMENT_FIELDS = ("id", "kind", "name", "path", "mediaType", "mimeType")
 
 HEX = re.compile(r"[0-9a-f]{32}")
 END = {"done", "cancelled", "error"}
@@ -174,16 +180,18 @@ def _reply(block):
 
 
 def _guidance(block):
-    if block.get("kind") == "steer" and block.get("state") == "sent":
-        return _text(block.get("body"))
+    if (block.get("kind") == "steer" and block.get("state") == "sent"
+            and context_journal.steer_origin(block)[0] == "user"):
+        return _text(block.get("body")) or ("〔附件〕" if block.get("attachments") else "")
     return ""
 
 
 def _messages(row):
     result = []
     partial = "（未完成）" if row.get("phase") != "done" or row.get("interrupted") else ""
-    if prompt := _text(row.get("prompt")):
-        result.append(("用户", prompt, True))
+    role, _, prompt = context_journal.turn_prompt(row)
+    if role == "user" and (_text(prompt) or row.get("attachments")):
+        result.append(("用户", _text(prompt) or "〔附件〕", True))
     for block in _blocks(row):
         if text := _reply(block):
             result.append((_agent(row.get("provider") or "claude") + partial, text, False))
@@ -229,6 +237,12 @@ def _source(ref, turn, turns, *, ended=True):
 def _public(row, runs):
     """A detached copy for the summary, without private fields or tool steps."""
     result = {key: copy.deepcopy(row[key]) for key in PUBLIC if key in row}
+    role, source, prompt = context_journal.turn_prompt(row)
+    result["source"] = source if role == "user" else role
+    result["prompt"] = prompt if role == "user" else ""
+    goal = row.get("goal")
+    if isinstance(goal, dict) and isinstance(goal.get("round"), int):
+        result["goal"] = {"round": goal["round"]}
     result["provider"] = row.get("provider") or "claude"
     for key in ("error", "mergeError"):
         result[key] = team_brief._error(row.get(key), row, runs)
@@ -254,7 +268,12 @@ def _public(row, runs):
         result["pendingPaths"] = [
             path for rank, path, _, _ in team_brief._file_states(row) if rank <= 1
         ]
+    # A session reference does not grant access to unselected file names or paths.
     result["attachments"] = []
+    if role == "user":
+        result["attachments"] = [
+            {"kind": a["kind"]} for a in context_journal._attachments(row.get("attachments"))
+        ]
     return result
 
 
@@ -555,14 +574,171 @@ def capture(items, turn, turns, runs) -> list[dict]:
     return result
 
 
-def context(turn) -> str:
-    """Quote the frozen excerpts. Never reads a source conversation again."""
+def _attachments(items) -> list[dict]:
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind, name = item.get("kind"), item.get("name")
+        if (
+            not isinstance(kind, str) or not kind.strip()
+            or not isinstance(name, str) or not name.strip()
+        ):
+            continue
+        row = {"kind": kind, "name": name}
+        for field in _ATTACHMENT_FIELDS:
+            if field in ("kind", "name"):
+                continue
+            value = item.get(field)
+            if isinstance(value, str) and value:
+                row[field] = value
+        result.append(row)
+    return result
+
+
+def _origin(ref: dict) -> dict:
+    origin = {}
+    for key in ("sid", "jid", "itemID", "path"):
+        value = ref.get(key)
+        if isinstance(value, str) and value:
+            origin[key] = _line(value, 400)
+    return origin
+
+
+def _normalize_frozen(ref) -> dict | None:
+    if not isinstance(ref, dict):
+        return None
+    excerpt = ref.get("excerpt")
+    if not isinstance(excerpt, str) or not excerpt.strip():
+        return None
+    raw_kind = ref.get("kind")
+    kind = raw_kind if isinstance(raw_kind, str) and raw_kind in KINDS else "reference"
+    label = KINDS.get(kind, "引用")
+    title = _line(ref.get("title"), 120) if isinstance(ref.get("title"), str) else ""
+    row = {
+        "kind": kind,
+        "kindLabel": label,
+        "title": title,
+        "origin": _origin(ref),
+        "excerpt": excerpt,
+    }
+    attachments = _attachments(ref.get("attachments"))
+    if attachments:
+        row["attachments"] = attachments
+    return row
+
+
+def _fingerprint_row(row: dict) -> str:
+    identity = {
+        "kind": row["kind"],
+        "origin": row["origin"],
+        "excerpt": row["excerpt"],
+    }
+    if "attachments" in row:
+        identity["attachments"] = row["attachments"]
+    payload = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+    return f"{CONTEXT_SOURCE}:{digest}"
+
+
+def fingerprint(ref) -> str:
+    """Stable deduplication key for a frozen sessionRef or an emitted context fragment."""
+    if isinstance(ref, dict) and "source" in ref:
+        if ref.get("source") != CONTEXT_SOURCE or not isinstance(ref.get("data"), dict):
+            return ""
+        data = ref["data"]
+        existing = data.get("fingerprint")
+        if isinstance(existing, str) and existing.startswith(CONTEXT_SOURCE + ":"):
+            return existing
+        origin = data.get("origin") if isinstance(data.get("origin"), dict) else {}
+        normalized = _normalize_frozen({
+            "kind": ref.get("kind"),
+            "title": data.get("title", ""),
+            "excerpt": data.get("excerpt", ""),
+            "sid": origin.get("sid"),
+            "jid": origin.get("jid"),
+            "itemID": origin.get("itemID"),
+            "path": origin.get("path"),
+            "attachments": data.get("attachments"),
+        })
+    else:
+        normalized = _normalize_frozen(ref)
+    return _fingerprint_row(normalized) if normalized is not None else ""
+
+
+def _seen_keys(seen: Iterable | None) -> set[str]:
+    if not seen:
+        return set()
+    keys = set()
+    for entry in seen:
+        if isinstance(entry, str) and entry:
+            keys.add(entry)
+        elif isinstance(entry, dict):
+            key = fingerprint(entry)
+            if key:
+                keys.add(key)
+    return keys
+
+
+def _iter_refs(turn, seen=None):
+    if not isinstance(turn, dict):
+        return []
     refs = turn.get("sessionRefs")
-    refs = [
-        ref
-        for ref in (refs if isinstance(refs, list) else [])
-        if isinstance(ref, dict) and _text(ref.get("excerpt"))
-    ]
+    if not isinstance(refs, list) or not refs:
+        return []
+    known = _seen_keys(seen)
+    record_into = seen if isinstance(seen, set) else None
+    result = []
+    for raw in refs:
+        row = _normalize_frozen(raw)
+        if row is None:
+            continue
+        fp = _fingerprint_row(row)
+        if fp in known:
+            continue
+        known.add(fp)
+        if record_into is not None:
+            record_into.add(fp)
+        result.append((row, fp))
+    return result
+
+
+def context_items(turn, *, seen=None) -> list[dict]:
+    """Return structured non-instruction context fragments for frozen sessionRefs."""
+    turn_sid = (
+        turn.get("sid")
+        if isinstance(turn, dict) and isinstance(turn.get("sid"), str)
+        else ""
+    )
+    items = []
+    for row, fp in _iter_refs(turn, seen):
+        data = {
+            "kindLabel": row["kindLabel"],
+            "title": row["title"],
+            "origin": dict(row["origin"]),
+            "excerpt": row["excerpt"],
+            "frozen": True,
+            "authority": AUTHORITY,
+            "instruction": False,
+            "fingerprint": fp,
+        }
+        if turn_sid and "sid" in row["origin"]:
+            data["crossSession"] = row["origin"]["sid"] != turn_sid
+        if "attachments" in row:
+            data["attachments"] = [dict(a) for a in row["attachments"]]
+        items.append({
+            "source": CONTEXT_SOURCE,
+            "kind": row["kind"],
+            "data": data,
+        })
+    return items
+
+
+def context(turn, *, seen=None) -> str:
+    """Quote the frozen excerpts. Never reads a source conversation again."""
+    refs = _iter_refs(turn, seen)
     if not refs:
         return ""
     chunks = [
@@ -571,19 +747,17 @@ def context(turn) -> str:
         "来源可能属于其他项目，请以本轮消息和当前文件为准。"
         "工具步骤和附件不包含在内，标明省略的部分请勿推测。"
     ]
-    for number, ref in enumerate(refs, 1):
-        kind = ref.get("kind")
-        label = KINDS.get(kind, "引用") if isinstance(kind, str) else "引用"
-        lines = [f"引用 {number}：{label}《{_line(ref.get('title'), 120)}》"]
+    for number, (row, _) in enumerate(refs, 1):
+        lines = [f"引用 {number}：{row['kindLabel']}《{row['title']}》"]
         origin = [
-            f"{name} {_line(ref[key], 400)}"
+            f"{name} {row['origin'][key]}"
             for key, name in (
                 ("sid", "会话"), ("jid", "轮次"), ("itemID", "条目"), ("path", "文件"),
             )
-            if ref.get(key)
+            if row["origin"].get(key)
         ]
         if origin:
             lines.append("来源：" + "，".join(origin))
-        lines += ["> " + line for line in ref["excerpt"].splitlines()]
+        lines += ["> " + line for line in row["excerpt"].splitlines()]
         chunks.append("\n".join(lines))
     return "\n\n".join(chunks) + "\n\n以上为会话引用。下面是本轮消息。\n\n"

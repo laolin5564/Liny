@@ -168,7 +168,7 @@ class ProviderPluginTests(unittest.TestCase):
             set(ready[0]["capabilities"][0]),
             {
                 "id", "title", "short", "transport", "images", "modes", "efforts",
-                "tools", "mcp", "resume", "steering", "usage", "quota",
+                "tools", "mcp", "resume", "steering", "usage", "capabilities", "quota",
                 "defaultOff", "contextChars",
             },
         )
@@ -286,6 +286,197 @@ class ProviderPluginTests(unittest.TestCase):
             quota.read("deepseek", transport, "synthetic-key")
             balance.assert_called_once_with("synthetic-key")
         self.assertNotIn("synthetic-key", json.dumps(providers.catalog()))
+
+    def capability_plugin(self, pid="caps_plugin", **options):
+        defaults = dict(
+            id=pid,
+            title="能力样本",
+            short="能力",
+            transport="cli",
+            probe=plugins.cli_probe,
+            run=plugins.cli_run,
+            modes=("ask", "agent"),
+            efforts=("low",),
+        )
+        defaults.update(options)
+        return providers.Provider(**defaults)
+
+    def test_capability_declarations_cover_each_axis_for_builtins(self):
+        rows = {row["id"]: row for row in json.loads(json.dumps(providers.catalog()))}
+        expected = {
+            "claude": ("system", "queue", "mcp", "structured", "images"),
+            "codex": ("developer", "native", "mcp", "structured", "images"),
+            "agy": ("system", "queue", "mcp", "structured", "images"),
+            "grok": ("system", "queue", "mcp", "structured", "none"),
+            "deepseek": ("system", "queue", "native", "structured", "images"),
+        }
+        for pid, axes in expected.items():
+            cap = rows[pid]["capabilities"]
+            self.assertEqual(cap["version"], providers.CAPABILITIES_VERSION)
+            self.assertIs(cap["declared"], True)
+            self.assertEqual(
+                (
+                    cap["instructions"],
+                    cap["ask"],
+                    cap["internal_tools"],
+                    cap["task_channel"],
+                    cap["attachments"],
+                ),
+                axes,
+            )
+            self.assertIs(cap["resume"], True)
+            self.assertIs(cap["steering"], True)
+            self.assertEqual(cap["degraded"], {})
+            self.assertEqual(providers.capabilities(pid), cap)
+            for field in providers.CAPABILITY_FIELDS:
+                self.assertIn(field, cap)
+        self.assertTrue(providers.supports_capability("codex", "ask", value="native"))
+        self.assertEqual(providers.capability_reason("codex", "ask", value="native"), "")
+        self.assertFalse(providers.supports_capability("claude", "ask", value="native"))
+        self.assertIn("queue", providers.capability_reason("claude", "ask", value="native"))
+        self.assertFalse(providers.supports_capability("grok", "attachments"))
+        self.assertFalse(providers.supports_capability("codex", "telepathy"))
+        self.assertIn("未知能力", providers.capability_reason("codex", "telepathy"))
+        self.assertIn("未知智能体", providers.capability_reason("missing", "ask"))
+
+    def test_legacy_plugin_without_capabilities_degrades_with_reasons(self):
+        providers.register(ECHO_PLUGIN)
+        cap = providers.capabilities(ECHO_PLUGIN.id)
+        self.assertEqual(cap["version"], providers.CAPABILITIES_VERSION)
+        self.assertIs(cap["declared"], False)
+        self.assertEqual(cap["instructions"], "none")
+        self.assertEqual(cap["ask"], "queue")
+        self.assertEqual(cap["internal_tools"], "mcp")
+        self.assertEqual(cap["task_channel"], "text")
+        self.assertEqual(cap["attachments"], "none")
+        self.assertIs(cap["resume"], False)
+        self.assertIs(cap["steering"], False)
+        self.assertIn("legacy", cap["degraded"])
+        self.assertIn("原生提问", cap["degraded"]["ask"])
+        self.assertIn("结构化任务通道", cap["degraded"]["task_channel"])
+        self.assertEqual(
+            providers.capability_reason(ECHO_PLUGIN.id, "instructions"),
+            cap["degraded"]["instructions"],
+        )
+        self.assertTrue(providers.supports_capability(ECHO_PLUGIN.id, "ask", value="queue"))
+        self.assertFalse(providers.supports_capability(ECHO_PLUGIN.id, "ask", value="native"))
+        self.assertIn(
+            "原生提问", providers.capability_reason(ECHO_PLUGIN.id, "ask", value="native")
+        )
+        self.assertTrue(providers.supports_mcp(ECHO_PLUGIN.id, "agent"))
+
+    def test_partial_capabilities_fill_missing_fields_with_reasons(self):
+        partial = self.capability_plugin(
+            pid="partial_caps",
+            tools=True,
+            mcp=True,
+            capabilities={"ask": "native"},
+        )
+        providers.register(partial)
+        cap = providers.capabilities("partial_caps")
+        self.assertIs(cap["declared"], True)
+        self.assertEqual(cap["version"], 1)
+        self.assertEqual(cap["ask"], "native")
+        self.assertEqual(cap["internal_tools"], "mcp")
+        self.assertEqual(cap["task_channel"], "text")
+        self.assertIn("缺少 version", cap["degraded"]["version"])
+        self.assertIn("缺少能力字段 instructions", cap["degraded"]["instructions"])
+        self.assertIn("缺少能力字段 steering", cap["degraded"]["steering"])
+        self.assertNotIn("ask", cap["degraded"])
+        self.assertTrue(providers.supports_capability("partial_caps", "ask", value="native"))
+        self.assertEqual(providers.capability_reason("partial_caps", "ask", value="native"), "")
+
+    def test_unknown_versions_and_capability_names_report_explicit_reasons(self):
+        future = self.capability_plugin(
+            pid="future_caps",
+            tools=True,
+            mcp=True,
+            capabilities={"version": 2, "instructions": "developer", "ask": "native"},
+        )
+        providers.register(future)
+        cap = providers.capabilities("future_caps")
+        self.assertIs(cap["declared"], False)
+        self.assertEqual(cap["instructions"], "none")
+        self.assertEqual(cap["ask"], "queue")
+        self.assertIn("版本 2 不受支持", cap["degraded"]["version"])
+        self.assertFalse(providers.supports_capability("future_caps", "ask", value="native"))
+        self.assertIn(
+            "版本 2 不受支持",
+            providers.capability_reason("future_caps", "ask", value="native"),
+        )
+        weird = self.capability_plugin(
+            pid="weird_caps",
+            tools=True,
+            mcp=True,
+            capabilities={
+                "version": 1,
+                "instructions": "developer",
+                "ask": "telepathy",
+                "telepathy": True,
+            },
+        )
+        providers.register(weird)
+        cap = providers.capabilities("weird_caps")
+        self.assertEqual(cap["instructions"], "developer")
+        self.assertEqual(cap["ask"], "queue")
+        self.assertIn("未知能力 telepathy", cap["degraded"]["telepathy"])
+        self.assertIn("无法识别", cap["degraded"]["ask"])
+        self.assertIn("未知能力", providers.capability_reason("weird_caps", "telepathy"))
+
+    def test_capability_combinations_drive_legacy_entry_points(self):
+        combined = self.capability_plugin(
+            pid="combo_caps",
+            capabilities={
+                "version": 1,
+                "instructions": "developer",
+                "ask": "queue",
+                "internal_tools": "mcp",
+                "task_channel": "structured",
+                "attachments": "files",
+                "resume": True,
+                "steering": False,
+            },
+        )
+        providers.register(combined)
+        adapter = providers.get("combo_caps")
+        self.assertTrue(adapter.tools)
+        self.assertTrue(adapter.mcp)
+        self.assertTrue(adapter.resume)
+        self.assertFalse(adapter.steering)
+        self.assertFalse(adapter.images)
+        row = providers.catalog()[-1]
+        self.assertEqual(row["capabilities"]["attachments"], "files")
+        self.assertIs(row["capabilities"]["steering"], False)
+        self.assertEqual(row["capabilities"]["degraded"], {})
+        self.assertTrue(providers.supports_capability("combo_caps", "task_channel", value="structured"))
+        self.assertFalse(providers.supports_capability("combo_caps", "attachments", value="images"))
+        self.assertIn(
+            "files",
+            providers.capability_reason("combo_caps", "attachments", value="images"),
+        )
+
+    def test_capability_degradation_never_echoes_sensitive_configuration(self):
+        secret = "synthetic-secret-value"
+        leaky = self.capability_plugin(
+            pid="secret_caps",
+            capabilities={
+                "version": 1,
+                "ask": secret,
+                "apiKey": secret,
+                "sk-" + secret: True,
+            },
+        )
+        versioned = self.capability_plugin(pid="secret_version", capabilities={"version": secret})
+        providers.register(leaky)
+        providers.register(versioned)
+        payload = json.dumps(providers.catalog())
+        self.assertNotIn(secret, payload)
+        cap = providers.capabilities("secret_caps")
+        self.assertIn("无法识别", cap["degraded"]["ask"])
+        self.assertIn("未知能力", cap["degraded"]["apiKey"])
+        self.assertIn("未知能力", cap["degraded"]["未知字段"])
+        version_cap = providers.capabilities("secret_version")
+        self.assertIn("无法识别", version_cap["degraded"]["version"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
   fs.mkdirSync(profile);
   app.setPath('userData',profile);
   app.setPath('sessionData',profile);
+  if (process.platform==='darwin') app.commandLine.appendSwitch('use-mock-keychain');
+  process.env[process.platform==='win32'?'USERPROFILE':'HOME']=profile;
   app.on('will-quit',()=>{
     try { fs.rmSync(root,{recursive:true,force:true}); } catch { /* OS may still have a window open */ }
   });
@@ -20,6 +22,9 @@
   const p=path.join(root,'示例项目');
   fs.mkdirSync(p);
   fs.writeFileSync(p+'/hello.txt','Hello\n');
+  fs.mkdirSync(p+'/.liny/prompts',{recursive:true});
+  fs.writeFileSync(p+'/.liny/prompts/check.md','---\ndescription: 检查文件\n---\n检查 $1');
+  fs.writeFileSync(p+'/.liny/prompts/compare.md','对比 $1');
   dialog.showOpenDialog=async()=>({filePaths:[p],canceled:false});
   const turns=[];
   let stream;
@@ -81,6 +86,43 @@
         await condition('document.querySelector("#caption").textContent');
         await snap('start');
         await click('#choose-folder');await condition('document.querySelector("#location").textContent.includes("示例项目")');
+        const promptKey=(key,isComposing=false)=>js('document.querySelector("#prompt").dispatchEvent(new KeyboardEvent("keydown",'+
+          JSON.stringify({key,bubbles:true,cancelable:true,isComposing})+'))');
+        await js('document.querySelector("#prompt").focus()');
+        await fill('#prompt','/c "hello world"');
+        await condition('document.querySelectorAll("#prompt-options button").length===2');
+        assert(await promptKey('Tab',true));
+        assert.equal(await js('document.querySelector("#prompt").value'),'/c "hello world"');
+        assert.equal(await promptKey('ArrowDown'),false);
+        await snap('prompt-choices');
+        assert(await js('(()=>{const bounds=id=>document.getElementById(id).getBoundingClientRect();'+
+          'const menu=bounds("prompt-menu"), input=bounds("composer");'+
+          'return menu.bottom<=input.top || menu.top>=input.bottom;})()'));
+        assert.equal(await promptKey('Tab'),false);
+        await condition('document.querySelector("#prompt").value==="对比 hello world"');
+        await fill('#prompt','/check hello.txt');
+        await condition('!document.querySelector("#prompt-menu").hidden');
+        await promptKey('Escape');
+        assert(await js('document.querySelector("#prompt-menu").hidden'));
+        assert.equal(await js('document.querySelector("#prompt").value'),'/check hello.txt');
+        await fill('#prompt','/ch hello.txt');
+        await click('#prompt-options button');
+        await condition('document.querySelector("#prompt").value==="检查 hello.txt"');
+        await fill('#prompt','/');
+        await condition('document.querySelectorAll("#prompt-options button").length===5');
+        await snap('prompt-catalog');
+        await fill('#prompt','/review 手机消息重试');
+        await condition('document.querySelectorAll("#prompt-options button").length===1');
+        await promptKey('Tab');
+        await condition('document.querySelector("#prompt").value.startsWith("请审查手机消息重试")');
+        await fill('#prompt','/skill:triage 连接断开');
+        await condition('document.querySelector("#prompt-options").textContent.includes("skill:triage")');
+        await promptKey('Tab');
+        await condition('document.querySelector("#prompt").value.startsWith("技能：triage（Liny 内置）")'+
+          ' && document.querySelector("#prompt").value.endsWith("连接断开")');
+        assert.equal(turns.length,0);
+        await fill('#prompt','');
+        fs.rmSync(p+'/.liny',{recursive:true});
         await click('#settings');await snap('clients');
         await label('添加模型 API');await snap('preset');
         const modelDraft=()=>js(`(()=>{
@@ -187,8 +229,29 @@
         assert.equal(turns.at(-1).messages.filter(m=>m.role==='user').length,2);
         await fill('#mode','edit','change');
         if (await js('document.querySelector("#auto").checked')) await click('#auto');
+        await click('#workflows');await click('#workflow-new');
+        await fill('#workflow-id','greeting');
+        await fill('#workflow-name','检查问候语');
+        await fill('#workflow-description','确认候选版本已经换成中文。');
+        await fill('#workflow-trigger','afterChanges','change');
+        await fill('#workflow-command',process.platform==='win32'?'if exist hello.txt (echo verified) else exit /b 1':
+          'grep -q 你好 hello.txt && echo verified');
+        await click('#workflow-create');
+        const selection='.workflow-item[data-id="greeting"]';
+        await click(selection+' input.toggle');
+        await condition('document.querySelector(".workflow-item input.toggle:checked")');
+        await js('document.querySelector("#dialog").close()');
         await send('把问候语改成中文。');
         await condition('document.querySelector("[aria-label=合并]")');await snap('tools');
+        await click('#workflows');
+        const count=qty=>'document.querySelectorAll(".workflow-check[data-state=passed]").length==='+qty;
+        await condition(count(1));
+        assert(await js('document.querySelector(".workflow-output").textContent.includes("verified")'));
+        await click(selection+' .workflow-run');await condition(count(2));
+        await click('.workflow-rerun');await condition(count(3));
+        await snap('workflow');
+        await js('document.querySelector("#dialog").close()');
+        assert(!JSON.stringify(turns).includes('echo verified'));
         assert.equal(fs.readFileSync(p+'/hello.txt','utf8'),'Hello\n');
         await label('变更');await condition('document.querySelector(".patch").textContent.includes("你好")');await snap('diff');
         await js('document.querySelector("#subdialog").close()');

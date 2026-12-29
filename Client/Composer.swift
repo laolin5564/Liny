@@ -343,6 +343,7 @@ private struct Suggestions: View {
 
 struct Composer: View {
     @EnvironmentObject var ws: Workspace
+    @StateObject private var promptMenu = PromptMenu()
     var start: Bool
     @State private var height: CGFloat = 44
     @State private var editorFocused = false
@@ -385,7 +386,7 @@ struct Composer: View {
                     .font(.system(size: 12)).foregroundStyle(Ink.amber)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            let host = ws.info(ws.options.agent)
+            let host = ws.accountInfo(ws.options)
             if !ws.isEnabled(host.id) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(ws.disabledMessage(host.id)).fixedSize(horizontal: false, vertical: true)
@@ -416,7 +417,28 @@ struct Composer: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if draft.goalCommand != nil { GoalDraft().id(sid) }
                         if let refs = draft.sessionRefs, !refs.isEmpty {
-                            DraftReferenceStrip(references: refs) { chooseReferences(for: sid) }
+                            HStack(spacing: 0) {
+                                DraftReferenceStrip(references: refs) { chooseReferences(for: sid) }
+                                if let anchor = refs.first(where: { $0.source == .session && $0.jid != nil }) {
+                                    Button("插入近期问答") {
+                                        guard ws.library.selected == sid else { return }
+                                        guard let text = ws.draftQuotingBranch(anchor) else {
+                                            ws.tell("找不到原对话，请检查分支引用。")
+                                            return
+                                        }
+                                        let current = ws.draft.text
+                                        if text == current {
+                                            ws.tell("这段问答已在草稿中。")
+                                        } else {
+                                            promptMenu.target.insert(text, replacing: current)
+                                        }
+                                    }
+                                    .buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                                    .font(.system(size: 12)).padding(.trailing, 14)
+                                    .help("快照已附在引用中。需要直接编辑时，可将截至分支点的最近六轮问答摘录另放进正文。")
+                                    .accessibilityIdentifier("draft.branch.quote")
+                                }
+                            }
                         }
                         if hasMembers {
                             InvitedAgents()
@@ -429,6 +451,9 @@ struct Composer: View {
                                 .padding(.horizontal, 12)
                         }
                     }.padding(.top, 10)
+                }
+                if let input = PromptInvocation(draft.text) {
+                    PromptMenuView(menu: promptMenu, input: input, draft: draft.text)
                 }
                 editor(for: sid, target: target, hasTopStrip: hasTopStrip, home: home)
                 toolbar(for: sid, target: target, home: home)
@@ -483,7 +508,14 @@ struct Composer: View {
                 } else {
                     modePicker(for: sid)
                 }
-                if ws.isEnabled("codex"), ws.options.agent == "codex" { CodexPermissionMenu().id(sid) }
+                if ws.isEnabled("codex"), ws.options.agent == "codex" {
+                    if ws.options.botID == nil {
+                        CodexAccountPicker(choice: Binding(get: { ws.options.codexAccount }, set: { value in
+                            if sid == ws.library.selected { ws.options.codexAccount = value }
+                        })).id(sid)
+                    }
+                    CodexPermissionMenu().id(sid)
+                }
                 if !ws.enabledIDs.isEmpty || !ws.draftMembers.isEmpty {
                     CollaborationPicker().id(sid)
                         .contextMenu {
@@ -538,11 +570,11 @@ struct Composer: View {
             return "给 \(name) 发消息，或说「带上 \(AgentInfo.short(other)) 一起做」"
         }
         if target != nil { return "补充要求，回车引导当前任务，⌘↩ 排队…" }
-        if ws.currentRunning != nil { return "当前任务完成后发给 \(name)…" }
+        if ws.queueing { return "当前任务完成后发给 \(name)…" }
         if let previous = ws.history.last(where: { $0.phase == "done" }), previous.agent != ws.options.agent {
             return "和 \(name) 继续聊，发送时会带上之前的对话文字…"
         }
-        return "给 \(name) 发消息…"
+        return "给 \(name) 发消息，输入 / 选提示词或技能…"
     }
 
     private func editor(
@@ -562,6 +594,11 @@ struct Composer: View {
                 onFiles: { if ws.library.selected == (sid ?? home?.id) { ws.attach($0) } },
                 onQueue: target == nil ? nil : { send(for: sid) },
                 onReference: { chooseReferences(for: sid) },
+                completionTarget: promptMenu.target,
+                onCompletionKey: { key in
+                    guard ws.library.selected == sid else { return false }
+                    return promptMenu.handle(key, in: ws)
+                },
                 onFocusChange: { value in
                     if ws.library.selected == sid { editorFocused = value }
                 },
@@ -729,7 +766,7 @@ struct Composer: View {
                     .accessibilityHint(blocked ?? "立即补充给当前任务，沿用本轮设置")
             }.font(.system(size: 12.5, weight: .medium)).fixedSize().disabled(blocked != nil)
         } else {
-            let queueing = ws.currentRunning != nil
+            let queueing = ws.queueing
             let label = queueing ? "加入队列" : "发送"
             Button {
                 send(for: sid, home: home)
@@ -816,6 +853,7 @@ struct Composer: View {
                 JournalButton(journal: journal)
             }
             if project.path != Identity.chat.path {
+                ProjectWorkflowButton(project: project)
                 Button {
                     guard ws.library.selected == sid else { return }
                     if ws.draft.goalCommand == nil {
@@ -983,6 +1021,18 @@ private struct ComposerSendStyle: ButtonStyle {
 private struct RunBar: View {
     @EnvironmentObject var ws: Workspace
     let turn: Turn
+    @State private var wrapping: String?
+
+    private func wrap() {
+        let jid = turn.jid
+        wrapping = jid
+        Task { @MainActor in
+            do { try await ws.control(WorkControl(op: "crew", jid: jid, action: "wrap")) }
+            catch { ws.tell(error.localizedDescription) }
+            if wrapping == jid { wrapping = nil }
+        }
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             if turn.pendingApproval != nil {
@@ -1005,6 +1055,16 @@ private struct RunBar: View {
                 Text("\(queued) 条排队").foregroundStyle(Ink.muted).monospacedDigit().fixedSize()
             }
             Spacer(minLength: 4)
+            if turn.canWrap {
+                Button(action: wrap) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.merge")
+                        Text("先汇总已完成").fontWeight(.medium)
+                    }.foregroundStyle(Ink.accent).frame(height: 28).padding(.horizontal, 9)
+                }.buttonStyle(HoverStyle()).fixedSize().disabled(wrapping == turn.jid)
+                    .accessibilityIdentifier("wrapRound")
+                    .help("主持人现在开始整合已交付的部分。其余成员保留进度继续执行，结果在后续轮次交回。")
+            }
             if turn.canCancel {
                 let stop = turn.phase == "queued" ? "取消排队" : turn.teamwork == "members" ? "停止整轮" : "停止"
                 Button { [sid = turn.sid, jid = turn.jid] in

@@ -20,11 +20,9 @@ sub label {
     $value =~ s/[\r\n].*//s;
     $value =~ s/[\s\p{Cc}\p{Cf}]+/ /g;
     $value =~ s/ +$//;
-    # Skip generated instructions, pasted output and possible credentials.
+    # Keep sensitive values out of the session list. Authorship comes from metadata.
     return '' if $value =~ m{
-        ^(?:[<\[\{/#\x60]|You\ (?:are|must)\b|System\b|This\ session\ is\ being\ continued|
-           你是|当前目录是|附上的文本文件|项目中的文件或文件夹|请查看我附上的内容)
-        |role\s*=\s*worker|://|@|-----BEGIN|\b(?:sk-|gh[pousr]_|xox[a-z]-)
+        ^(?:[<\[\{/#\x60])|://|@|-----BEGIN|\b(?:sk-|gh[pousr]_|xox[a-z]-)
         |[a-z0-9_+/=-]{24,}|\d{10,}|密[钥码]|口令|验证码|令牌|凭据|私钥|卡密
         |authorization|bearer|password|passwd|secret|token|api[ _-]?key|cookie
     }ix;
@@ -32,18 +30,51 @@ sub label {
     return substr("$value", 0, $limit);
 }
 
+sub hidden {
+    my ($item) = @_;
+    for my $key (qw(source origin inputSource kind turnKind _goalOrigin)) {
+        my $tag=$item->{$key} // '';
+        next if ref($tag);
+        return 1 if $tag =~ m{\A(?:
+            system|developer|instructions|internal(?:_.*)?|assignment|delegation|goal_continuation|
+            auto_retry|system_continuation|crew_message|host_message|member_forward|tool(?:_.*)?|
+            reference|session_ref|memory|project_memory|history|attachment|workflow
+        )\z}ix;
+    }
+    return 1 if $item->{tool_use_id} || $item->{tool_call_id} || $item->{isSynthetic}
+        || (JSON::PP::is_bool($item->{internal}) && $item->{internal});
+    return $item->{isMeta} || $item->{isSidechain} || $item->{agentId} ||
+        $item->{isCompactSummary} || $item->{isApiErrorMessage} ||
+        $item->{parent_tool_use_id} || $item->{parentToolUseId} ||
+        $item->{toolUseResult} || $item->{sourceToolAssistantUUID} ||
+        $item->{isHidden} || $item->{hidden} || $item->{isPrivate} || $item->{isInternal} ||
+        $item->{isThinking} || $item->{isReasoning} || $item->{isAttachment} ||
+        ($item->{type} // '') =~ /\A(?:thinking|reasoning|analysis|redacted_thinking|tool_result)\z/ ||
+        ($item->{encoding} // '') =~ /\Abase64\z/i ||
+        (exists($item->{isVisible}) && !$item->{isVisible}) ||
+        (exists($item->{isVisibleInTranscript}) && !$item->{isVisibleInTranscript}) ||
+        ($item->{visibility} // '') =~ /\A(?:internal|hidden|private)\z/;
+}
+
 sub user_title {
     my ($row) = @_;
     my $message = $row->{message};
     return if ref($message) ne 'HASH' || ($message->{role} // '') ne 'user';
-    return if $row->{isMeta} || $row->{isCompactSummary} || $row->{toolUseResult};
+    return if hidden($row) || hidden($message) || ($message->{model} // '') eq '<synthetic>';
     my $content = $message->{content};
     if (ref($content) eq 'ARRAY') {
-        # A prompt may have role instructions, references and images before it.
-        return if grep { ref($_) ne 'HASH' || ($_->{type} // '') !~ /^(text|image)$/ } @$content;
-        my @text = grep { $_->{type} eq 'text' } @$content;
-        return unless @text;
-        $content = $text[-1]{text};
+        my $attachment;
+        for my $part (@$content) {
+            next unless ref($part) eq 'HASH' && !hidden($part);
+            my $type=$part->{type} // '';
+            if ($type eq 'text' && !ref($part->{source}) && !ref($part->{text})
+                    && ($part->{text} // '') =~ /\S/) {
+                return label($part->{text}, 48);
+            }
+            $attachment //= '图片附件' if $type eq 'image';
+            $attachment //= '文件附件' if $type eq 'file' || $type eq 'document';
+        }
+        return $attachment;
     }
     return label($content, 48);
 }

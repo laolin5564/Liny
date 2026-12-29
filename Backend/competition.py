@@ -130,6 +130,51 @@ def _restore_files(stage: Path, work: Path, *, original: Path | None = None):
         checkout(work, "new", after)
 
 
+def revision_source(turn, turns):
+    """Resolve an immutable delivery, never a session's latest candidate."""
+    source = turns.get(turn["revisionOf"])
+    if (not source or not turn.get("groupID")
+            or any(source.get(k) != turn.get(k) for k in
+                   ("sid", "groupID", "project", "teamFlow", "teamInputs", "verificationCommand"))
+            or source.get("phase") != "done"
+            or (source.get("responseJID") and source["responseJID"] != turn["jid"])
+            or source.get("interrupted") or turn["mode"] == "ask"
+            or turn.get("_members") or turn.get("goal")):
+        raise ValueError("找不到同一组中指定成员的完整交付，未开始续改。")
+    if turn.get("revisionCheck"):
+        record = next((v for v in source.get("verifications", [])
+                       if v["id"] == turn["revisionCheck"] and v["state"] != "running"), None)
+        if not record:
+            raise ValueError("这次验收记录已不可用，请重新选择。")
+        turn["_revisionCommand"] = command_for(record["command"])
+    return source
+
+
+def prepare_revision(engine, turn, base):
+    source = revision_source(turn, engine.turns)
+    source_stage = engine.stage(source)
+    if source.get("teamFlow") == "competition":
+        info = engine.checks.capture(turn, base)
+        if source.get("teamSnapshot") != transport._tree_digest(base):
+            raise ValueError("候选原始快照已变化，未开始续改。")
+    else:
+        info = mergekit._load(source_stage / "capture.json")
+        saved = source_stage / "revision-base"
+        if not info or not saved.is_dir() or saved.is_symlink():
+            raise ValueError("这份旧交付缺少完整起始快照，不能以当前磁盘替代。")
+        _copy_tree(saved, base)
+        if not source.get("teamSnapshot") or source["teamSnapshot"] != transport._tree_digest(base):
+            raise ValueError("这份交付的起始快照与历史记录不匹配，未开始续改。")
+        mergekit._save(base.parent, "capture.json", info)
+    if source["files"]:
+        original = base.parent / "original"
+        if original.is_dir():
+            shutil.rmtree(original)
+        _copy_tree(base, original)
+        _restore_files(source_stage, base)
+    return info
+
+
 def _verify_merge(stage: Path, turn: dict, work: Path) -> str:
     """Rehearse the normal Apply operation in a disposable tree and journal."""
     from copy import deepcopy
@@ -311,6 +356,13 @@ class Checks:
             _copy_tree(saved / "base", work)
             if transport._tree_digest(work) != meta["digest"]:
                 raise ValueError("已保存的竞赛起点发生变化，无法重建原候选。")
+        elif turn.get("revisionOf"):
+            _copy_tree(stage / "revision-base", work)
+            if transport._tree_digest(work) != turn["teamSnapshot"]:
+                raise ValueError("续改起点已变化，请核对历史版本。")
+            if turn["files"]:
+                _restore_files(stage, work)
+            return transport._tree_digest(work)
         else:
             return _verify_merge(stage, turn, work)
         if not turn["files"]:
@@ -386,20 +438,28 @@ class Checks:
             _member_results(turn, valid[-1])
             self.engine.save(turn, False)
 
-    def start(self, turn, command, *, automatic=False):
+    def start(self, turn, command, *, automatic=False, workflow=None):
         # The initial run uses the group's exact script. Explicit rechecks
         # may use a different script, which remains visible in their history.
         if automatic and turn.get("teamFlow") == "competition":
-            command = turn["verificationCommand"]
+            command = turn.get("_revisionCommand", turn["verificationCommand"])
         command = command_for(command)
         jid = turn["jid"]
         with self.condition:
+            if workflow:
+                # The check itself is the receipt. Persist it before launching
+                # the command and reuse it even after interruption or failure.
+                for prior in turn.get("verifications", []):
+                    if prior.get("requestID") == workflow["requestID"]:
+                        if prior["command"] != command or any(prior.get(k) != v for k, v in workflow.items()):
+                            raise ValueError("该请求已用于另一项工作流，请重新发起。")
+                        if not automatic:
+                            self.engine.push(turn)
+                        return
             if jid in self.running:
                 raise ValueError("这份候选正在验收，结果会在这里更新。")
-            if not automatic and (
-                turn["phase"] != "done"
-                or (not turn["files"] and not turn.get("goal") and turn.get("teamFlow") != "competition")
-            ):
+            allow_empty = not workflow and (turn.get("goal") or turn.get("teamFlow") == "competition")
+            if not automatic and (turn["phase"] != "done" or (not turn["files"] and not allow_empty)):
                 raise ValueError("请先取得这份候选的完整改动。")
             if (
                 self.engine.close.is_set()
@@ -416,6 +476,7 @@ class Checks:
                 exitCode=None,
                 started=time.time(),
                 ended=0,
+                **(workflow or {}),
             )
             stop = threading.Event()
             self.running[jid] = (check["id"], stop)
@@ -425,7 +486,9 @@ class Checks:
                 if any(b.get("memberID") for b in turn.get("blocks", [])):
                     turn["blocks"] = [dict(b) for b in turn["blocks"]]
                     _member_results(turn, check)
-                if automatic:
+                # A project check is one step of the pending merge. Returning
+                # to merge after restart drains the rest of its saved plan.
+                if automatic and not workflow:
                     fields["_step"] = "verify"
                     if turn.get("goal"):
                         fields["_goalCheckID"] = check["id"]

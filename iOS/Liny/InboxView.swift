@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct InboxView: View {
+    @ObservedObject var computers: ComputerDirectory
     @EnvironmentObject private var store: PhoneStore
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var shortcuts = HomeShortcutRouter.shared
@@ -13,6 +14,7 @@ struct InboxView: View {
         case compose(String?)
         case drafts
         case link
+        case computers
         case deliveries
         var id: Self { self }
 
@@ -67,6 +69,16 @@ struct InboxView: View {
             .navigationTitle("项目")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Button { sheet = .computers } label: {
+                        VStack(spacing: 0) {
+                            Label("全部电脑", systemImage: "chevron.down")
+                                .font(.subheadline.weight(.semibold))
+                            Text(computers.name(computers.current))
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }.accessibilityIdentifier("inbox.computers")
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         sheet = .link
@@ -162,6 +174,7 @@ struct InboxView: View {
                 switch page {
                 case .compose(let projectID): NewTaskView(projectID: projectID)
                 case .link: ConnectionView()
+                case .computers: ComputerInbox(directory: computers) { sheet = nil }
                 case .deliveries: DeliveryHistory()
                 case .drafts:
                     OfflineDraftList { target in
@@ -383,5 +396,180 @@ private struct ConnectionView: View {
         }
         .navigationTitle("电脑连接").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+    }
+}
+
+// The only list combining identities. Underlying sessions and actions continue
+// to belong to one PhoneStore. Group by state after combining, not before.
+struct ComputerTask: Identifiable {
+    struct ID: Hashable {
+        let host, pid, sid: String
+    }
+
+    enum Lane: String, CaseIterable {
+        case attention = "待处理", running = "运行中", finished = "完成"
+    }
+
+    let host: ComputerDirectory.Host
+    let project: String
+    let session: Session
+    let lane: Lane
+    let status: String
+    var id: ID { ID(host: host.id, pid: session.pid, sid: session.id) }
+
+    @MainActor static func rows(_ host: ComputerDirectory.Host) -> [ComputerTask] {
+        guard host.store.paired, let catalog = host.store.catalog else { return [] }
+        let projects = Dictionary(catalog.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { p, _ in p })
+        let digest = InboxDigest(catalog: catalog, questions: host.store.questions)
+        let attention = Dictionary(digest.entries.filter { $0.kind != .completed }.map { ($0.sid, $0.reason) },
+                                   uniquingKeysWith: { first, _ in first })
+        return catalog.sessions.map { session in
+            let reason = attention[session.id]
+            return Self(host: host, project: projects[session.pid] ?? "自由对话", session: session,
+                        lane: reason != nil ? .attention : session.running ? .running : .finished,
+                        status: reason ?? session.status)
+        }
+    }
+}
+
+private struct ComputerInbox: View {
+    @ObservedObject var directory: ComputerDirectory
+    let close: () -> Void
+    @State private var filter: String?
+    @State private var pending: ComputerDirectory.Host?
+    @State private var editing: ComputerDirectory.Host?
+    @State private var alias = ""
+    @State private var tasks: [String: [ComputerTask]] = [:]
+
+    private func choose(_ host: ComputerDirectory.Host, _ session: Session? = nil) {
+        close()
+        directory.select(host, session: session)
+    }
+
+    var body: some View {
+        let available = directory.hosts.filter { $0.store.paired }
+        let rows = available.filter { filter == nil || $0.id == filter }.flatMap { tasks[$0.id] ?? [] }
+            .sorted { $0.session.updated > $1.session.updated }
+        List {
+            Section {
+                ForEach(available) { host in
+                    ComputerLine(store: host.store, name: directory.name(host), current: host.id == directory.current.id) {
+                        choose(host)
+                    } rename: {
+                        editing = host
+                        alias = directory.name(host)
+                    }
+                }
+                Button {
+                    pending = directory.slotForPairing()
+                } label: {
+                    Label("添加电脑", systemImage: "plus.circle")
+                }.accessibilityIdentifier("computers.add")
+            } footer: {
+                Text("选择电脑可打开项目列表。离线电脑保留上次同步的任务，配对和草稿各自独立。")
+            }
+            Picker("任务范围", selection: $filter) {
+                Text("全部电脑").tag(String?.none)
+                ForEach(available) { host in Text(directory.name(host)).tag(Optional(host.id)) }
+            }.accessibilityIdentifier("computers.filter")
+            ForEach(ComputerTask.Lane.allCases, id: \.self) { lane in
+                let section = rows.filter { $0.lane == lane }
+                if !section.isEmpty {
+                    Section("\(lane.rawValue) · \(section.count)") {
+                        ForEach(section) { item in
+                            Button { choose(item.host, item.session) } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(directory.name(item.host) + " · " + item.project)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Text((item.session.unread ? "● " : "") + item.session.displayTitle)
+                                        .font(.body.weight(.medium)).lineLimit(2)
+                                    Text(item.status).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.foregroundStyle(.primary)
+                        }
+                    }
+                }
+            }
+            if rows.isEmpty { Text("暂无已同步的任务").foregroundStyle(.secondary) }
+        }
+        .background {
+            // Poll independently even if the computer row scrolls off-screen.
+            ForEach(available) { host in
+                ComputerPoll(store: host.store, selected: host.id == directory.current.id) {
+                    tasks[host.id] = ComputerTask.rows(host)
+                    if !host.store.paired, filter == host.id { filter = nil }
+                }
+            }
+        }
+        .navigationTitle("全部电脑")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("完成", action: close) }
+        }
+        .alert("电脑名称", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            TextField("名称", text: $alias)
+            Button("保存") { if let editing { directory.rename(editing, alias) } }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(item: $pending) { host in
+            AddComputer(store: host.store) {
+                pending = nil
+                choose(host)
+            }
+        }
+    }
+}
+
+private struct ComputerLine: View {
+    @ObservedObject var store: PhoneStore
+    let name: String
+    let current: Bool
+    let open: () -> Void
+    let rename: () -> Void
+    var body: some View {
+        HStack {
+            Button(action: open) {
+                VStack(alignment: .leading) {
+                    Label(name, systemImage: current ? "checkmark.circle.fill" : "laptopcomputer")
+                    Text(store.addressSync == .current ? "已连接 · 未读 \(store.projectIndex.counts.unread)" :
+                            store.addressSync == .waiting ? "同步中" : "暂时离线")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("改名", action: rename).font(.subheadline)
+        }.buttonStyle(.borderless)
+    }
+}
+
+private struct ComputerPoll: View {
+    @ObservedObject var store: PhoneStore
+    let selected: Bool
+    let update: () -> Void
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Color.clear
+            .onChange(of: store.lastUpdate, initial: true) { _, _ in update() }
+            .onChange(of: store.paired) { _, _ in update() }
+            .task(id: phase) {
+                if !selected && phase == .active { await store.poll() }
+            }
+    }
+}
+
+private struct AddComputer: View {
+    @ObservedObject var store: PhoneStore
+    let finish: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            PairingView().environmentObject(store)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(store.pairing) }
+                }
+        }
+        .interactiveDismissDisabled(store.pairing)
+        .onChange(of: store.paired) { _, paired in if paired { finish() } }
     }
 }

@@ -1,4 +1,4 @@
-import {createElement, Search, Settings2, Smartphone, SquarePen, FolderPlus, PanelLeft, Files, SlidersHorizontal,
+import {createElement, GitBranch, Search, Settings2, Smartphone, SquarePen, FolderPlus, PanelLeft, Files, SlidersHorizontal,
   FolderOpen, Blocks, Box, ChevronDown, UsersRound, Square, ArrowUp, Plus, X, Check, MoreHorizontal, Pin,
   ArrowLeft, RefreshCw, Server, Cpu, Monitor, ChevronRight, MessageSquare, Copy, Pencil, Trash2, Archive,
   Terminal, Unplug, ScanLine, Globe, FileCode2, Undo2, AlertCircle, CheckCircle2, LoaderCircle, Wifi, ShieldCheck,
@@ -6,20 +6,57 @@ import {createElement, Search, Settings2, Smartphone, SquarePen, FolderPlus, Pan
 import {renderMarkdown} from './markdown.mjs';
 import DOMPurify from 'dompurify';
 import {Drafts} from './drafts.mjs';
+import {bindPromptMenu} from './prompt-menu.mjs';
+import {bindConversationTree} from './conversation-tree.mjs';
 import {matcher, previewMatch} from './literal.mjs';
 import {RoundSearch} from './round-search.mjs';
 import {TranscriptWindow,patchMarkdown} from './transcript.mjs';
 import {clearPatch,renderPatch} from './patch.mjs';
 import {ServiceDrafts,serviceRoot,addModelIDs,modelOptions,canChooseFast,restoreDirectory} from './service-drafts.mjs';
 
-const icons = {Search, Settings2, Smartphone, SquarePen, FolderPlus, PanelLeft, Files, SlidersHorizontal,
+import {mountStudio} from './studio.mjs';
+import {bindRepos} from './repos.mjs';
+import {bindProjectWorkflows} from './project-workflows.mjs';
+
+// The primary pane owns sidebar and app settings. Each extra chat gets its
+// own transcript, composer, dialogs and selection, sharing only the engine.
+const template=document.body.cloneNode(true);
+let workbench;
+const attachments=new Map();
+const treeViews=new Map();
+const pictureDB=new Promise(resolve=>{
+  const req=indexedDB.open('liny-composer',1);
+  req.onupgradeneeded=()=>req.result.createObjectStore('images');
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>resolve(null);
+});
+function pictures(id){
+  if(!attachments.has(id)){
+    attachments.set(id,pictureDB.then(db=>new Promise(resolve=>{
+      if(!db)return resolve([]);
+      const get=db.transaction('images').objectStore('images').get(id);
+      get.onsuccess=()=>resolve(get.result||[]);
+      get.onerror=()=>resolve([]);
+    })));
+  }
+  return attachments.get(id);
+}
+function spawnChat(pane){
+  const scope=pane.host.attachShadow({mode:'open'});
+  scope.append(document.querySelector('link[rel=stylesheet]').cloneNode(),...template.cloneNode(true).children);
+  scope.querySelector('#rail').removeAttribute('class');
+  for(const selector of ['#rail','#drawer-mask','#collapse','#choose-folder'])scope.querySelector(selector).hidden=true;
+  return chat(scope,pane);
+}
+function chat(scope,pane){
+const icons = {GitBranch, Search, Settings2, Smartphone, SquarePen, FolderPlus, PanelLeft, Files, SlidersHorizontal,
   FolderOpen, Blocks, Box, ChevronDown, UsersRound, Square, ArrowUp, Plus, X, Check, MoreHorizontal, Pin,
   ArrowLeft, RefreshCw, Server, Cpu, Monitor, ChevronRight, MessageSquare, Copy, Pencil, Trash2, Archive,
   Terminal, Unplug, ScanLine, Globe, FileCode2, Undo2, AlertCircle, CheckCircle2, LoaderCircle, Wifi, ShieldCheck,
   Sun, Moon, Laptop, ArrowDown, BookOpen, Folder, Activity, CircleHelp, Circle, BadgeCheck, Save, ClipboardCopy, Zap};
 const icon = (name,size=17) => createElement(icons[name],{width:size,height:size,'stroke-width':1.85,'aria-hidden':'true'});
-const $ = id=>document.getElementById(id);
-for (const target of document.querySelectorAll('[data-icon]')) target.prepend(icon(target.dataset.icon.split('-')
+const $ = id=>scope.getElementById(id);
+for (const target of scope.querySelectorAll('[data-icon]')) target.prepend(icon(target.dataset.icon.split('-')
   .map(s=>s[0].toUpperCase()+s.slice(1)).join('')));
 const el = (tag,cls,...children)=>{
   const node=document.createElement(tag);
@@ -58,7 +95,7 @@ function toggle(on,label,handler) {
   };
   return control;
 }
-let S, project='scratch', picks=[], mode='agent', auto=true, pending=false, dirty=false, page='', editTicket=0;
+let S, project=pane?.pid||'scratch', picks=[], mode='agent', auto=true, pending=false, dirty=false, page='', editTicket=0;
 const drafts=new Drafts();
 let selectionTicket=0, destination=null, switching=false, createdDraft=null;
 let folded=false,drawer=false;
@@ -71,19 +108,29 @@ const current=()=>S.current?.session;
 const provider=id=>S.providers.find(p=>p.id===id);
 const enabled=()=>S.providers.filter(p=>p.enabled);
 const activeProject=()=>S.projects.find(p=>p.id===project);
-const displayName=id=>provider(id)?.title||id;
+// Includes removed accounts, so old turns keep their name and icon.
+const codexAccount=id=>S?.accounts?.find(a=>a.id===id);
+const isCodex=id=>id==='codex' || !!codexAccount(id);
+const displayName=id=>provider(id)?.title||(codexAccount(id)?.removed?'Codex · '+codexAccount(id).title+'（已移除）':id);
+const fastFor=pick=>isCodex(pick.provider) && canChooseFast(provider(pick.provider),[{...pick,provider:'codex'}]);
 const pairName = p=>p.title.replace('Google ','').replace(' · Codex','');
 const message = err=>err instanceof Error?err.message:String(err);
 function notify(err) {
   clearTimeout(toastTimer);
-  const host=$('subdialog').open?$('subdialog'):$('dialog').open?$('dialog'):document.body;
+  const host=$('subdialog').open?$('subdialog'):$('dialog').open?$('dialog'):pane?scope:document.body;
   host.append($('toast'));
   $('toast').textContent=message(err);$('toast').hidden=false;
   toastTimer=setTimeout(()=>{$('toast').hidden=true;},3900);
 }
 async function call(op,arg={}) {
+  if(pane && op==='state')arg={...arg,paneSession:pane.tab.sid||''};
+  if(pane && op==='send')arg={...arg,detached:true};
   const result=await window.liny.call(op,arg);
   if (!result.ok) throw Error(result.error);
+  if(pane && op==='send' && result.value.sids?.length){
+    pane.tab.sid=result.value.sids[0];
+    pane.persist();pane.watch();
+  }
   return result.value;
 }
 function copy(value) {
@@ -109,8 +156,16 @@ function chooseFirst() {
   picks=selected?[{provider:selected.id,model:removed?'':model}]:[];
   mode=S.defaults.mode;auto=S.defaults.auto;
 }
-async function changeSession(id,pid='scratch') {
+async function changeSession(id,pid='scratch',restore=false) {
+  if(pane)return;
+  if(id&&workbench.existing(id))return;
+  const switchingProject=!id&&pid!==project;
+  if(switchingProject&&restore){
+    const saved=workbench.savedHome(pid);
+    if(saved&&S?.sessions.some(row=>row.id===saved&&row.pid===pid))id=saved;
+  }
   const ticket=++selectionTicket;
+  promptMenu.close();
   destination=null;
   createdDraft=null;
   switching=true;
@@ -125,28 +180,118 @@ async function changeSession(id,pid='scratch') {
     await refresh();
     if (ticket===selectionTicket) {
       if (compactRail?.matches) setRail(false);
-      $('prompt').focus();
+      if(switchingProject)workbench.focus();else workbench.showHome();
     }
   } finally {
-    if (ticket===selectionTicket) {switching=false;resize();}
+    if (ticket===selectionTicket) {switching=false;resize();promptMenu.update();}
   }
 }
 async function addProject() {
   const pid=await call('project');
-  if (pid) await changeSession('',pid);
+  if (pid) await changeSession('',pid,true);
 }
+// Preserve each split's draft and re-use an open view for source jumps.
+const conversationTree=bindConversationTree({$,el,btn,icon,call,open,close,header,current,displayName,
+  turns:()=>S.current?.turns || [],
+  choice:()=>picks[0] && {...picks[0],mode,auto,codexFast},
+  source:id=>S.sessions.find(s=>s.id===id&&s.pid===project) || S.archived.find(s=>s.id===id&&s.pid===project),
+  async navigate(id,jid) {
+    // Activating an off-screen tab may mount its controller for the first time.
+    if (workbench.existing(id)) {
+      const view=Array.from(treeViews.values()).find(v=>v.id()===id);
+      return view?.locate(id,jid);
+    }
+    const home=treeViews.get(null);
+    if (home.id()===id) {
+      workbench.showHome();
+      return home.locate(id,jid);
+    }
+    if (!pane) await changeSession(id);
+    else {
+      selectionTicket++;
+      pane.tab.sid=id;
+      pane.persist();pane.watch();
+    }
+    await treeViews.get(pane)?.locate(id,jid);
+  }
+});
+treeViews.set(pane,{
+  id:()=>pane?pane.tab.sid:S?.selected,
+  async locate(id,jid) {
+    await refresh();
+    if (S.selected!==id) return;
+    if (jid) revealRound(jid,'提问');
+    else $('prompt').focus({preventScroll:true});
+  }
+});
 function resize() {
   const field=$('prompt');field.style.height='auto';field.style.height=Math.min(Math.max(58,field.scrollHeight),205)+'px';
   $('send').disabled=switching || !field.value.trim() || !picks.length || $('send').dataset.busy==='1';
 }
-function draftID() { return 'draft.'+(S.selected || project); }
+function saveChoices(){
+  if(!S||!userChose||!picks.length)return;
+  try{localStorage.setItem('choices.'+draftID(),JSON.stringify({picks,mode,auto,codexFast}));}catch{}
+}
+function restoreChoices(){
+  try{
+    const c=JSON.parse(localStorage.getItem('choices.'+draftID()));
+    if(!c?.picks?.length||!c.picks.every(t=>provider(t.provider)?.enabled))return;
+    ({picks,mode,auto,codexFast}=c);
+    userChose=true;
+  }catch{}
+}
+function draftID() { return 'draft.'+(S.selected || (pane?pane.key:project)); }
+async function renderPictures(id){
+  const items=await pictures(id);
+  if(!S||draftID()!==id)return;
+  const holder=$('previews');
+  holder.hidden=!items.length;
+  holder.replaceChildren(...items.map(item=>{
+    const img=el('img','');
+    img.src=item.url;img.alt=item.name;
+    return btn('','移除 '+item.name,()=>savePictures(id,items.filter(x=>x!==item)),img,'×');
+  }));
+}
+async function savePictures(id,items){
+  attachments.set(id,Promise.resolve(items));
+  renderPictures(id);
+  const db=await pictureDB;
+  if(!db){notify('图片草稿仅在本次运行中保留。');return;}
+  const store=db.transaction('images','readwrite').objectStore('images');
+  const request=items.length?store.put(items,id):store.delete(id);
+  request.onerror=()=>notify('图片草稿未写入本机。');
+}
+async function attach(files){
+  if(!S)return;
+  const id=draftID();
+  const additions=await Promise.all([...files].map(file=>new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve({url:reader.result,name:file.name});
+    reader.onerror=()=>reject(Error('读取图片失败。'));
+    reader.readAsDataURL(file);
+  })));
+  await savePictures(id,[...await pictures(id),...additions]);
+}
+go('attach',()=>$('pictures').click());
+$('pictures').onchange=()=>{
+  attach($('pictures').files).catch(notify);
+  $('pictures').value='';
+};
+for(const type of ['paste','drop','dragover'])$('composer').addEventListener(type,e=>{
+  const transfer=e.clipboardData||e.dataTransfer;
+  if(!transfer?.types.includes('Files'))return;
+  e.preventDefault();
+  if(type!=='dragover')attach([...transfer.files].filter(f=>f.type.startsWith('image/'))).catch(notify);
+});
 function otherDraft() {
+  renderPictures(draftID());
   const [next]=drafts.alternates(draftID());
   $('other-draft').hidden=!next;
   $('draft-preview').textContent=next?'另一份草稿 · '+next.slice(0,140):'';
 }
 go('other-draft',()=>{
   const field=$('prompt');
+  promptMenu.close();
   field.value=drafts.swap(draftID(),field.value);
   otherDraft();
   resize();
@@ -156,6 +301,9 @@ function draftChanged() {
   resize();
   if (S) drafts.write(draftID(),$('prompt').value);
 }
+const promptMenu=bindPromptMenu({$,el,call,notify,changed:draftChanged,
+  owner:()=>S && !switching ? {pid:project,draft:draftID()} : null});
+const projectWorkflows=bindProjectWorkflows({$,el,btn,icon,call,open,header,input,field,select,toggle,refresh,platform:()=>S.platform});
 function refresh() {
   if (pending) {dirty=true;return pending;}
   pending=refreshAll().finally(()=>{pending=false;});
@@ -196,9 +344,16 @@ async function refreshAll() {
     }
     const previous=S;
     S=info;
+    if(!previous&&!pane&&!S.selected){
+      try {
+        const active=localStorage.getItem('workbench.active');
+        if(S.projects.some(p=>p.id===active))project=active;
+      }catch{}
+    }
     if (S.unsaved && !previous?.unsaved) notify('这轮内容尚未保存到本机，请检查磁盘空间与目录权限。');
     destination=null;
     if (!previous || S.selected!==previous.selected || choice?.id===S.selected) {
+      promptMenu.close();
       if (choice && !choice.id && !S.selected) project=choice.pid;
       const currentSession=current();
       if (currentSession) {
@@ -207,6 +362,7 @@ async function refreshAll() {
       } else chooseFirst();
       codexFast=currentSession?.codexFast===true;
       userChose=!!currentSession;
+      if(!currentSession || drafts.read(draftID()))restoreChoices();
       const field=$('prompt');
       // A first send replaces the project draft with a new session. Carry
       // only edits made after sending, never across a manual selection.
@@ -216,6 +372,7 @@ async function refreshAll() {
       createdDraft=null;
       if (field.value!==draft) field.value=draft;
       otherDraft();
+      promptMenu.update();
       jump=true;
     } else if (!current() && !userChose && (!picks.length || !$('prompt').value.trim())) chooseFirst();
     // Keep intentionally chosen models on other providers. Hidden, disabled
@@ -300,7 +457,7 @@ function queueSearch(typing=true) {
       if (ticket===searchGeneration) {
         searching=false;
         if (S) sidebar();
-        if (submitQuery && document.activeElement===$('query')) $('sessions').querySelector('.session .name')?.click();
+        if (submitQuery && scope.activeElement===$('query')) $('sessions').querySelector('.session .name')?.click();
         submitQuery=false;
       }
     }
@@ -377,7 +534,7 @@ function sidebar() {
           s.pinned===old.pinned && s.unread===old.unread;
       })) return;
   const nextGroups=new Map(),nextRows=new Map(),sections=[];
-  const focused=query && document.activeElement?.matches('.session .name') ? document.activeElement : null;
+  const focused=query && scope.activeElement?.matches('.session .name') ? scope.activeElement : null;
   const find=matcher(query);
   const byProject=new Map([...projects,{id:'scratch',name:'自由对话'}].map(p=>[p.id,{...p,rows:[]}]));
   for (const s of sessions) {
@@ -386,12 +543,14 @@ function sidebar() {
     if (!group || (query && !hit && find(s.title+' '+group.name)<0)) continue;
     const old=sessionRows.get(s.id), lead=s.running?'busy-dot':s.unread?'unread':s.pinned?'pin':'';
     const node=old?.node || el('div','session',
-      btn('name',s.title,()=>openMatch(s.id,node)),
+      btn('name',s.title,e=>e.shiftKey&&project===s.pid?workbench.session(s.id,s.title):openMatch(s.id,node)),
       btn('icon more','对话菜单',()=>sessionMenu(s),icon('MoreHorizontal',16)));
     if (!old || old.hit!==hit || old.title!==s.title || old.lead!==lead || old.pinned!==s.pinned) {
       const leading=lead==='pin'?icon('Pin',13):lead?el('span',lead):null;
       // Preserve the focused button when a text match arrives after a title match.
       const button=node.firstElementChild;
+      button.draggable=true;
+      button.ondragstart=e=>e.dataTransfer.setData('application/x-liny-tab','session:'+s.id);
       button.title=hit?s.title+' · '+hit.snippet:s.title;
       button.setAttribute('aria-label',button.title);
       button.replaceChildren(...[leading,hitLabel(s.title,hit)].filter(Boolean));
@@ -408,7 +567,7 @@ function sidebar() {
     if (!rows.length && query) continue;
     const old=groups.get(id);
     const group=old?.name===name?old.node:el('section','project',el('div','group-name',
-      btn('name','在此项目新建对话',()=>changeSession('',id),icon(id==='scratch'?'MessageSquare':'Folder',16),
+      btn('name','打开项目工作区',()=>changeSession('',id,true),icon(id==='scratch'?'MessageSquare':'Folder',16),
         el('span','ellipsis',name)),btn('icon','新对话',()=>changeSession('',id),icon('Plus',16))));
     if (!rows.length) rows.push(el('p','empty',id==='scratch'?'还没有对话':'在这里开启新对话'));
     reconcile(group,[group.firstElementChild,...rows]);
@@ -422,7 +581,7 @@ function sidebar() {
   if (count) sections.push(btn('nav muted','已归档',archived,icon('Archive'),'已归档 · '+count));
   reconcile($('sessions'),sections);
   groups=nextGroups;sessionRows=nextRows;sidebarState={query,selected,count,projects,sessions,hits,searching};
-  if (focused && document.activeElement===document.body) {
+  if (focused && scope.activeElement===document.body) {
     (focused.isConnected ? focused : $('query')).focus({preventScroll:true});
   }
 }
@@ -440,14 +599,21 @@ function archived() {
     btn('soft','恢复',async()=>{await call('session',{id:s.id,change:{archived:false}});$('subdialog').close();await changeSession(s.id);},'恢复')))));
 }
 function render() {
-  sidebar();
+  if(!pane)sidebar();
   const folder=activeProject();
   $('location').textContent=folder?.name || '自由对话';
   $('location').disabled=!folder;
   $('title').textContent=current()?.title||'新对话';
+  if(pane){
+    if(!S.selected&&pane.tab.sid&&!S.sessions.some(s=>s.id===pane.tab.sid))pane.tab.sid='';
+    pane.tab.title=$('title').textContent;
+    pane.label();pane.persist();
+  }else workbench.sync(project,S.selected,$('title').textContent);
   const turns=S.current?.turns||[],running=turns.find(t=>t.canCancel),files=turns.findLast(t=>t.files.length);
   $('changes').hidden=!files;
+  projectWorkflows.render(folder,turns);
   findButton.hidden=!turns.length;
+  conversationTree.render();
   $('stop').hidden=!running;
   $('team').hidden=!!current();
   $('participants').hidden=picks.length<2;
@@ -456,7 +622,7 @@ function render() {
   $('target-name').textContent=picks.length>1?picks.length+' 个并行对话':row ?
     (target.model?row.models.find(m=>m.id===target.model)?.title||target.model:pairName(row)):'选择模型';
   const speed=$('codex-fast');
-  speed.hidden=!canChooseFast(provider('codex'),picks);
+  speed.hidden=!picks.some(fastFor);
   speed.setAttribute('aria-pressed',String(!speed.hidden && codexFast));
   speed.title=codexFast?'ChatGPT 快速模式已开启，额度消耗更多。点击切回标准模式':'开启 ChatGPT 快速模式，回复更快，额度消耗更多';
   const allowed=['agent','edit','ask'].filter(m=>picks.every(t=>provider(t.provider)?.modes.includes(m)));
@@ -467,13 +633,14 @@ function render() {
     modes.replaceChildren(...allowed.map(m=>new Option(modeLabels[m],m)));
   if (modes.value!==mode) modes.value=mode;
   $('auto').checked=auto;
+  saveChoices();
   $('auto-holder').hidden=!row || !folder || mode==='ask';
   $('caption').textContent=folder?'当前项目 · '+folder.name:
     enabled().some(p=>p.available)?'直接开始对话，或打开项目让模型读取和修改代码。':'连接已登录的客户端，或添加自己的模型 API。';
   const device=S.phone;
   $('phone-status').className=device.online?'unread':'';
   const error=!row?(enabled().length?'请选择一个模型':'连接模型后就可以发送消息'):!row.enabled?'请选择已启用的服务':row.kind==='cli' && !row.available?row.message:'';
-  const full=mode==='agent' && picks.some(p=>p.provider==='codex');
+  const full=mode==='agent' && picks.some(p=>isCodex(p.provider));
   $('hint').textContent=error || (!folder ? '自由对话不关联本机项目' : mode==='ask'?'问答模式不合并文件':mode==='edit'?'在副本中编辑项目文件':'开发模式可执行本机命令') + (full?' · Codex 完全权限':'');
   if (!error && !speed.hidden && codexFast) $('hint').prepend('ChatGPT 快速模式 · 额度消耗更多 · ');
   $('hint').title=$('hint').textContent;
@@ -704,12 +871,14 @@ function turnView(t,view={node:el('article','turn')},append) {
     old.status===t.status && old.finished===t.finished && old.running===t.running;
   const sameSteps=old && (old.steps===t.steps ||
     (old.steps.length===t.steps.length && t.steps.every((s,i)=>s.body===old.steps[i].body)));
-  const sameFiles=old && old.files.length===t.files.length && old.canApply===t.canApply && old.canUndo===t.canUndo;
+  const sameFiles=old && old.files.length===t.files.length && old.canApply===t.canApply && old.canUndo===t.canUndo &&
+    old.running===t.running && old.verifications?.length===t.verifications?.length &&
+    old.verifications?.at(-1)?.state===t.verifications?.at(-1)?.state;
   const total=(t.usage?.inputTokens||0)+(t.usage?.outputTokens||0);
   if (old?.answer!==t.answer) view.answer=t.answer?markdown(t.answer,view.answer):undefined;
   if (sameMeta && sameSteps && old.activity===t.activity && sameFiles && view.total===total && old.prompt===t.prompt && old.error===t.error &&
       !!old.answer===!!t.answer) return view;
-  if (!old || old.prompt!==t.prompt) view.question=el('div','question',t.prompt);
+  if (!old || old.prompt!==t.prompt) view.question=el('div','question',t.prompt,t.imageCount?' · 附图 '+t.imageCount+' 张':'');
   if (!sameMeta) {
     view.name=name;
     const time=t.finished?new Date(t.finished*1000).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}):'';
@@ -730,17 +899,19 @@ function turnView(t,view={node:el('article','turn')},append) {
   }
   if (!sameFiles && t.files.length) {
     const actions=view.actions=el('div','actions',btn('soft','变更',()=>changes(view.turn),icon('Files'),t.files.length+' 个文件有变化'));
-    for (const [key,label] of [['apply','合并'],['undo','撤回']]) {
+    if (t.verifications?.length) actions.append(projectWorkflows.badge(t));
+    if (!t.running) for (const [key,label] of [['apply','合并'],['undo','撤回']]) {
       if (key==='apply'?t.canApply:t.canUndo) actions.append(btn('soft',label,()=>call('action',{id:t.id,action:key}),icon(key==='apply'?'Check':'Undo2'),label));
     }
   }
-  if (t.answer && !t.running && (!view.copy || view.total!==total))
-    view.copy=el('div','actions tiny',btn('icon','复制回复',()=>copy(view.turn.answer),icon('Copy',15)),total?total.toLocaleString()+' tokens':'');
+  if (!t.running && (!view.copy || view.total!==total || !!old?.answer!==!!t.answer))
+    view.copy=el('div','actions tiny',t.answer?btn('icon','复制回复',()=>copy(view.turn.answer),icon('Copy',15)):null,
+      conversationTree.button(t.id),total?total.toLocaleString()+' tokens':'');
   view.total=total;
   reconcile(view.node,[view.question,view.meta,t.steps.length && view.details,
     view.answer || (t.running && el('div','muted row',el('span','busy-dot'),t.activity||'等待回复…')),
     t.error && el('div','error row',icon('AlertCircle'),t.error),t.files.length && view.actions,
-    t.answer && !t.running && view.copy].filter(Boolean));
+    !t.running && view.copy].filter(Boolean));
   return view;
 }
 async function changes(t) {
@@ -776,8 +947,8 @@ async function changes(t) {
     if (!file || !patch.isConnected || !$('subdialog').open) return;
     const ticket=++request;
     const active=()=>ticket===request && index===list.selectedIndex && patch.isConnected && $('subdialog').open;
-    if (patch.contains(document.activeElement)) patch.focus({preventScroll:true});
-    else if (document.activeElement===copyPatch) list.focus({preventScroll:true});
+    if (patch.contains(scope.activeElement)) patch.focus({preventScroll:true});
+    else if (scope.activeElement===copyPatch) list.focus({preventScroll:true});
     clearPatch(patch);
     source='';copyPatch.disabled=true;
     list.title=file.path;
@@ -808,6 +979,16 @@ async function changes(t) {
   const body=el('div','pad stack diff',
     el('div','row file-picker',list,...nav),el('div','row',stats,el('div','spacer'),wrap,copyPatch),patch);
   const heading=header('文件变更');
+  if(workbench){
+    const tab=mode=>{
+      $('subdialog').close();
+      workbench.file(list.value,mode==='local'?'':t.id,0,mode==='diff'?'diff':'editor');
+    };
+    body.insertBefore(el('div','studio-tools',
+      btn('soft','分屏查看差异',()=>tab('diff'),'分屏查看差异'),
+      btn('soft','编辑项目文件',()=>tab('local'),'编辑项目文件'),
+      btn('soft','编辑候选副本',()=>tab('copy'),'编辑候选副本')),patch);
+  }
   if (nav.length) heading.onkeydown=body.onkeydown=e=>{
     if (e.defaultPrevented || e.isComposing || e.keyCode===229 || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key!=='PageUp' && e.key!=='PageDown') return;
@@ -820,6 +1001,7 @@ async function changes(t) {
 }
 function badge(id) {
   const styles={claude:['cl','✳'],codex:['cx','❮❯'],agy:['ag','✦'],grok:['gr','◒'],deepseek:['ds','∿']};
+  if (isCodex(id)) id='codex';
   const item=Object.hasOwn(styles,id)?styles[id]:null;
   return item?el('span','agent-logo '+item[0],item[1]):el('span','agent-logo',icon('Server',18));
 }
@@ -1037,24 +1219,92 @@ function renderSettings() {
   const position=pane.scrollTop;
   const checking=S.providers.some(p=>p.checking);
   const label=btn('soft', '刷新连接',()=>call('refresh'),icon('RefreshCw',15),checking?'检查中…':'刷新连接');label.disabled=checking;
-  const official=S.providers.filter(p=>p.kind==='cli'), apis=S.providers.filter(p=>p.kind==='api');
-  let active=document.activeElement?.dataset.ref;
+  const official=S.providers.filter(p=>p.kind==='cli' && !isCodex(p.id)), codex=S.providers.filter(p=>isCodex(p.id)), apis=S.providers.filter(p=>p.kind==='api');
+  let active=scope.activeElement?.dataset.ref;
   pane.replaceChildren(
     el('h2','','模型与智能体'),
     el('div','row',el('h3','grow','官方客户端'),label),
     el('p','muted','通过官方命令行检查登录。只有客户端明确提供时才显示套餐。'),
-    el('div','cards',...official.map(providerCard)),
+    el('div','cards',...official.map(row=>providerCard(row))),
+    el('div','row',el('h3','grow','Codex 账号'),btn('soft','新建 Codex 账号',()=>accountEditor(),icon('Plus',15),'新建账号')),
+    el('p','muted','每个账号使用独立的配置目录和官方登录，对话与队列互不混用。Liny 不读取或复制登录凭据。'),
+    el('div','cards',...codex.map(row=>providerCard(row,codexAccount(row.id)))),
     el('div','row',el('h3','grow','模型 API'),btn('primary','添加模型 API',()=>sourceEditor(),icon('Plus'),'添加模型 API')),
     el('p','muted',S.protected?'密钥使用系统密钥库保护。API 计费与客户端订阅分开。':
       '系统密钥库不可用。密钥会保存为仅当前用户可读的本地文件。'),
-    apis.length?el('div','cards',...apis.map(providerCard)):
+    apis.length?el('div','cards',...apis.map(row=>providerCard(row))):
       btn('first-api','配置 DeepSeek',()=>sourceEditor(),badge('deepseek'),el('div','grow',el('strong','','DeepSeek'),
        el('small','muted','选择预设或添加兼容接口与本机服务')),icon('ChevronRight'))
   );
   pane.scrollTop=position;
   if (active) [...pane.querySelectorAll('[data-ref]')].find(x=>x.dataset.ref===active)?.focus({preventScroll:true});
 }
-function providerCard(row) {
+function quotaText(account,row) {
+  if (!row.enabled || row.checking) return '';
+  if (!account.quota) return '可用额度：未上报';
+  return '可用额度：'+account.quota.windows.map(({label,remaining,resetsAt})=>label+' 剩余 '+Math.round(remaining)+'%'+
+    (resetsAt?'（'+new Date(resetsAt*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})+' 重置）':'')).join(' · ');
+}
+function accountDetails(account,row) {
+  const action=(key,...args)=>{const b=btn(...args);b.dataset.ref=key+'-'+account.id;return b;};
+  const preferred=account.preferred?el('small','ok','默认账号'):
+    action('default','link','将 '+row.title+' 设为默认',async()=>{
+      await call('accountDefault',{id:account.id});
+      await refresh();
+      if (!current()) {chooseFirst();userChose=false;render();}
+      notify('新对话将默认使用 '+row.title);
+    },'设为默认');
+  if (!account.preferred) preferred.disabled=!row.enabled;
+  const check=action('check','link','刷新 '+row.title,()=>call('accountRefresh',{id:account.id}),'刷新状态');
+  check.disabled=!row.enabled || row.checking;
+  return [el('small','muted',(account.system?'系统默认位置：':'位置：')+account.home),el('small','muted',quotaText(account,row)),
+    el('div','actions',preferred,check,
+      action('login','link','复制 '+row.title+' 的登录命令',()=>copy(account.command),'复制登录命令'),
+      account.system?null:action('manage','link','管理 '+row.title,()=>accountEditor(account),'管理'))];
+}
+function accountEditor(account) {
+  const title=input(account?.title||'','例如 工作'),home=input(account?.home||'','留空则新建独立目录'),warning=el('small','error');
+  title.maxLength=40;
+  warning.setAttribute('role','alert');
+  home.disabled=!!account;
+  const active=()=>$('subdialog').open && title.isConnected;
+  const pick=account?null:btn('soft','选择已有的 Codex 配置目录',async()=>{
+    const folder=await call('accountFolder');
+    if (folder && active()) home.value=folder;
+  },icon('FolderOpen',15),'选择目录');
+  const save=btn('primary','保存账号',async()=>{
+    save.disabled=true;warning.textContent='';
+    try {
+      if (account) await call('accountRename',{id:account.id,title:title.value});
+      else await call('accountAdd',{title:title.value,home:home.value.trim()});
+    } catch (error) {
+      if (active()) warning.textContent=message(error);
+      else notify(error);
+      return;
+    } finally { save.disabled=false; }
+    if (active()) $('subdialog').close();
+    await refresh();
+    notify(account?'账号名称已保存':'账号已添加。如显示未登录，请复制登录命令到终端运行，再刷新状态。');
+  },account?'保存':'新建账号');
+  const remove=account?btn('danger','移除账号',async()=>{
+    remove.disabled=true;
+    try { await call('accountRemove',{id:account.id}); }
+    finally { remove.disabled=false; }
+    if (active()) $('subdialog').close();
+    if (!current()) userChose=false;
+    await refresh();
+    notify('已移除账号，历史对话和配置目录仍保留');
+  },icon('Trash2',15),'移除账号'):null;
+  title.onkeydown=e=>{if (e.key==='Enter' && !e.repeat && !e.isComposing && e.keyCode!==229) {e.preventDefault();save.click();}};
+  open('subdialog',header(account?'管理 Codex 账号':'新建 Codex 账号'),
+    el('div','pad stack',field('账号名称',title),field('配置目录（CODEX_HOME）',home,
+      account?'如需更换目录，请新建另一个账号。':'选择已登录过的目录可直接沿用原登录。新目录需要在终端登录一次。'),
+      pick?el('div','row',pick):null,
+      account?el('small','muted','移除后，正在执行的任务会继续完成，排队的任务会停止，不会改用其他账号。目录和其中的登录不会删除。'):null),
+    el('footer','actions pad',remove,warning,el('div','spacer'),btn('soft','取消',()=>$('subdialog').close(),'取消'),save));
+  title.focus();
+}
+function providerCard(row,account) {
   const sameName=S.providers.some(other=>other.id!==row.id && other.title===row.title);
   const title=sameName?row.title+' · '+row.id:row.title;
   const name=el('div','row heading',el('strong','ellipsis',title));
@@ -1072,7 +1322,8 @@ function providerCard(row) {
     await call('toggle',{id:row.id,enabled});
     await refresh();
   });on.dataset.ref='on-'+row.id;
-  return el('div','provider-card',badge(row.id),el('div','grow stack-sm',name,el('small','muted',summary)),
+  return el('div','provider-card',badge(row.id),el('div','grow stack-sm',name,el('small','muted',summary),
+    ...(account?accountDetails(account,row):[])),
     source?btn('soft','编辑 '+title,()=>sourceEditor(source),'编辑'):null,use,on);
 }
 const protocols={openai:'OpenAI Chat Completions',anthropic:'Anthropic Messages',gemini:'Gemini generateContent'};
@@ -1453,6 +1704,7 @@ function phoneStatus(){if (page==='phone') phoneDetails?.();}
 async function send() {
   const field=$('prompt'),original=field.value,text=original.trim();
   if (!S || switching || !text || !picks.length || $('send').dataset.busy==='1') return;
+  promptMenu.close();
   // The first message was accepted but its state refresh failed. Resolve the
   // new session before sending a follow-up, or an empty sid creates a second one.
   if (createdDraft && !S.selected) {
@@ -1468,14 +1720,17 @@ async function send() {
   // Leave the stored draft intact until acceptance, but let the next
   // keystroke start a separate message, even on a slow IPC round trip.
   field.value='';
-  if (document.activeElement===$('send')) field.focus();
+  if (scope.activeElement===$('send')) field.focus();
   $('send').dataset.busy='1';resize();
   try {
     let receipt;
     try {
-      const fast=codexFast && canChooseFast(provider('codex'),picks);
-      const targets=picks.map(t=>({...t,mode,...(t.provider==='codex' && {codexFast:fast})}));
-      receipt=await call('send',{sid,pid:project,prompt:text,targets,auto});
+      const targets=picks.map(t=>({...t,mode,...(isCodex(t.provider) && {codexFast:codexFast && fastFor(t)})}));
+      const pid=project,selectedAuto=auto;
+      const items=await pictures(draft);
+      receipt=await call('send',{sid,pid,prompt:text,targets,auto:selectedAuto,images:items.map(i=>i.url)});
+      if(!sid)try{localStorage.removeItem('choices.'+draft);}catch{}
+      if(items.length)savePictures(draft,(await pictures(draft)).filter(i=>!items.includes(i))).catch(notify);
     } catch (error) {
       const newer=drafts.read(draft);
       if (!newer) drafts.write(draft,original);
@@ -1499,9 +1754,9 @@ async function send() {
   } finally {$('send').dataset.busy='';resize();}
 }
 // Keep the wide layout preference separate from the temporary narrow drawer.
-const compactRail=globalThis.matchMedia?.('(max-width:580px)');
+const compactRail=pane?null:globalThis.matchMedia?.('(max-width:580px)');
 function setRail(open) {
-  const fromRail=document.activeElement?.closest?.('#rail');
+  const fromRail=scope.activeElement?.closest?.('#rail');
   const wasDrawer=drawer;
   if (compactRail?.matches) drawer=open;
   else {folded=!open;drawer=false;}
@@ -1517,14 +1772,14 @@ function setRail(open) {
   else if (!open && (wasDrawer || fromRail)) $('prompt').focus();
 }
 function resizeRail() {
-  setRail(!compactRail?.matches && !folded);
+  setRail(compactRail?.matches ? drawer : !folded);
   // Chromium can blur the focused search input as soon as the media query
   // hides it, before this change event is dispatched.
-  if (S && document.activeElement===document.body && !$('dialog').open && !$('subdialog').open)
+  if (S && scope.activeElement===document.body && !$('dialog').open && !$('subdialog').open)
     $('prompt').focus({preventScroll:true});
 }
 compactRail?.addEventListener('change',resizeRail);
-resizeRail();
+if(!pane)resizeRail();
 go('collapse',()=>setRail(compactRail?.matches?!drawer:folded));
 go('drawer-mask',()=>{setRail(false);$('prompt').focus();});
 go('new',()=>changeSession(''));
@@ -1533,12 +1788,14 @@ go('location',()=>call('showProject',{id:project}));
 go('settings',()=>settings());go('model-settings',()=>settings());go('choose-model',()=>settings());
 go('phones',()=>settings('phone'));go('team',()=>picker(true));go('target',()=>!picks.length && !enabled().some(p=>p.available)?settings():picker());
 go('codex-fast',()=>{
-  if (!canChooseFast(provider('codex'),picks)) return;
+  if (!picks.some(fastFor)) return;
   codexFast=!codexFast;userChose=true;render();
 });
 go('send',send);
 go('stop',()=>call('action',{id:S.current.turns.find(t=>t.canCancel).id,action:'cancel'}));
 go('changes',()=>changes(S.current.turns.findLast(t=>t.files.length)));
+go('workflows',()=>projectWorkflows.show());
+bindRepos({$,call,el,btn,field,input,select,open,header,notify,close});
 $('query').oninput=()=>queueSearch();
 $('query').onkeydown=e=>{
   if (e.isComposing || e.keyCode===229) return;
@@ -1568,10 +1825,15 @@ $('sessions').onkeydown=e=>{
   (rows[rows.indexOf(e.target)+(e.key==='ArrowDown'?1:-1)]||$('query')).focus();
 };
 $('mode').onchange=()=>{mode=$('mode').value;userChose=true;render();};
-$('auto').onchange=()=>{auto=$('auto').checked;userChose=true;};
+$('auto').onchange=()=>{auto=$('auto').checked;userChose=true;saveChoices();};
 $('prompt').oninput=draftChanged;
-$('prompt').onkeydown=e=>{if (e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229) {e.preventDefault();if (!e.repeat) send().catch(notify);}};
-document.onkeydown=e=>{
+$('prompt').onkeydown=e=>{
+  if (promptMenu.keydown(e)) return;
+  if (e.key==='Enter' && !e.shiftKey) {e.preventDefault();if (!e.repeat) send().catch(notify);}
+};
+const keyboard=e=>{
+  if(!pane && (e.target?.shadowRoot || e.target?.closest?.('.tty,.cm-editor')))return;
+  if(pane&&!(e.shiftKey&&e.key.toLowerCase()==='f'))return;
   if (e.defaultPrevented || e.isComposing || e.keyCode===229 || $('dialog').open || $('subdialog').open || !S) return;
   if (e.key==='Escape' && drawer) {e.preventDefault();setRail(false);$('prompt').focus();return;}
   if (e.ctrlKey || e.metaKey) {
@@ -1597,6 +1859,26 @@ $('subdialog').addEventListener('close',()=>{
   }
   $('editor').replaceChildren();
 });
-window.liny.subscribe(()=>refresh().catch(notify));
-refresh().then(()=>$('prompt').focus()).catch(notify);
+scope.addEventListener('keydown',keyboard);
+const controller={
+  focus:()=>$('prompt').focus({preventScroll:true}),
+  refresh:()=>refresh().catch(notify),
+  quote(text){
+    const field=$('prompt');
+    promptMenu.close();
+    field.value+=(field.value?'\n':'')+text+'\n';
+    draftChanged();field.focus();
+  },
+  sessions:()=>S.sessions,
+  dispose(){treeViews.delete(pane);promptMenu.close();clearTimeout(toastTimer);clearTimeout(searchTimer);scope.removeEventListener('keydown',keyboard);}
+};
+if(!pane){
+  workbench=mountStudio({home:controller,spawnChat,notify,openProject:addProject,
+    toggleRail:()=>setRail(compactRail?.matches?!drawer:folded)});
+  window.liny.subscribe(()=>{controller.refresh();workbench.update();});
+}
+refresh().then(()=>{if(!pane)workbench.focus();}).catch(notify);
+return controller;
+}
+chat(document,null);
 

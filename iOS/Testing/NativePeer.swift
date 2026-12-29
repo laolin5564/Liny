@@ -96,6 +96,7 @@ public func verifyNativePeer(
     let picked = unread.first { $0.pid == mobile && $0.title == "检查排版" }!
     precondition(picked.status == "已完成" && picked.attentionReason == "待合并")
     precondition(initial.supportsLiny2 && initial.providers.allSatisfy { $0.modes?.isEmpty == false })
+    try await verifyPromptCatalog(client, token: token, initial: initial, pid: mobile, sid: picked.id, other: desktop)
     let source = try await client.sources(token, id: picked.id)
     precondition(source.session.unread && source.turns.count == 2)
     precondition(source.journal?.sources == source.turns.map(\.id))
@@ -178,6 +179,42 @@ public func verifyNativePeer(
     precondition(sent.jids.count == 1 && sent == retry)
     try await verifyReviewRecovery(client, token: token, project: mobile, settle: settleReview)
     try await client.revoke(token)
+}
+
+private func verifyPromptCatalog(
+    _ client: LinkClient, token: String, initial: Catalog, pid: String, sid: String, other: String
+) async throws {
+    precondition(initial.promptTemplates == true)
+    let delta = try await client.pollState(token, known: KnownProviders(initial))
+    precondition(delta.promptTemplates == true)
+    let items = try await client.prompts(token, pid: pid, sid: "")
+    guard let template = items.first(where: { $0.command == "/phone-review" }),
+        let skill = items.first(where: { $0.command == "/skill:phone-triage" })
+    else { preconditionFailure("Missing iPhone project resources") }
+    precondition(template.kind == .prompt && template.description == "检查界面" && template.hint == "文件名")
+    precondition(skill.kind == .skill && skill.description.isEmpty && !skill.source.contains("Phone/Sample"))
+    let text = try await client.expandPrompt(token, pid: pid, sid: "", item: template, args: "\"A B\" C")
+    precondition(text == "检查 A B 和 C")
+    let inThread = try await client.prompts(token, pid: pid, sid: sid)
+    precondition(inThread.contains(skill))
+    let expanded = try await client.expandPrompt(token, pid: pid, sid: sid, item: skill, args: "样本 👩🏽‍💻")
+    precondition(expanded.hasSuffix("先核对复现步骤。\n\n样本 👩🏽‍💻"))
+    let elsewhere = try await client.prompts(token, pid: other, sid: "")
+    precondition(!elsewhere.contains(skill))
+    let stale = PhonePrompt(
+        id: template.id, version: "old", command: template.command, description: "", hint: "", source: "", kind: .prompt)
+    do {
+        _ = try await client.expandPrompt(token, pid: pid, sid: sid, item: stale, args: "")
+        preconditionFailure("Accepted a stale template")
+    } catch LinkFailure.rejected(let reason) {
+        precondition(reason.contains("变更") && reason.contains("重新选择"), "Expected an actionable stale selection error")
+    }
+    do {
+        _ = try await client.prompts(token, pid: other, sid: sid)
+        preconditionFailure("Cross-project prompt catalog")
+    } catch LinkFailure.rejected(let reason) {
+        precondition(!reason.isEmpty)
+    }
 }
 
 private func verifyOrchestration(

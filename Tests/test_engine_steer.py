@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import FakeMini, Probe, block_call, init, result, stream, uid
+from test_engine import FakeMini, LegacyProbe as Probe, block_call, init, result, stream, uid
 
 
 class InteractiveMini(FakeMini):

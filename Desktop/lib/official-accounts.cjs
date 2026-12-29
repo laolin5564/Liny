@@ -1,6 +1,7 @@
 'use strict'
 
 const { ClientError, check, executable, execute } = require('./official-process.cjs')
+const { verifyHome, codexQuota } = require('./accounts.cjs')
 
 const providers = [
   { id: 'claude', title: 'Claude Code', subtitle: 'Anthropic · Claude 账号' },
@@ -28,6 +29,13 @@ const knownPlans = {
 function authError(id, state) {
   const info = { key: '当前使用 API 密钥。', signedOut: '账号未登录或登录已过期。', unknown: '暂时无法确认官方账号登录。' }
   return new ClientError(info[state] + login[id], state)
+}
+// A plain "codex login" would sign in to the default account. These messages
+// also reach phones, so point to the desktop command without including a path.
+function accountError(error, home) {
+  if (home === undefined || !error.authState || !error.message.includes(login.codex)) return error
+  return new ClientError(error.message.replace(login.codex,
+    '请在电脑的「模型与设置」中复制该账号的登录命令，在终端登录后刷新。'), error.authState)
 }
 function verify(id, raw) {
   if (keyMode.test(raw)) throw authError(id, 'key')
@@ -72,9 +80,9 @@ function commands(raw) {
   return result
 }
 const clean = raw => raw.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-function checker(file, signal) {
+function checker(file, signal, home) {
   return async (args, timeout = 9000) => {
-    const { code, stdout, stderr } = await execute(file, args, { signal, timeout })
+    const { code, stdout, stderr } = await execute(file, args, { signal, timeout, home })
     return { code, stdout: clean(stdout), raw: clean(stdout + '\n' + stderr) }
   }
 }
@@ -150,7 +158,7 @@ function codexFastSupport(item) {
   return undefined
 }
 
-async function codex(info, query, file, signal, probing) {
+async function codex(info, query, file, signal, probing, { home, quota }) {
   const status = await query(['login', 'status'])
   verify('codex', status.raw)
   // Older clients may lack account/read. Use login status as a fallback, but
@@ -159,11 +167,16 @@ async function codex(info, query, file, signal, probing) {
   // Sending completes the check inside the app-server that owns the turn.
   if (!probing) return
   const pages = new Set(), found = []
-  let preferred, pendingId = 1
+  let preferred, pendingId = 1, readingQuota = false
   await optional(() => execute(file, ['app-server'], {
-    signal, input: initialize(), interactive: true, timeout: 9000,
+    signal, home, input: initialize(), interactive: true, timeout: quota ? 15000 : 9000,
     onFrame(frame, io) {
       if (frame.method || frame.id !== pendingId) return
+      if (readingQuota) {
+        // Optional metadata. Its absence says nothing about the login.
+        info.quota = frame.error ? null : codexQuota(frame.result)
+        return io.done()
+      }
       if (frame.error) {
         verify('codex', frame.error.message || '')
         return io.done()
@@ -183,7 +196,11 @@ async function codex(info, query, file, signal, probing) {
           found.push([model, item.displayName, codexFastSupport(item)])
         }
         models(info, found, preferred)
-        if (typeof nextCursor !== 'string' || !nextCursor || pages.has(nextCursor)) return io.done()
+        if (typeof nextCursor !== 'string' || !nextCursor || pages.has(nextCursor)) {
+          if (!quota) return io.done()
+          readingQuota = true
+          return io.send({ id: pendingId, method: 'account/rateLimits/read', params: {} })
+        }
         pages.add(nextCursor)
         io.send({ id: pendingId, method: 'model/list', params: { cursor: nextCursor } })
       }
@@ -253,21 +270,25 @@ async function grok(info, query) {
   return help.raw
 }
 
-async function inspect(id, signal, probing) {
+async function inspect(id, signal, probing, { home, quota } = {}) {
   check(signal)
   const provider = providers.find(p => p.id === id)
   if (!provider) throw new ClientError('不支持该官方客户端。')
   const info = { id, title: provider.title, available: false, authState: 'unknown', plan: '', version: '',
     message: '', models: [], defaultModel: '' }
   try {
-    const file = await executable(id, signal), query = checker(file, signal)
+    if (home !== undefined) {
+      if (id !== 'codex') throw new ClientError('只有 Codex 支持独立账号目录。')
+      await verifyHome(home)
+    }
+    const file = await executable(id, signal), query = checker(file, signal, home)
     if (probing) {
       const version = await optional(() => query(['--version']))
       info.version = version?.raw.match(/\b\d+\.\d+\.\d+\b/)?.[0] || ''
     }
     let help = ''
     if (id === 'claude') await claude(info, query, file, signal, probing)
-    if (id === 'codex') await codex(info, query, file, signal, probing)
+    if (id === 'codex') await codex(info, query, file, signal, probing, { home, quota })
     if (id === 'agy') await agy(info, query, probing)
     if (id === 'grok') help = await grok(info, query)
     check(signal)
@@ -277,7 +298,8 @@ async function inspect(id, signal, probing) {
       ? (info.plan ? info.plan + ' 已登录。' : '官方账号已登录。')
       : '可读取模型目录，当前 CLI 未提供明确的登录状态。'
     return { info, file, help }
-  } catch (e) {
+  } catch (error) {
+    const e = accountError(error, home)
     if (e.name === 'AbortError' || !probing) throw e
     if (e instanceof ClientError && e.authState) {
       info.authState = e.authState
@@ -288,4 +310,4 @@ async function inspect(id, signal, probing) {
   }
 }
 
-module.exports = { providers, inspect, initialize, readCodexAccount, checkCodexAccount, modelID, signedOut }
+module.exports = { providers, inspect, accountError,initialize, readCodexAccount, checkCodexAccount, modelID, signedOut }

@@ -2,6 +2,7 @@
 // 文件访问、工作副本、测试和采纳由 Liny 负责。本服务不执行用户命令。
 import { createServer } from 'node:http';
 import { json } from 'node:stream/consumers';
+import { pathToFileURL } from 'node:url';
 
 const path = 'navigation.js';
 const models = ['notes-a', 'notes-b'];
@@ -46,7 +47,7 @@ function reply({ model, messages, tools = [] }) {
   return { content: '未确认示例文件的改动，请检查工具输出。' };
 }
 
-const server = createServer(async (req, res) => {
+async function serve(req, res) {
   function send(status, value) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(value));
@@ -76,15 +77,20 @@ const server = createServer(async (req, res) => {
   } catch {
     send(400, { error: { message: '请发送 OpenAI Chat Completions 请求。' } });
   }
-});
+}
 
-server.on('error', error => {
-  console.error('无法启动星图笔记示例服务，请检查本机端口 19982。', error.code);
-  process.exitCode = 1;
-});
-server.listen(19982, '127.0.0.1', () => {
-  console.log('星图笔记 · http://127.0.0.1:19982/v1 · 两个固定候选 · Ctrl+C 停止');
-  console.log('打开 examples/star-notes，选择编辑模式，发送下面这句话');
-  console.log(task);
-  console.log('验收命令为 node verify.mjs');
-});
+export function createContestServer() { return createServer(serve); }
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const server = createContestServer();
+  server.on('error', error => {
+    console.error('无法启动星图笔记示例服务，请检查本机端口 19982。', error.code);
+    process.exitCode = 1;
+  });
+  server.listen(19982, '127.0.0.1', () => {
+    console.log('星图笔记 · http://127.0.0.1:19982/v1 · 两个固定候选 · Ctrl+C 停止');
+    console.log('打开 examples/star-notes，选择编辑模式，发送下面这句话');
+    console.log(task);
+    console.log('也可从手机填入 /skill:restore，在项目工作流中运行「返回列表回归测试」。');
+  });
+}

@@ -6,6 +6,57 @@ import select
 import socket
 import sys
 
+# 内部调度动作与身份字段，与 mcp_hub 保持一致。客户端在本地先拦住越权参数，
+# 真正的身份绑定仍由引擎在 hub 侧完成。
+INTERNAL_ACTIONS = (
+    "ask_user",
+    "propose_team",
+    "submit_plan",
+    "send_message",
+    "get_workspace",
+    "get_context",
+    "get_workflow",
+    "task_status",
+)
+IDENTITY_KEYS = frozenset(
+    {
+        "project_id",
+        "session_id",
+        "task_id",
+        "attempt_id",
+        "call_id",
+        "role",
+        "team",
+        "team_id",
+        "sender",
+        "member",
+        "actor",
+        "from",
+        "binding",
+    }
+)
+
+
+def _local_error(message, code="binding"):
+    receipt = {
+        "status": "error",
+        "call_id": None,
+        "result": None,
+        "error": {"code": code, "message": message},
+    }
+    print(
+        json.dumps(
+            {
+                "isError": True,
+                "content": [
+                    {"type": "text", "text": json.dumps(receipt, ensure_ascii=False)}
+                ],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 1
+
 
 def main(args):
     if not args:
@@ -33,7 +84,12 @@ def main(args):
                             sys.stdout.buffer.flush()
                         return 0
                     peer.sendall(data)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            print(
+                "本轮的 MCP 会话尚未建立或已结束；内部调度工具随会话提供。",
+                file=sys.stderr,
+            )
         print("请核对工具参数及本轮连接状态。", file=sys.stderr)
         return 1
 
@@ -41,12 +97,18 @@ def main(args):
 def _single(peer, args):
     if args == ["list"]:
         method, params = "tools/list", {}
+    elif args == ["diag"]:
+        method, params = "liny/diagnostics", {}
     elif len(args) in (2, 3) and args[0] == "call":
+        arguments = json.loads(args[2]) if len(args) == 3 else {}
+        if isinstance(arguments, dict):
+            leaked = sorted(set(arguments) & IDENTITY_KEYS)
+            if leaked:
+                return _local_error(
+                    "调用身份由引擎绑定，模型只能提供业务参数：" + "、".join(leaked)
+                )
         method = "tools/call"
-        params = {
-            "name": args[1],
-            "arguments": json.loads(args[2]) if len(args) == 3 else {},
-        }
+        params = {"name": args[1], "arguments": arguments}
     else:
         return 2
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}

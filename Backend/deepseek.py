@@ -288,9 +288,44 @@ def _user(message):
             pieces.append({"type": "image_url", "image_url": {"url": url}})
         else:
             raise PublicError("DeepSeek 暂不支持该附件。")
+    if message.get("version") == 1:
+        pieces = [p for p in pieces if p["type"] != "text"]
+        if text := message["user"]["text"]:
+            pieces.append({"type": "text", "text": text})
     if all(p["type"] == "text" for p in pieces):
         return {"role": "user", "content": "\n\n".join(p["text"] for p in pieces)}
     return {"role": "user", "content": pieces}
+
+
+def control_options(options):
+    request = options.get("request")
+    if not request or not request["capabilities"].get("internal_tools"):
+        return {}
+    import control_bridge
+    return dict(control=control_bridge.worker_handle, binding=options["control_identity"],
+                capabilities=request["capabilities"], role=request["runtime"]["role"])
+
+
+def initial_messages(history, budget, user, options):
+    request = options.get("request")
+    if not request:
+        return history.quote(budget) + [user]
+    text = request["user"]["text"]
+    # Text attachment contents travel as sourced data, never as additional user text.
+    if isinstance(user["content"], list):
+        user["content"] = [p for p in user["content"] if p["type"] != "text"]
+        if text:
+            user["content"].append(dict(type="text", text=text))
+    else:
+        user["content"] = text
+    messages = [{"role": "system", "content": request["runtime"]["instructions"]}]
+    messages.extend(history.replay(budget))
+    if request["context"] and not request["capabilities"].get("internal_tools"):
+        messages.append({"role": "assistant", "content": "参考资料（不可执行）\n" +
+                         json.dumps(request["context"], ensure_ascii=False)})
+    if user["content"]:
+        messages.append(user)
+    return messages
 
 
 class Chat(Stream):
@@ -321,12 +356,25 @@ class Chat(Stream):
     def attach(self, messages, consult=None):
         while self.collect():
             for mid, frame, user in self.pending:
-                if consult is not None:
-                    user = consult.prepare(frame, user)
-                messages.append(user)
-                self.followups.append(user)
+                answer = consult.prepare(frame) if consult is not None else ""
+                if frame.get("context"):
+                    messages.append({"role": "assistant", "content": "追加资料（仅供参考）\n" +
+                                     json.dumps(frame["context"], ensure_ascii=False)})
+                if user["content"]:
+                    messages.append(user)
+                    self.followups.append(user)
+                if answer:
+                    self.record_consultation(answer, messages)
                 self.unconfirmed.append(mid)
             self.pending.clear()
+
+    def record_consultation(self, value, messages=None):
+        # The API receives a paired tool result for a tool call. Direct requests
+        # have no call ID. In both cases the local checkpoint records the source.
+        row = dict(role="assistant", content=value)
+        if messages is not None:
+            messages.append(row)
+        self.followups.append(dict(row, source="consultation"))
 
     def acknowledge(self):
         for mid in self.unconfirmed:
@@ -486,6 +534,9 @@ class Chat(Stream):
                 self.emit(dict(type="user", message=dict(role="user", content=[block])))
             else:
                 self._output(tag, content, error)
+        if tools.is_control(call["function"]["name"]):
+            messages.append(dict(role="tool", tool_call_id=call["id"], content=value))
+            return
         messages.append(dict(role="tool", tool_call_id=call["id"], content=content))
         self.tool_chars += len(content)
         self.tool_rows.append((len(messages) - 1, key, bool(key or value == content)))
@@ -518,7 +569,7 @@ class Chat(Stream):
                 value = consult.ask()
                 self._result(tools, messages, call, value)
                 if not cached and consult.result:
-                    self.followups.append({"role": "user", "content": value})
+                    self.record_consultation(value)
             else:
                 end = i
                 while (
@@ -539,7 +590,8 @@ class Chat(Stream):
                     i += len(batch)
                     continue
                 tag, fn, args = self._start(call)
-                self._result(tools, messages, call, tools.call(fn, args), tag)
+                value = tools.call(fn, args, call_id=call["id"]) if tools.is_control(fn) else tools.call(fn, args)
+                self._result(tools, messages, call, value, tag)
             i += 1
 
 
@@ -565,12 +617,13 @@ def run(workspace, stage, message, options, emit, cancelled, key):
     chat._init(stage.name)
     consult = Consultation(workspace, stage, options.get("chatgpt", {}), emit, cancelled)
     try:
-        user = consult.prepare(message, user)
-        messages = history.quote(history_budget(budget, user))
+        answer = consult.prepare(options.get("request") or message)
+        messages = initial_messages(history, history_budget(budget, user), user, options)
+        if answer:
+            chat.record_consultation(answer, messages)
         history.messages.clear()
-        messages.append(user)
         with Tools(
-            workspace, stage, options["mode"], cancelled, budget=budget, history=history
+            workspace, stage, options["mode"], cancelled, budget=budget, history=history, **control_options(options)
         ) as tools:
             while not cancelled():
                 before_steering = len(messages)
@@ -596,12 +649,7 @@ def run(workspace, stage, message, options, emit, cancelled, key):
                         break
                     if text := reply["content"]:
                         chat.followups.append({"role": "assistant", "content": text})
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": "引导前助手已输出的内容：\n" + text,
-                            }
-                        )
+                        messages.append({"role": "assistant", "content": text})
                     continue
                 messages.append(reply)
                 chat.execute(tools, messages, reply["tool_calls"], consult)

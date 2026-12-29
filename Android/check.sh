@@ -13,7 +13,12 @@ node Android/web/prepare.mjs "$TMP/web"
 node --check "$TMP/web/app.js"
 node --check "$TMP/web/bridge.js"
 CP="$ZXING:$OUT/lib/json-20250517.jar"
-javac -encoding UTF-8 -d "$TMP" -cp "$CP" Android/src/org/liny/phone/{PhoneLink,QrDecoder,PairingState,DraftWriter}.java Android/test/*.java
+# Ignore numbered Finder copies that declare the same public class.
+tests=()
+for test_source in Android/test/*.java; do
+    [[ "$test_source" =~ [[:space:]][0-9]+\.java$ ]] || tests+=("$test_source")
+done
+javac -encoding UTF-8 -d "$TMP" -cp "$CP" Android/src/org/liny/phone/{PhoneLink,QrDecoder,PairingState,DraftWriter}.java "${tests[@]}"
 
 java -cp "$TMP:$CP" org.liny.phone.DraftWriterTest
 

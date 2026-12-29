@@ -63,6 +63,25 @@ test("pair, read, diff, apply, undo, cancel and revoke over loopback", async t =
   await other("/state");
 });
 
+test("phone prompt browsing and expansion keep unread state and reject stale, cross-project or extra fields", async t => {
+  const pair = await phone(t);
+  const legacy = await pair();
+  assert.equal((await legacy("/state")).promptTemplates, undefined);
+  const call = await pair(code2);
+  const { promptTemplates, sessions, projects } = await call("/state");
+  assert.equal(promptTemplates, true);
+  const ctx = { pid: sessions[0].pid, sid: sessions[0].id };
+  const { items } = await call("/prompts", ctx);
+  assert.deepEqual(items.map(i => i.kind), ["skill", "prompt"]);
+  const { id, version } = items[1];
+  const body = { ...ctx, id, version, args: '"A B"  C' };
+  assert.equal((await call("/prompt", body)).text, '请审查 "A B"  C');
+  await call("/prompt", { ...body, version: "stale" }, 400);
+  await call("/prompt", { ...body, requestID: "unexpected" }, 400);
+  await call("/prompts", { ...ctx, pid: projects[1].id }, 400);
+  assert.deepEqual((await call("/state")).sessions, sessions);
+});
+
 test("project routing, unread isolation and pending review across a follow-up", async t => {
   const call = await (await phone(t))();
   const { projects, sessions } = await call("/state");

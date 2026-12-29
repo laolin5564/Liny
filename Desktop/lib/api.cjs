@@ -112,7 +112,7 @@ async function directory(profile, { signal } = {}) {
 }
 
 async function run({
-  profile, model = "", prompt, history = [], cwd, mode = "ask", signal,
+  profile, model = "", prompt, images = [], history = [], cwd, mode = "ask", signal,
   onText = () => {}, onStep = () => {},
 }) {
   const { payload, parse } = require("./api-protocols.cjs");
@@ -127,7 +127,7 @@ async function run({
   const messages = history.filter(m => ["user", "assistant"].includes(m?.role) &&
       typeof m.content === "string" && m.content.trim())
     .map(m => ({ role: m.role, content: redact(m.content, cfg.apiKey) }));
-  messages.push({ role: "user", content: redact(prompt, cfg.apiKey) });
+  messages.push({ role: "user", content: redact(prompt, cfg.apiKey), ...(images.length ? {images} : {}) });
   const tools = cfg.tools && cwd ? await projectTools({ cwd, mode, signal, onStep, key: cfg.apiKey }) : null;
   const usage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, writeTokens: 0 };
   let text = "";

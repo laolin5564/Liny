@@ -1,12 +1,14 @@
 """Condense visible conversation history. Pure text work, no files and no models.
 
 Only an explicit list of public fields is read. Private roles, tool logs,
-acceptance output and model reasoning never reach a summary. Every excerpt says
-which turn it came from, and who said it: the user, a model, or Liny itself.
+acceptance output, internal continuations, tool receipts, quoted references and
+model reasoning never pose as user input. Every excerpt says which turn it came
+from, and who said it: the user, a model, or Liny itself.
 
 Besides the documented role, text and provider, messages built by entries() may
-carry a round number, a non-final status, a merge note and a guidance mark. The
-"engine" role holds recorded facts, which only appear in condensed output.
+carry a round number, a non-final status, a merge note, sanitized attachments,
+a source tag and a guidance mark. The "engine" role holds recorded facts, which
+only appear in condensed output.
 """
 
 from __future__ import annotations
@@ -18,6 +20,79 @@ from collections import defaultdict, deque
 import team_brief
 
 FINISHED = ("done", "cancelled", "error")
+PUBLIC_ROLES = ("user", "assistant")
+VISIBLE_ROLES = ("user", "assistant", "engine")
+PRIVATE_ROLES = frozenset({"system", "developer", "thinking", "reasoning"})
+INTERNAL_SOURCES = frozenset({
+    "internal",
+    "internal_continuation",
+    "continuation",
+    "auto_continuation",
+    "goal_continuation",
+    "goal_auto",
+    "system_continuation",
+    "system_retry",
+    "delegation",
+    "team_delegation",
+    "assignment",
+    "synthesis",
+    "auto_synthesis",
+    "relay",
+    "review",
+    "competition",
+    "member_forward",
+    "host_message",
+    "crew_message",
+    "internal_advance",
+    "handover",
+    "fallback",
+    "retry",
+    "auto_retry",
+    "scheduler",
+    "orchestrator",
+})
+TOOL_SOURCES = frozenset({
+    "tool",
+    "tool_result",
+    "tool_receipt",
+    "tool_output",
+    "tool_call",
+    "control",
+    "control_receipt",
+    "control_result",
+    "function",
+    "function_response",
+})
+REFERENCE_SOURCES = frozenset({
+    "reference",
+    "citation",
+    "session_ref",
+    "session_refs",
+    "memory",
+    "project_memory",
+    "history",
+    "quoted_history",
+    "imported_history",
+    "context",
+    "task_context",
+    "workspace_context",
+    "workflow",
+})
+USER_SOURCES = frozenset({
+    "user",
+    "user_feedback",
+    "user_input",
+    "user_steer",
+    "steer",
+    "user_answer",
+    "answer",
+    "human",
+})
+ATTACHMENT_KINDS = {
+    "image": "图片",
+    "file": "文件",
+    "reference": "项目文件",
+}
 UNFINISHED = {
     "cancelled": "本轮已停止，非最终结果",
     "error": "本轮执行失败，非最终结果",
@@ -38,13 +113,15 @@ ENDING = 1200
 OPENING = 2200
 MAX_POINTS = 6  # Per message and priority. A long list must not crowd out others.
 MIN_DIGEST = 800
+USER_WHOLE = 1200  # Encoded size of a request that is kept word for word.
+USER_EXCERPT = 400  # Older, longer requests without a key point.
 MARKER = 24  # Upper bound for the omission marker inside an excerpt.
 
 NOTICE = (
     "（部分旧消息已省略。节选均标明来源。用户更正以较新的为准，"
     "模型陈述未经核实，引擎记录为 Liny 保存的实际状态。）"
 )
-HEADINGS = ("开头的问题", "关键内容，按时间排列", "近期原文")
+HEADINGS = ("开头的问题", "关键内容，按时间排列", "较早原文，其间的答复有省略", "近期原文")
 
 _EXPLICIT = re.compile(
     r"更正|纠正|说错|写错|记错|作废|不再(?:使用|采用|需要)|以[这此本][次条版]?为准|"
@@ -139,6 +216,217 @@ def _line(value, row, length):
     return text if len(text) <= length else text[: length - 1] + "…"
 
 
+def _norm_tag(value):
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower().replace("-", "_")
+
+
+def _is_private(item):
+    if not isinstance(item, dict):
+        return True
+    for key in (
+        "hidden",
+        "isHidden",
+        "isPrivate",
+        "isMeta",
+        "isCompactSummary",
+        "isSidechain",
+        "isThinking",
+        "isReasoning",
+    ):
+        if item.get(key):
+            return True
+    if item.get("isVisible") is False or item.get("isVisibleInTranscript") is False:
+        return True
+    if _norm_tag(item.get("visibility")) in ("private", "hidden"):
+        return True
+    return False
+
+
+def _attachment_name(item, row=None):
+    project = str(row.get("project") or "") if isinstance(row, dict) else ""
+    if isinstance(item, str):
+        raw = item
+    elif isinstance(item, dict):
+        raw = item.get("name")
+        if not isinstance(raw, str) or not raw.strip():
+            path = item.get("path")
+            if isinstance(path, str) and path.strip():
+                prefix = project.rstrip("/") + "/" if project else ""
+                if prefix and path.startswith(prefix):
+                    raw = path[len(prefix) :]
+                elif not path.startswith(("/", "~")) and ".." not in path.split("/"):
+                    raw = path
+                else:
+                    raw = path.rsplit("/", 1)[-1]
+            else:
+                raw = ""
+    else:
+        return ""
+    if not isinstance(raw, str):
+        return ""
+    text = redact(raw)
+    if project:
+        text = text.replace(project, "[项目]")
+    text = _flat(_LOCAL_PATH.sub("[本机路径]", text))
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
+def _attachments(items, row=None):
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if isinstance(item, dict):
+            kind = _norm_tag(item.get("kind") or item.get("type"))
+            if kind in ("image_url", "local_image", "input_image"):
+                kind = "image"
+            elif kind not in ATTACHMENT_KINDS:
+                kind = "attachment"
+            name = _attachment_name(item, row)
+            entry = {"kind": kind}
+            if name:
+                entry["name"] = name
+            result.append(entry)
+        elif isinstance(item, str) and item.strip():
+            name = _attachment_name(item, row)
+            if name:
+                result.append({"kind": "attachment", "name": name})
+    return result
+
+
+def _attachment_note(attachments):
+    if not attachments:
+        return ""
+    parts = []
+    for item in attachments[:6]:
+        label = ATTACHMENT_KINDS.get(item.get("kind"), "附件")
+        name = item.get("name")
+        parts.append(f"{label} {name}" if name else label)
+    more = f" 等 {len(attachments)} 项" if len(attachments) > 6 else ""
+    return f"〔附件：{'、'.join(parts)}{more}〕"
+
+
+def _classify(message):
+    """Return (normalized_role, source_tag) for a message or context fragment."""
+    if _is_private(message):
+        return None, ""
+    role = _norm_tag(message.get("role"))
+    if role in PRIVATE_ROLES:
+        return None, ""
+    source = _norm_tag(
+        message.get("source") or message.get("origin") or message.get("inputSource")
+    )
+    kind = _norm_tag(
+        message.get("kind") or message.get("inputKind") or message.get("type")
+    )
+    if (
+        role in TOOL_SOURCES
+        or source in TOOL_SOURCES
+        or kind in TOOL_SOURCES
+        or message.get("tool_call_id")
+        or message.get("tool_use_id")
+        or (message.get("call_id") and message.get("status") and role != "assistant")
+    ):
+        return "tool", source or kind or role or "tool_receipt"
+    if (
+        role in REFERENCE_SOURCES
+        or source in REFERENCE_SOURCES
+        or kind in REFERENCE_SOURCES
+    ):
+        return "reference", source or kind or role or "reference"
+    if role == "engine" or source == "engine":
+        return "engine", source or "engine"
+    if role == "assistant":
+        if (
+            message.get("internal") is True
+            or message.get("isInternal") is True
+            or _norm_tag(message.get("visibility")) == "internal"
+        ):
+            return "internal", source or kind or "internal"
+        return "assistant", source or "assistant"
+    if (
+        role in INTERNAL_SOURCES
+        or source in INTERNAL_SOURCES
+        or kind in INTERNAL_SOURCES
+        or message.get("internal") is True
+        or message.get("isInternal") is True
+        or _norm_tag(message.get("visibility")) == "internal"
+    ):
+        return "internal", source or kind or role or "internal"
+    if role == "user":
+        return "user", source or ("steer" if kind == "steer" else "user")
+    return None, ""
+
+
+def classify(message):
+    """Identify the origin role: user, assistant, engine, internal, tool, reference, or None."""
+    return _classify(message)[0]
+
+
+def _turn_origin(row):
+    """Identify the origin of a stored turn's prompt using metadata only."""
+    source = _norm_tag(
+        row.get("source") or row.get("origin") or row.get("inputSource")
+    )
+    kind = _norm_tag(row.get("inputKind") or row.get("turnKind") or row.get("kind"))
+    if source in TOOL_SOURCES or kind in TOOL_SOURCES:
+        return "tool", source or kind or "tool_receipt"
+    if source in REFERENCE_SOURCES or kind in REFERENCE_SOURCES:
+        return "reference", source or kind or "reference"
+    if (
+        source in INTERNAL_SOURCES
+        or kind in INTERNAL_SOURCES
+        or row.get("internal") is True
+        or row.get("isInternal") is True
+    ):
+        return "internal", source or kind or "internal_continuation"
+    if row.get("_parent"):
+        return "internal", "subagent"
+    if row.get("_goalOrigin") in ("auto_retry", "internal_advance"):
+        return "internal", "goal_continuation"
+    if row.get("_goalOrigin") == "user_feedback":
+        return "user", "user_feedback"
+    if source in USER_SOURCES or kind in USER_SOURCES:
+        return "user", source or kind or "user"
+    goal = row.get("goal")
+    if isinstance(goal, dict):
+        if goal.get("previousJID") or (isinstance(goal.get("round"), int) and goal["round"] > 1):
+            return "internal", "goal_continuation"
+    return "user", "user"
+
+
+def turn_prompt(row):
+    """Return the prompt's role, source and verbatim text for all history consumers."""
+    role, source = _turn_origin(row)
+    text = row.get("prompt")
+    if role == "user" and source == "user_feedback" and isinstance(row.get("_goalFeedback"), str):
+        text = row["_goalFeedback"]
+    return role, source, text if isinstance(text, str) else ""
+
+
+def steer_origin(block):
+    if block.get("crewMessage"):
+        return "internal", "crew_message"
+    return _classify({**block, "role": "user"})
+
+
+def _message_text(message):
+    text = message.get("text")
+    if isinstance(text, str):
+        return text
+    data = message.get("data")
+    if isinstance(data, str):
+        return data
+    if isinstance(data, dict):
+        for key in ("text", "summary", "excerpt", "detail", "message"):
+            value = data.get(key)
+            if isinstance(value, str):
+                return value
+    return ""
+
+
 def _reply(block, row):
     """Return (reply, merge note) of a member that answered, else (None, "")."""
     if block.get("kind") not in ("consult", "subagent"):
@@ -160,6 +448,27 @@ def _reply(block, row):
     return (detail, _line(note, row, 300)) if detail.strip() else (None, "")
 
 
+def check_facts(checks, project):
+    """Summarize checks without copying project scripts or logs into model history."""
+    latest = {}
+    for check in checks if isinstance(checks, list) else []:
+        if isinstance(check, dict):
+            workflow = "workflowID" in check
+            key = (workflow, str(check.get("workflowID" if workflow else "command") or ""))
+            latest.pop(key, None)
+            latest[key] = check
+    scope = {"project": project}
+    for (workflow, key), check in list(latest.items())[-3:]:
+        state = CHECKS.get(check.get("state"), "状态未知")
+        if workflow:
+            text = f"项目工作流「{_line(check.get('workflowName') or key, scope, 160)}」{state}"
+        else:
+            text = f"实际验收{state}，命令 {_line(key, scope, 160) or '未记录'}"
+        if check.get("exitCode") is not None:
+            text += f"，退出码 {_line(str(check['exitCode']), scope, 12)}"
+        yield 1, text
+
+
 def _facts(row):
     """What Liny itself recorded, as (priority, text). Command output stays out."""
     result = []
@@ -174,19 +483,7 @@ def _facts(row):
         result.append(
             (1, UNFINISHED[row["phase"]] + (f"。原因：{reason}" if reason else ""))
         )
-    latest = {}
-    checks = row.get("verifications")
-    for check in checks if isinstance(checks, list) else []:
-        if isinstance(check, dict):
-            command = str(check.get("command") or "")
-            latest.pop(command, None)
-            latest[command] = check
-    for command, check in list(latest.items())[-3:]:
-        state = CHECKS.get(check.get("state"), "状态未知")
-        text = f"实际验收{state}，命令 {_line(command, row, 160) or '未记录'}"
-        if check.get("exitCode") is not None:
-            text += f"，退出码 {_line(str(check['exitCode']), row, 12)}"
-        result.append((1, text))
+    result.extend(check_facts(row.get("verifications"), row.get("project")))
     groups = {}
     for rank, path, state, _ in team_brief._file_states(row):
         if done or rank != 1:  # An unfinished turn has no candidate to merge.
@@ -220,33 +517,100 @@ def entries(row, number):
     elif phase != "done":
         common["status"] = UNFINISHED[phase]
     result, merges = [], []
-    question = row.get("prompt") or ""
-    if row.get("assignment"):
-        question = "本轮分工：" + row["assignment"] + "\n" + question
-    if question.strip():
-        result.append({"role": "user", "text": question, **common})
+    origin_role, source_tag, question = turn_prompt(row)
+    attachments = _attachments(row.get("attachments"), row)
+    if question.strip() or (origin_role in ("user", "internal") and attachments):
+        entry = {"role": origin_role, "text": question, **common}
+        if origin_role != "user" or source_tag not in ("", "user"):
+            entry["source"] = source_tag
+        if attachments:
+            entry["attachments"] = attachments
+        result.append(entry)
+    assignment = row.get("assignment")
+    if isinstance(assignment, str) and assignment.strip():
+        result.append(
+            {
+                "role": "internal",
+                "source": "assignment",
+                "text": "本轮分工：" + assignment,
+                **common,
+            }
+        )
+    seen_blocks = set()
     for block in row.get("blocks") or []:
-        if not isinstance(block, dict):
+        if _is_private(block):
             continue
+        kind = _norm_tag(block.get("kind"))
+        block_id = block.get("id")
         reply, merge = _reply(block, row)
         if reply is not None:
             provider = block.get("provider") or "codex"
+            if isinstance(block_id, str) and block_id:
+                sig = (block_id, kind, provider, block.get("state"), reply, merge)
+                if sig in seen_blocks:
+                    continue
+                seen_blocks.add(sig)
             message = {"role": "assistant", "provider": provider, "text": reply, **common}
             if merge:
                 message["merge"] = merge
                 merges.append((1, f"{_title(provider)} 的改动：{merge}"))
             result.append(message)
             continue
-        text = block.get("body")
-        if not isinstance(text, str) or not text.strip():
+        if kind in TOOL_SOURCES:
             continue
-        if block.get("kind") == "text":
+        text = block.get("body") if isinstance(block.get("body"), str) else ""
+        if kind == "text":
+            block_role = _norm_tag(block.get("role") or "assistant")
+            if block_role != "assistant" or not text.strip():
+                continue
             provider = row.get("provider") or "claude"
+            if isinstance(block_id, str) and block_id:
+                sig = (block_id, kind, provider, block.get("state"), text, "")
+                if sig in seen_blocks:
+                    continue
+                seen_blocks.add(sig)
             result.append(
                 {"role": "assistant", "provider": provider, "text": text, **common}
             )
-        elif block.get("kind") == "steer" and block.get("state") == "sent":
-            result.append({"role": "user", "kind": "steer", "text": text, **common})
+        elif kind == "steer" and block.get("state") == "sent":
+            steer_attachments = _attachments(block.get("attachments"), row)
+            if not text.strip() and not steer_attachments:
+                continue
+            steer_role, steer_source = steer_origin(block)
+            if steer_role is None:
+                continue
+            if isinstance(block_id, str) and block_id:
+                sig = (
+                    block_id,
+                    kind,
+                    steer_role,
+                    steer_source,
+                    text,
+                    _json(steer_attachments) if steer_attachments else "",
+                )
+                if sig in seen_blocks:
+                    continue
+                seen_blocks.add(sig)
+            entry = {"role": steer_role, "kind": "steer", "text": text, **common}
+            if steer_role != "user":
+                entry["source"] = steer_source or "internal_steer"
+            if steer_attachments:
+                entry["attachments"] = steer_attachments
+            result.append(entry)
+        elif kind in INTERNAL_SOURCES and text.strip():
+            if isinstance(block_id, str) and block_id:
+                sig = (block_id, kind, "internal", "", text, "")
+                if sig in seen_blocks:
+                    continue
+                seen_blocks.add(sig)
+            result.append({"role": "internal", "source": kind, "text": text, **common})
+        elif kind in REFERENCE_SOURCES and text.strip():
+            if isinstance(block_id, str) and block_id:
+                sig = (block_id, kind, "reference", "", text, "")
+                if sig in seen_blocks:
+                    continue
+                seen_blocks.add(sig)
+            result.append({"role": "reference", "source": kind, "text": text, **common})
     if phase != "done" and not any(
         m["role"] == "assistant" and visible_answer(m["text"]).strip() for m in result
     ):
@@ -270,22 +634,52 @@ def visible_answer(text):
 
 
 def clean(messages):
-    """Drop unknown roles, reasoning and credentials. Remember original positions."""
+    """Classify origins, drop private roles/reasoning/credentials, and dedupe replays."""
     result = []
+    seen = set()
     for number, message in enumerate(messages, 1):
-        if not isinstance(message, dict) or message.get("role") not in (
-            "user", "assistant", "engine",
-        ):
+        role, source = _classify(message)
+        if role is None:
             continue
-        text = message.get("text")
-        if not isinstance(text, str):
-            continue
-        if message["role"] == "assistant":
+        text = _message_text(message)
+        attachments = _attachments(message.get("attachments"))
+        if role == "assistant":
             text = visible_answer(text)
         text = redact(text)
-        if text.strip():
-            result.append({"number": number, **message, "text": text})
+        if not text.strip() and not (role in ("user", "internal") and attachments):
+            continue
+        mid = (
+            message.get("id")
+            or message.get("message_id")
+            or message.get("uuid")
+            or message.get("call_id")
+        )
+        if isinstance(mid, str) and mid:
+            sig = (
+                mid,
+                role,
+                source,
+                message.get("provider") or "",
+                text,
+                _json(attachments) if attachments else "",
+            )
+            if sig in seen:
+                continue
+            seen.add(sig)
+        cleaned = {"number": number, **message, "role": role, "text": text}
+        if source and not cleaned.get("source"):
+            cleaned["source"] = source
+        if attachments:
+            cleaned["attachments"] = attachments
+        elif "attachments" in cleaned:
+            cleaned.pop("attachments")
+        result.append(cleaned)
     return result
+
+
+def visible(messages):
+    """Only real user and assistant messages, excluding internal, tool and reference entries."""
+    return [m for m in clean(messages) if m["role"] in PUBLIC_ROLES]
 
 
 def _json(value):
@@ -293,19 +687,25 @@ def _json(value):
 
 
 def _public(message):
-    return {
+    out = {
         key: message[key]
         for key in ("role", "provider", "status", "merge")
         if message.get(key)
     }
+    if message.get("attachments"):
+        out["attachments"] = message["attachments"]
+    return out
 
 
 def lines(messages):
-    """The unabridged format: one JSON object per visible message."""
+    """The unabridged format: one JSON object per visible user or assistant message."""
+    return _visible_lines(clean(messages))
+
+
+def _visible_lines(messages):
     return [
         _json({**_public(m), "text": m["text"]})
-        for m in messages
-        if m["role"] != "engine"
+        for m in messages if m["role"] in PUBLIC_ROLES
     ]
 
 
@@ -357,7 +757,7 @@ def _ending(text):
 # Key points
 
 
-def _around(text, start, length):
+def around(text, start, length):
     if len(text) <= length:
         return text
     begin = max(0, min(start - length // 4, len(text) - length))
@@ -377,7 +777,7 @@ def _signals(text, rules):
                     and segment[-1] not in "。！？!?；;"
                 ):
                     segment += " " + segments[index + 1]  # A heading and its content.
-                yield tier, label, _around(segment, hit.start(), POINT)
+                yield tier, label, around(segment, hit.start(), POINT)
                 break
 
 
@@ -385,6 +785,8 @@ def _points(messages):
     result = []
     for index, message in enumerate(messages):
         role, text = message["role"], message["text"]
+        if role not in VISIBLE_ROLES:
+            continue
         if role == "engine":
             hits = [(message.get("tier", 1), "引擎记录", text)]
         elif role == "assistant":
@@ -393,7 +795,7 @@ def _points(messages):
             flat = _flat(text)
             hit = _EXPLICIT.search(flat)
             start = hit.start() if hit else 0
-            hits = [(0 if hit else 1, "已送达的引导", _around(flat, start, GUIDANCE))]
+            hits = [(0 if hit else 1, "已送达的引导", around(flat, start, GUIDANCE))] if flat else []
             if len(flat) > GUIDANCE:
                 hits.extend(_signals(text, USER_RULES))
         else:
@@ -468,7 +870,7 @@ def _positions(messages):
         i for i, m in enumerate(messages)
         if m["role"] == "user" and m.get("kind") != "steer"
     ]
-    spoken = [i for i, m in enumerate(messages) if m["role"] != "engine"]
+    spoken = [i for i, m in enumerate(messages) if m["role"] in PUBLIC_ROLES]
     return users, spoken
 
 
@@ -487,15 +889,18 @@ def compact(messages, budget):
     """Quote everything if it fits, else the goal, key points and recent messages.
 
     The result never exceeds budget characters. The latest request is reserved
-    before any answer, so that a very long reply cannot push it out.
+    before any answer, so that a very long reply cannot push it out. Earlier
+    user messages come next: they are short, and only the user can restate them.
     """
     if budget <= 0:
         return ""
     messages = clean(messages)
-    joined = "\n".join(lines(messages))
+    joined = "\n".join(_visible_lines(messages))
     if len(joined) <= budget:
         return joined
     users, spoken = _positions(messages)
+    if not spoken:
+        return ""
 
     def quote(index, room, tail=None):
         message = messages[index]
@@ -507,7 +912,14 @@ def compact(messages, budget):
                 return whole, None
         if tail is None:
             return "", ""
-        return _fitted(record, "节选", text, room, tail)
+        if text:
+            line, excerpt = _fitted(record, "节选", text, room, tail)
+            if line:
+                return line, excerpt
+            if "attachments" in record:
+                trimmed = {k: v for k, v in record.items() if k != "attachments"}
+                return _fitted(trimmed, "节选", text, room, tail)
+        return "", ""
 
     if budget < MIN_DIGEST:
         if users and users[-1] != spoken[-1]:
@@ -520,13 +932,18 @@ def compact(messages, budget):
     points = _choose(_points(messages), room * 2 // 5, _point_json)
     reserved = sum(len(point["line"]) + 1 for point in points)
     left = room - reserved
-    recent, quoted = {}, {}
-    opening = ""
+    recent, quoted, excerpts = {}, {}, {}
+
+    def shorten(index, size, tail):
+        nonlocal left
+        line, excerpt = quote(index, size, tail)
+        if line:
+            excerpts[index] = line
+            quoted[index] = excerpt
+            left -= len(line) + 1
+
     if len(users) > 1:
-        opening, excerpt = quote(users[0], min(OPENING, room // 8), 0.2)
-        if opening:
-            quoted[users[0]] = excerpt
-            left -= len(opening) + 1
+        shorten(users[0], min(OPENING, room // 8), 0.2)
 
     def keep(index, line, excerpt):
         nonlocal left
@@ -538,6 +955,20 @@ def compact(messages, budget):
     if users and users[-1] != spoken[-1]:
         keep(users[-1], *quote(users[-1], left // 3 - 1, 0.5))
     keep(spoken[-1], *quote(spoken[-1], left // 2 - 1, 0.75))
+    # Replies are far longer than requests. Without a share of their own, the
+    # user's words from earlier rounds disappear unless they match a key point.
+    floor = left - left // 2
+    covered = {point["index"] for point in points}
+    for index in reversed(spoken):
+        if messages[index]["role"] != "user" or index in recent:
+            continue
+        line, _ = quote(index, min(USER_WHOLE, left - floor - 1))
+        if line:
+            if index in excerpts:
+                left += len(excerpts.pop(index)) + 1
+            keep(index, line, None)
+        elif index not in quoted and index not in covered:
+            shorten(index, min(USER_EXCERPT, left - floor - 1), 0.5)
     # Spend space reclaimed from overlapping excerpts on earlier exchanges.
     points = list(_unquoted(points, quoted))
     left += reserved - sum(len(p["line"]) + 1 for p in points)
@@ -547,9 +978,8 @@ def compact(messages, budget):
             continue
         line, _ = quote(index, left // 2 - 1)
         if line:
-            if index in quoted:  # Upgrade an opening excerpt to the entire question.
-                left += len(opening) + 1
-                opening = ""
+            if index in excerpts:  # Upgrade an excerpt to the entire question.
+                left += len(excerpts.pop(index)) + 1
             keep(index, line, None)
             continue
         if index in quoted:
@@ -567,10 +997,18 @@ def compact(messages, budget):
         if misses == 3:
             break
 
+    opening = excerpts.pop(users[0], "") if users else ""
+    kept = {**excerpts, **recent}
+    # The unbroken run of messages up to the latest one.
+    start = len(spoken)
+    while start and spoken[start - 1] in kept:
+        start -= 1
+    first = spoken[start] if start < len(spoken) else len(messages)
     sections = (
         [opening] if opening else [],
         [point["line"] for point in _unquoted(points, quoted)],
-        [recent[index] for index in sorted(recent)],
+        [kept[index] for index in sorted(kept) if index < first],
+        [kept[index] for index in sorted(kept) if index >= first],
     )
     parts = [NOTICE]
     for title, content in zip(HEADINGS, sections, strict=True):
@@ -593,14 +1031,26 @@ def _point_text(point):
 
 def brief(rows, budget=6000):
     """Readable progress of one conversation. Round N is the Nth item of sources."""
-    collected, sources = [], []
+    deduped = []
+    positions = {}
     for row in rows:
-        items = entries(row, len(sources) + 1) if isinstance(row, dict) else []
-        if items:
+        if not isinstance(row, dict):
+            continue
+        jid = row.get("jid")
+        if isinstance(jid, str) and jid:
+            if jid in positions:
+                deduped[positions[jid]] = row
+                continue
+            positions[jid] = len(deduped)
+        deduped.append(row)
+    collected, sources = [], []
+    for row in deduped:
+        items = entries(row, len(sources) + 1)
+        if any(item.get("role") in VISIBLE_ROLES for item in items):
             collected += items
             sources.append(str(row.get("jid") or ""))
     messages = clean(collected)
-    if not messages or budget <= 0:
+    if not any(m["role"] in VISIBLE_ROLES for m in messages) or budget <= 0:
         return {"summary": "", "sources": []}
     users, _ = _positions(messages)
     answers = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
@@ -616,8 +1066,14 @@ def brief(rows, budget=6000):
     quoted = {}
 
     def quote(index, size, tail):
-        label, text = _speaker(messages[index]), _flat(messages[index]["text"])
+        message = messages[index]
+        label = _speaker(message)
+        body = _flat(message["text"])
+        note = _attachment_note(message.get("attachments"))
+        text = f"{body} {note}".strip() if note else body
         size -= len(label)
+        if not text:
+            return []
         if len(text) > size and size <= MARKER:
             return []
         excerpt = _excerpt(text, size, tail)

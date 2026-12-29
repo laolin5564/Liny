@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import FakeMini, Probe, engine, init, result, uid
+from test_engine import FakeMini, LegacyProbe as Probe, engine, init, result, uid
 from test_engine_agents import FakeLocal
 
 
@@ -220,6 +220,29 @@ class InboxFlowTests(unittest.TestCase):
         self.assertEqual(resumed["verifications"][-1]["state"], "passed")
         self.assertEqual(resumed["merge"], "preview")
         self.assertEqual((self.project / "source").read_text(), "base")
+
+    def test_revision_answer_keeps_the_private_tree_and_the_selected_retest(self):
+        first, group, sid = uid(), uid(), uid()
+        self.remote.edits[first] = {"source": b"candidate"}
+        original = self.wait(self.task("初版", sid=sid, jid=first, mode="edit", groupID=group))
+        self.client.command(dict(op="verify", jid=first, command="grep repaired source"))
+        self.client.idle()
+        failed = original["verifications"][-1]
+        self.assertEqual(failed["state"], "failed")
+        (self.project / "source").write_text("on disk")
+        second = uid()
+        self.remote.edits[second] = {"source": b"repaired"}
+        revision = self.wait(self.task(ask("继续吗？"), sid=sid, jid=second, mode="edit",
+                                       groupID=group, revisionOf=first, revisionCheck=failed["id"]))
+        self.client.idle()
+        self.assertEqual(self.remote.jobs[second]["files"]["source"], b"candidate")
+        self.reply(revision, answer="继续")
+        self.client.idle()
+        resumed = self.client.turns[revision["responseJID"]]
+        self.assertEqual(resumed["revisionOf"], second)
+        self.assertEqual(self.remote.jobs[resumed["jid"]]["files"]["source"], b"repaired")
+        self.assertEqual(resumed["verifications"][-1]["state"], "passed")
+        self.assertEqual((self.project / "source").read_text(), "on disk")
 
     def test_published_candidate_stays_part_of_contest_after_reply(self):
         first = uid()
@@ -611,3 +634,569 @@ class InboxFlowTests(unittest.TestCase):
         self.assertEqual(self.local.attempts, [jid])
         self.assertNotIn("responseJID", self.client.turns[jid])
         self.assertNotIn("codexApproval", self.client.turns[jid])
+
+
+class StructuredAnswerQueueTests(InboxFlowTests):
+    def binding_for(self, turn, *, call_id=None, attempt_id="1", role="host", delivery="queue", **extra):
+        data = {
+            "project_id": str(self.project),
+            "session_id": turn["sid"],
+            "task_id": turn["jid"],
+            "attempt_id": attempt_id,
+            "call_id": call_id or uid(),
+            "role": role,
+            "delivery": delivery,
+        }
+        data.update(extra)
+        return data
+
+    def start_running_turn(self, *, provider="codex", prompt="整理交付"):
+        jid, sid = uid(), uid()
+        runner = self.remote if provider == "claude" else self.local
+        runner.frames[jid].append(("running", 1, [init(sid)]))
+        runner.hold_from[jid] = 1
+        self.client.command(
+            dict(
+                op="send",
+                jid=jid,
+                sid=sid,
+                project=str(self.project),
+                provider=provider,
+                mode="ask",
+                prompt=prompt,
+            )
+        )
+        self.client.event(jid, "run")
+        turn = self.client.turns[jid]
+        turn["orchestrationVersion"] = 1
+        self.client.save(turn)
+        return turn
+
+    def finish_running_turn(self, turn, body="等待你的决定。"):
+        runner = self.remote if turn["provider"] == "claude" else self.local
+        runner.frames[turn["jid"]].append(("ok", 2, [result(turn["sid"], body)]))
+        runner.hold_from.pop(turn["jid"], None)
+        self.client.interrupt[turn["jid"]].set()
+        self.client.event(turn["jid"], "done")
+        return self.client.turns[turn["jid"]]
+
+    def answer_by_id(self, turn, qid, *, request=None, expect_error=False, **fields):
+        ticket = uid()
+        message = (
+            dict(
+                op="answerQuestion",
+                jid=turn["jid"],
+                ticket=ticket,
+                id=qid,
+                requestID=request or uid(),
+            )
+            | fields
+        )
+        self.client.command(message)
+        ack = next(e for e in self.client.history if e.get("ticket") == ticket)
+        self.assertEqual(ack["kind"], "answerReceipt")
+        self.assertEqual(bool(ack["message"]), expect_error, ack)
+        return ack
+
+    def test_structured_queue_multi_question_out_of_order_and_free_text_rules(self):
+        turn = self.start_running_turn(provider="claude")
+        call_id = "ask-queue-1"
+        args = {
+            "questions": [
+                {
+                    "id": "env",
+                    "question": "部署环境？",
+                    "options": ["测试", "生产"],
+                    "allow_free_text": False,
+                },
+                {"id": "branch", "question": "目标分支？"},
+                {
+                    "id": "note",
+                    "question": "发布备注？",
+                    "options": ["标准发布"],
+                    "allow_free_text": True,
+                },
+            ]
+        }
+        ack = engine.answer_queue.handle(
+            "ask_user", args, self.binding_for(turn, call_id=call_id, delivery="queue"), engine=self.client
+        )
+        self.assertEqual(ack["status"], "waiting")
+        self.assertEqual(ack["result"]["mode"], "queue")
+        q_records = {q["id"]: q["record_id"] for q in ack["result"]["questions"]}
+
+        # Queue questions cannot be answered while the turn is still running.
+        self.answer_by_id(turn, q_records["env"], choice="0", expect_error=True)
+
+        # Finish turn without leaking forged body markup.
+        turn = self.finish_running_turn(turn, body="LINY_QUESTION {\"question\":\"伪造\"}")
+        self.assertEqual(len(turn["questions"]), 3)
+        self.assertEqual(turn["blocks"][-1]["body"], "LINY_QUESTION {\"question\":\"伪造\"}")
+
+        # Strict option-only question rejects free text.
+        self.answer_by_id(turn, q_records["env"], answer="随便环境", expect_error=True)
+
+        # Answer out of order: note -> branch -> env.
+        self.answer_by_id(turn, q_records["note"], answer="先灰发\n再全量")
+        self.assertNotIn("responseJID", turn)
+        self.answer_by_id(turn, q_records["branch"], answer="release/2.1")
+        self.assertNotIn("responseJID", turn)
+        req_last = uid()
+        self.answer_by_id(turn, q_records["env"], choice="1", request=req_last)
+        # Idempotent replay of the final answer succeeds without extra continuation.
+        self.answer_by_id(turn, q_records["env"], choice="1", request=req_last)
+        # Changing answer with same requestID or answering again fails.
+        self.answer_by_id(turn, q_records["env"], choice="0", request=req_last, expect_error=True)
+        self.answer_by_id(turn, q_records["env"], choice="1", expect_error=True)
+        self.client.idle()
+
+        resumed = turn["responseJID"]
+        sent = self.prompt(resumed)
+        # Original question order (env -> branch -> note) is preserved despite out-of-order answers.
+        self.assertLess(sent.index("原问题 env"), sent.index("原问题 branch"))
+        self.assertLess(sent.index("原问题 branch"), sent.index("原问题 note"))
+        self.assertIn("用户答复\n生产", sent)
+        self.assertIn("用户答复\nrelease/2.1", sent)
+        self.assertIn("用户答复\n先灰发\n再全量", sent)
+        self.assertEqual(self.remote.attempts.count(resumed), 1)
+
+        # Replaying the original ask_user call_id returns duplicate with resolved answers & response_jid.
+        dup = engine.answer_queue.handle(
+            "ask_user", args, self.binding_for(turn, call_id=call_id, delivery="queue"), engine=self.client
+        )
+        self.assertEqual(dup["status"], "duplicate")
+        self.assertEqual(dup["result"]["original_status"], "ok")
+        self.assertEqual(dup["result"]["response_jid"], resumed)
+        self.assertEqual(dup["result"]["answers"]["env"]["answer"], "生产")
+        self.assertEqual(dup["result"]["answers"]["branch"]["answer"], "release/2.1")
+
+    def test_live_multi_question_wait_and_single_callback_without_continuation(self):
+        turn = self.start_running_turn(provider="codex")
+        callbacks = []
+        call_id = "ask-live-1"
+        args = {
+            "questions": [
+                {"id": "paper", "question": "纸张？", "options": ["哑光", "亮面"], "allow_free_text": False},
+                {"id": "copies", "question": "份数？"},
+            ]
+        }
+        binding = self.binding_for(
+            turn, call_id=call_id, delivery="live", native_request_id="rpc-42", turn_id="turn-9"
+        )
+        res = engine.answer_queue.handle(
+            "ask_user", args, binding, engine=self.client, on_resolve=callbacks.append
+        )
+        self.assertEqual(res["status"], "waiting")
+        self.assertEqual(res["result"]["mode"], "live")
+        q_records = {q["id"]: q["record_id"] for q in res["result"]["questions"]}
+
+        # Duplicate live call while waiting returns duplicate without extra cards.
+        dup = engine.answer_queue.handle("ask_user", args, binding, engine=self.client)
+        self.assertEqual(dup["status"], "duplicate")
+        self.assertEqual(dup["result"]["original_status"], "waiting")
+        self.assertEqual(len(turn["questions"]), 2)
+
+        # Wait on another thread while answering on the main thread (engine locks remain free).
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiter = pool.submit(engine.answer_queue.wait_live, self.client, turn["jid"], call_id, timeout=5.0)
+            # Answer second question first; live call must not resolve yet.
+            self.answer_by_id(turn, q_records["copies"], answer="五份")
+            self.assertEqual(callbacks, [])
+            # Reject free text on strict-choice question.
+            self.answer_by_id(turn, q_records["paper"], answer="铜版纸", expect_error=True)
+            req = uid()
+            self.answer_by_id(turn, q_records["paper"], choice="0", request=req)
+            # Duplicate reply receipt must not trigger a second callback.
+            self.answer_by_id(turn, q_records["paper"], choice="0", request=req)
+            settled = waiter.result(timeout=5.0)
+
+        self.assertEqual(settled["status"], "ok")
+        self.assertEqual(settled["call_id"], call_id)
+        self.assertEqual(settled["result"]["native_request_id"], "rpc-42")
+        self.assertEqual(settled["result"]["turn_id"], "turn-9")
+        self.assertEqual(settled["result"]["answers"]["paper"]["answer"], "哑光")
+        self.assertEqual(settled["result"]["answers"]["copies"]["answer"], "五份")
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(callbacks[0]["status"], "ok")
+        self.assertNotIn("responseJID", turn)
+        self.assertEqual(self.local.attempts, [turn["jid"]])
+
+        # Now add a queue question later in the same turn; continuation must only include queue answers.
+        q_ack = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "confirm", "question": "要归档吗？", "options": ["是", "否"]}]},
+            self.binding_for(turn, call_id="ask-queue-after-live", delivery="queue"),
+            engine=self.client,
+        )
+        self.assertEqual(q_ack["status"], "waiting")
+        confirm_id = q_ack["result"]["questions"][0]["record_id"]
+        turn = self.finish_running_turn(turn, body="已完成初稿。")
+        self.assertNotIn("questionOnly", turn)
+        self.answer_by_id(turn, confirm_id, choice="0")
+        self.client.idle()
+        resumed = turn["responseJID"]
+        sent = self.prompt(resumed)
+        self.assertIn("原问题 confirm", sent)
+        self.assertIn("用户答复\n是", sent)
+        self.assertNotIn("原问题 paper", sent)
+        self.assertNotIn("五份", sent)
+
+    def test_live_mac_and_phone_race_resolves_exactly_once(self):
+        turn = self.start_running_turn(provider="codex")
+        callbacks = []
+        call_id = "ask-live-race"
+        res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "color", "question": "封面颜色？"}]},
+            self.binding_for(turn, call_id=call_id, delivery="live"),
+            engine=self.client,
+            on_resolve=callbacks.append,
+        )
+        qid = res["result"]["questions"][0]["record_id"]
+        stamp = uid()
+        requests = [
+            dict(op="answerQuestion", jid=turn["jid"], id=qid, ticket=uid(), requestID=stamp, answer="雾蓝色"),
+            dict(op="answerQuestion", jid=turn["jid"], id=qid, ticket=uid(), requestID=uid() + "/" + stamp, answer="栗红色"),
+        ]
+        gate = Barrier(2, timeout=8)
+
+        def send(msg):
+            gate.wait()
+            self.client.command(msg)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(send, requests))
+
+        receipts = [e for e in self.client.history if e["kind"] == "answerReceipt"]
+        self.assertCountEqual([e["ticket"] for e in receipts], [r["ticket"] for r in requests])
+        successes = [e["ticket"] for e in receipts if not e["message"]]
+        self.assertEqual(len(successes), 1)
+        winner = next(r for r in requests if r["ticket"] == successes[0])
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(callbacks[0]["result"]["answers"]["color"]["answer"], winner["answer"])
+        self.assertNotIn("responseJID", turn)
+        self.finish_running_turn(turn, body="已完成。")
+
+    def test_live_cancel_and_stopping_reject_late_answers_and_wake_waiters(self):
+        turn = self.start_running_turn(provider="codex")
+        callbacks = []
+        call_id = "ask-live-cancel"
+        res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "mode", "question": "继续吗？", "options": ["是", "否"]}]},
+            self.binding_for(turn, call_id=call_id, delivery="live"),
+            engine=self.client,
+            on_resolve=callbacks.append,
+        )
+        qid = res["result"]["questions"][0]["record_id"]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiter = pool.submit(engine.answer_queue.wait_live, self.client, turn["jid"], call_id, timeout=5.0)
+            # While stopping (stop marker written before phase leaves run), both new ask_user and late answers fail.
+            with self.client.stateLock:
+                self.client.command(dict(op="cancel", jid=turn["jid"]))
+                self.assertFalse(self.client.can_stop(turn))
+                late_ask = engine.answer_queue.handle(
+                    "ask_user",
+                    {"questions": [{"id": "late", "question": "迟到提问？"}]},
+                    self.binding_for(turn, call_id="ask-late", delivery="live"),
+                    engine=self.client,
+                )
+                self.assertEqual(late_ask["status"], "cancelled")
+                self.answer_by_id(turn, qid, choice="0", expect_error=True)
+            cancelled = engine.answer_queue.cancel_live(self.client, turn, reason="用户取消了任务。")
+            settled = waiter.result(timeout=5.0)
+
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(cancelled[0]["status"], "cancelled")
+        self.assertEqual(settled["status"], "cancelled")
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(callbacks[0]["status"], "cancelled")
+        self.assertEqual(engine.answer_queue.pending(turn), [])
+        self.assertTrue(turn["questions"][0]["cancelled"])
+        self.assertTrue(turn["questions"][0]["dismissed"])
+        # Answering after cancel also fails and never creates a continuation.
+        self.answer_by_id(turn, qid, choice="0", expect_error=True)
+        self.local.hold_from.pop(turn["jid"], None)
+        self.client.interrupt[turn["jid"]].set()
+        self.client.event(turn["jid"], "cancelled")
+        self.assertNotIn("responseJID", turn)
+
+    def test_restart_retires_live_questions_and_preserves_queue_questions_and_dedup(self):
+        # 1) Live turn with one completed call and one in-flight waiting call.
+        live_turn = self.start_running_turn(provider="codex")
+        done_call = "live-done-before-restart"
+        done_res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "q_done", "question": "第一步？"}]},
+            self.binding_for(live_turn, call_id=done_call, delivery="live"),
+            engine=self.client,
+        )
+        self.answer_by_id(live_turn, done_res["result"]["questions"][0]["record_id"], answer="选甲")
+        hang_call = "live-hang-at-restart"
+        hang_res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "q_hang", "question": "第二步？"}]},
+            self.binding_for(live_turn, call_id=hang_call, delivery="live"),
+            engine=self.client,
+        )
+        hang_qid = hang_res["result"]["questions"][0]["record_id"]
+
+        # 2) Queue turn with 2 questions, 1 answered before restart.
+        q_turn = self.start_running_turn(provider="claude")
+        q_call = "queue-across-restart"
+        q_args = {
+            "questions": [
+                {"id": "first", "question": "第一题？", "options": ["A", "B"]},
+                {"id": "second", "question": "第二题？"},
+            ]
+        }
+        q_res = engine.answer_queue.handle(
+            "ask_user", q_args, self.binding_for(q_turn, call_id=q_call, delivery="queue"), engine=self.client
+        )
+        q_map = {q["id"]: q["record_id"] for q in q_res["result"]["questions"]}
+        q_turn = self.finish_running_turn(q_turn, body="")
+        self.assertTrue(q_turn["questionOnly"])
+        self.answer_by_id(q_turn, q_map["first"], choice="1")
+
+        # Simulate process restart.
+        self.client.stop()
+        self.local.hold_from.pop(live_turn["jid"], None)
+        self.start()
+        self.client.restore()
+
+        restored_live = self.client.turns[live_turn["jid"]]
+        self.assertEqual(engine.answer_queue.pending(restored_live, delivery="live"), [])
+        self.assertEqual(engine.answer_queue.get_call(restored_live, hang_call)["status"], "cancelled")
+        self.assertEqual(engine.answer_queue.get_call(restored_live, done_call)["status"], "ok")
+        # Late answer to retired live question after restart is rejected.
+        self.answer_by_id(restored_live, hang_qid, answer="迟到", expect_error=True)
+        # Replaying completed live call after restart returns duplicate with original ok answer.
+        replay_done = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "q_done", "question": "第一步？"}]},
+            self.binding_for(restored_live, call_id=done_call, delivery="live"),
+            engine=self.client,
+        )
+        self.assertEqual(replay_done["status"], "duplicate")
+        self.assertEqual(replay_done["result"]["original_status"], "ok")
+        self.assertEqual(replay_done["result"]["answers"]["q_done"]["answer"], "选甲")
+
+        restored_q = self.client.turns[q_turn["jid"]]
+        # Replaying queue call after restart returns duplicate without adding cards.
+        replay_q = engine.answer_queue.handle(
+            "ask_user", q_args, self.binding_for(restored_q, call_id=q_call, delivery="queue"), engine=self.client
+        )
+        self.assertEqual(replay_q["status"], "duplicate")
+        self.assertEqual(len(restored_q["questions"]), 2)
+        # Answering the remaining question resumes exactly once with both answers.
+        self.answer_by_id(restored_q, q_map["second"], answer="自由答案")
+        self.client.idle()
+        resumed = restored_q["responseJID"]
+        sent = self.prompt(resumed)
+        self.assertIn("用户答复\nB", sent)
+        self.assertIn("用户答复\n自由答案", sent)
+        self.assertEqual(self.remote.attempts.count(resumed), 1)
+
+    def test_out_of_order_attempt_retirement_isolates_stale_calls_and_answers(self):
+        turn = self.start_running_turn(provider="codex")
+        old_callbacks = []
+        old_res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "target", "question": "旧尝试问题？"}]},
+            self.binding_for(turn, call_id="old-call", attempt_id="1", delivery="live"),
+            engine=self.client,
+            on_resolve=old_callbacks.append,
+        )
+        old_qid = old_res["result"]["questions"][0]["record_id"]
+
+        # Switch to attempt 2 (e.g., retry or fallback).
+        cancelled = engine.answer_queue.advance_attempt(self.client, turn, "2")
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(old_callbacks[0]["status"], "cancelled")
+
+        # Stale call from retired attempt 1 is rejected as cancelled.
+        stale = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "late", "question": "迟到旧尝试？"}]},
+            self.binding_for(turn, call_id="stale-call", attempt_id="1", delivery="live"),
+            engine=self.client,
+        )
+        self.assertEqual(stale["status"], "cancelled")
+
+        # Attempt 2 can ask the same business id with a fresh record_id and callback.
+        new_callbacks = []
+        new_res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "target", "question": "新尝试问题？"}]},
+            self.binding_for(turn, call_id="new-call", attempt_id="2", delivery="live"),
+            engine=self.client,
+            on_resolve=new_callbacks.append,
+        )
+        self.assertEqual(new_res["status"], "waiting")
+        new_qid = new_res["result"]["questions"][0]["record_id"]
+        self.assertNotEqual(new_qid, old_qid)
+
+        # Late answer for attempt 1 fails and never touches attempt 2.
+        self.answer_by_id(turn, old_qid, answer="旧答案", expect_error=True)
+        self.assertEqual(new_callbacks, [])
+
+        # Answer for attempt 2 succeeds cleanly.
+        self.answer_by_id(turn, new_qid, answer="新答案")
+        self.assertEqual(len(new_callbacks), 1)
+        self.assertEqual(new_callbacks[0]["status"], "ok")
+        self.assertEqual(new_callbacks[0]["result"]["answers"]["target"]["answer"], "新答案")
+        self.finish_running_turn(turn, body="完成。")
+
+    def test_pending_questions_take_precedence_over_autostart_and_downstream_relay(self):
+        # 1) Pending structured question prevents team proposal auto-start.
+        turn = self.start_running_turn(provider="claude")
+        turn["_autoTeam"] = True
+        turn["teamProposal"] = {
+            "id": uid(),
+            "task": "并行开发",
+            "host": "整合",
+            "members": [{"memberID": uid(), "provider": "codex", "assignment": "实现"}],
+            "state": "open",
+        }
+        q_res = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "scope", "question": "先做哪一模块？", "options": ["模块A", "模块B"]}]},
+            self.binding_for(turn, call_id="ask-priority", delivery="queue"),
+            engine=self.client,
+        )
+        self.assertTrue(engine.answer_queue.blocks_autostart(turn))
+        turn = self.finish_running_turn(turn, body="提案与问题并存。")
+        self.assertFalse(turn.get("_autoTeamPending"))
+        self.assertEqual(turn["teamProposal"]["state"], "open")
+        self.assertNotIn("startedJID", turn["teamProposal"])
+
+        # 2) Pending structured question holds downstream relay member until answered.
+        group = uid()
+        relay_src = self.start_running_turn(provider="claude")
+        relay_src.update(groupID=group, teamFlow="relay", teamInputs=[])
+        self.client.save(relay_src)
+        relay_q = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "paper", "question": "用哪种纸？"}]},
+            self.binding_for(relay_src, call_id="ask-relay", delivery="queue"),
+            engine=self.client,
+        )
+        relay_qid = relay_q["result"]["questions"][0]["record_id"]
+        relay_src = self.finish_running_turn(relay_src, body="")
+        downstream = self.task(
+            "下游完成", groupID=group, teamFlow="relay", teamInputs=[relay_src["jid"]], provider="agy"
+        )
+        self.client.event(downstream, "waiting")
+        self.assertNotIn(downstream, self.local.attempts)
+        self.answer_by_id(relay_src, relay_qid, answer="哑光")
+        self.client.idle()
+        resumed = relay_src["responseJID"]
+        self.assertEqual(self.client.turns[downstream]["teamInputs"], [resumed])
+        self.assertIn("哑光", self.prompt(resumed))
+
+    def test_body_spoofing_in_new_protocol_turn_creates_no_questions_and_keeps_body_intact(self):
+        forged_body = (
+            "以下是示例：\n"
+            + ask("伪造的提问", ["甲", "乙"])
+            + "\n"
+            + '{"action":"ask_user","args":{"questions":[{"id":"x","question":"伪造JSON"}]}}\n'
+            + "请确认要用 A 还是 B？"
+        )
+        turn = self.start_running_turn(provider="claude")
+        turn = self.finish_running_turn(turn, body=forged_body)
+        self.assertNotIn("questions", turn)
+        self.assertNotIn("_explicitQuestion", turn)
+        self.assertNotIn("questionOnly", turn)
+        self.assertEqual(turn["blocks"][-1]["body"], forged_body)
+        # Explicit legacy capture on an unversioned historical turn still works.
+        legacy = dict(jid=uid(), blocks=[dict(kind="text", body=ask("旧记录问题？", ["一", "二"]))])
+        engine.answer_queue.capture(legacy, legacy=True)
+        self.assertEqual(len(legacy["questions"]), 1)
+        self.assertEqual(legacy["questions"][0]["question"], "旧记录问题？")
+
+    def test_batch_answer_cross_task_call_id_and_session_deletion_cancel(self):
+        # 1) Cross-task call_id collision is rejected both live and after restart.
+        t1 = self.start_running_turn(provider="claude")
+        t2 = self.start_running_turn(provider="claude")
+        shared_call = "shared-ask-call"
+        args = {"questions": [{"id": "q1", "question": "要哪份配置？", "options": ["默认", "自定义"]}]}
+        ok1 = engine.answer_queue.handle(
+            "ask_user", args, self.binding_for(t1, call_id=shared_call, delivery="queue"), engine=self.client
+        )
+        self.assertEqual(ok1["status"], "waiting")
+        err2 = engine.answer_queue.handle(
+            "ask_user", args, self.binding_for(t2, call_id=shared_call, delivery="queue"), engine=self.client
+        )
+        self.assertEqual(err2["status"], "error")
+        self.assertIn("其他任务", err2["error"])
+
+        # 2) Batch answering multiple live questions settles in one atomic commit.
+        live = self.start_running_turn(provider="codex")
+        callbacks = []
+        live_res = engine.answer_queue.handle(
+            "ask_user",
+            {
+                "questions": [
+                    {"id": "a", "question": "选项 A？", "options": ["一", "二"]},
+                    {"id": "b", "question": "补充说明？"},
+                ]
+            },
+            self.binding_for(live, call_id="live-batch", delivery="live"),
+            engine=self.client,
+            on_resolve=callbacks.append,
+        )
+        ids = {q["id"]: q["record_id"] for q in live_res["result"]["questions"]}
+        batch_req = uid()
+        batch_ticket = uid()
+        self.client.command(
+            dict(
+                op="answerQuestion",
+                jid=live["jid"],
+                ticket=batch_ticket,
+                requestID=batch_req,
+                answers=[
+                    {"id": ids["b"], "answer": "自由内容"},
+                    {"id": ids["a"], "choice": "1"},
+                ],
+            )
+        )
+        ack = next(e for e in self.client.history if e.get("ticket") == batch_ticket)
+        self.assertEqual(ack["message"], "")
+        self.assertEqual(len(callbacks), 1)
+        self.assertEqual(callbacks[0]["result"]["answers"]["a"]["answer"], "二")
+        self.assertEqual(callbacks[0]["result"]["answers"]["b"]["answer"], "自由内容")
+        self.assertEqual([item["id"] for item in callbacks[0]["result"]["items"]], ["a", "b"])
+
+        # 3) cancel_turn and deleteSession reject further ask_user and answers.
+        cancelled = engine.answer_queue.cancel_turn(self.client, t1, reason="会话中止。")
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(cancelled[0]["status"], "cancelled")
+        self.assertEqual(engine.answer_queue.pending(t1), [])
+        self.finish_running_turn(t1, body="完成。")
+        self.finish_running_turn(live, body="完成。")
+        self.remote.hold_from.pop(t2["jid"], None)
+        self.client.command(dict(op="deleteSession", sid=t2["sid"]))
+        self.client.idle()
+        after_del = engine.answer_queue.handle(
+            "ask_user",
+            {"questions": [{"id": "q", "question": "已删会话？"}]},
+            self.binding_for(t2, call_id="after-delete", delivery="queue"),
+            engine=self.client,
+        )
+        self.assertEqual(after_del["status"], "error")
+
+        # 4) Cross-task call_id ownership survives restart.
+        self.client.stop()
+        self.start()
+        self.client.restore()
+        t3 = self.start_running_turn(provider="claude")
+        cross_after_restart = engine.answer_queue.handle(
+            "ask_user",
+            args,
+            self.binding_for(t3, call_id=shared_call, delivery="queue"),
+            engine=self.client,
+        )
+        self.assertEqual(cross_after_restart["status"], "error")
+        self.assertIn("其他任务", cross_after_restart["error"])
+        self.finish_running_turn(t3, body="完成。")

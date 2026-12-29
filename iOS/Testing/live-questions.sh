@@ -10,7 +10,7 @@ mkdir -p "$app/MacOS" "$app/Helpers"
 src="${MOBILE_TEST_SOURCE:-iOS/Liny}"
 swiftc "${flags[@]}" -emit-module -emit-library -module-name LivePeer -emit-module-path "$tmp/LivePeer.swiftmodule" \
    -o "$tmp/libLivePeer.dylib" "$src"/{LinkClient,Models,TurnTimeline,ProjectIndex,TeamOverview,PhoneImageDraft}.swift Client/PhoneWire.swift iOS/Testing/LiveQuestionPeer.swift
-core=(Client/{Workspace,Connection,Models,ConversationTitle,ImagePayload,InboxIndex,Handoff,Agents,Routine,RoutineRunner,ReviewNotes,PhoneLink,TeamPresets,TeamFlow,WebAnnotations,UsageSummary,Discovery,HistoryImport,QuotaModels,ToolProfiles,BoardIndex,ProjectMemory,Questions,AgentCapabilities,SessionReferences,ModelSources,PhoneWire}.swift)
+core=(Client/{Workspace,Connection,Models,ConversationTitle,ImagePayload,InboxIndex,Handoff,Agents,Routine,RoutineRunner,ReviewNotes,PhoneLink,TeamPresets,TeamFlow,WebAnnotations,UsageSummary,Discovery,HistoryImport,QuotaModels,ToolProfiles,BoardIndex,ProjectMemory,Questions,AgentCapabilities,SessionReferences,ModelSources,PhoneWire,QuickActions,PromptTemplates,ProjectWorkflows}.swift)
 swiftc "${flags[@]}" -D DEBUG -I "$tmp" -L "$tmp" -lLivePeer "${core[@]}" iOS/Testing/LiveQuestionHost.swift -o "$app/MacOS/Tests"
 if [[ $# -gt 0 ]]; then
   unset MINICODE_DEV_ENGINE

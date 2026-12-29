@@ -144,8 +144,12 @@ final class ReadingPositionTests: XCTestCase {
         let dismiss = element("reply.dismissKeyboard")
         let keyboard = app.keyboards.firstMatch
         try XCTSkipUnless(keyboard.waitForExistence(timeout: 4), "模拟器未显示软键盘，无法验证视口缩小")
-        XCTAssertLessThan(progress.frame.minY, before - 80)
         input.typeText("061")
+        // With a virtual hardware keyboard attached on iOS 26 simulators, tapping
+        // the text view leaves UIKeyboard minimized off-screen (exists == true,
+        // isHittable == false) until typing raises it onto the screen.
+        _ = keyboard.wait(for: \.isHittable, toEqual: true, timeout: 4)
+        XCTAssertLessThan(progress.frame.minY, before - 80)
         waitForNextParagraph(after: progress.label)
         checkReading(anchor, stage: "键盘升起时末轮增长", sameOffset: false)
         dismiss.tap()

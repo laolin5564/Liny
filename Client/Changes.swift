@@ -155,6 +155,7 @@ struct ChangesPanel: View {
                     .id(turn.id + "/" + (ws.inspectPath ?? ""))
                 Spacer(minLength: 0)
             }
+            RevisionButton(turn: turn)
             if notes.isEmpty {
                 Label("点行号批注", systemImage: "text.bubble")
                     .foregroundStyle(Ink.muted).lineLimit(1).help("点行号或右键代码添加批注")
@@ -236,10 +237,16 @@ struct ChangesPanel: View {
             }.disabled(ws.localOps[t.id] != nil || !ws.canResolveConflicts(conflict))
             Divider()
         }
+        Button("编辑候选副本…") {
+            ws.bridge.post(["op": "editorCopy", "jid": t.id, "path": path])
+        }
         Button("复制相对路径") { ws.copy(path) }
         if let change = t.files.first(where: { $0.path == path }), let file = target(t, change) {
             Button("复制完整路径") { ws.copy(file.fullPath) }
             Divider()
+            Button("在 Liny 编辑本机文件") {
+                NotificationCenter.default.post(name: .linyOpenEditor, object: URL(fileURLWithPath: file.fullPath))
+            }
             Button("在 Cursor 中打开") { open(file, cursor: true) }
             Button("在 Finder 中显示") { open(file, cursor: false) }
         }
@@ -322,7 +329,8 @@ struct ChangesPanel: View {
                     }
             } else if let body = patch, hasPatch {
                 let notes = ws.library.reviewNotes[t.id].filter { $0.id.file == file }
-                DiffText(value: body, wrap: wrap, marked: Set(notes.map { $0.id.location }), navigation: navigation) {
+                DiffText(value: body, wrap: wrap, marked: Set(notes.map { $0.id.location }), navigation: navigation,
+                         locationKey: "Liny.Diff." + t.id + "/" + file) {
                     rows, index in
                     guard let note = ReviewNote(file: file, rows: rows, index: index) else { return }
                     let saved = notes.first { $0.id == note.id }
@@ -1129,15 +1137,24 @@ struct DiffText: NSViewRepresentable {
     var wrap: Bool
     var marked: Set<ReviewLine.Location> = []
     var navigation: ReviewNavigation? = nil
+    var locationKey: String? = nil
     var onComment: (([ReviewLine], Int) -> Void)?
     @Environment(\.colorScheme) private var appearance
     final class Cache {
+        var locationKey: String?
         var previous: String?
         var wrap: Bool?
         var tone: ColorScheme?
         var marked: Set<ReviewLine.Location> = []
     }
     func makeCoordinator() -> Cache { Cache() }
+
+    static func dismantleNSView(_ view: NSScrollView, coordinator: Cache) {
+        if let key = coordinator.locationKey {
+            let y = view.contentView.bounds.origin.y
+            UserDefaults.standard.set(Double(y), forKey: key)
+        }
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroller = NSScrollView()
@@ -1164,6 +1181,7 @@ struct DiffText: NSViewRepresentable {
     func updateNSView(_ view: NSScrollView, context: Context) {
         let cache = context.coordinator
         guard let text = view.documentView as? ReviewTextView else { return }
+        cache.locationKey = locationKey
         navigation?.text = text
         text.review = onComment
         let reflow = cache.wrap != wrap
@@ -1192,6 +1210,13 @@ struct DiffText: NSViewRepresentable {
             text.sizeToFit()
             if changed {
                 text.scrollToBeginningOfDocument(nil)
+                if let locationKey {
+                    let y = UserDefaults.standard.double(forKey: locationKey)
+                    if y > 0 {
+                        view.contentView.scroll(to: NSPoint(x: 0, y: min(y, max(0, text.frame.height - view.contentSize.height))))
+                        view.reflectScrolledClipView(view.contentView)
+                    }
+                }
             } else {
                 // Updating colors does not change any character offsets.
                 text.selectedRanges = selections

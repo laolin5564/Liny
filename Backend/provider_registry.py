@@ -8,7 +8,7 @@ declarations independently, including in the frozen build.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,169 @@ class CLIAdapter:
     combined_version: bool = False
     default_first: bool = False
     verify_images: bool = False
+    reply_env: str = ""  # Raises the CLI's cap on tool results, in bytes.
+
+
+CAPABILITIES_VERSION = 1
+# Versioned capability vocabulary. Every field is independent so callers can
+# choose native interaction, internal tools or a structured task channel
+# separately instead of inferring them from one "tools" boolean.
+CAPABILITY_FIELDS = {
+    "instructions": ("developer", "system", "inline", "none"),
+    "ask": ("native", "queue", "none"),
+    "internal_tools": ("native", "mcp", "none"),
+    "task_channel": ("structured", "text", "none"),
+    "attachments": ("images", "files", "all", "none"),
+    "resume": (True, False),
+    "steering": (True, False),
+}
+
+
+def _capability_gap(name: str, value) -> str:
+    """Human-readable limitation for a fallback capability value."""
+    if name == "instructions" and value == "none":
+        return "未声明独立指令通道，运行指令只能内联在正文中。"
+    if name == "ask":
+        if value == "queue":
+            return "未声明原生提问，使用持久化待答队列。"
+        if value == "none":
+            return "未声明提问能力，问答不可用。"
+    if name == "internal_tools" and value == "none":
+        return "未声明内部工具，内部调度动作不可用。"
+    if name == "task_channel":
+        if value == "text":
+            return "未声明结构化任务通道，保留文本回答与手动操作入口。"
+        if value == "none":
+            return "未声明结构化任务通道，仅保留自然语言回答。"
+    if name == "attachments" and value == "none":
+        return "未声明附件能力，不能接收图片或文件。"
+    if name == "resume" and not value:
+        return "未声明会话恢复能力，无法续聊。"
+    if name == "steering" and not value:
+        return "未声明中途引导能力，无法在运行中补充要求。"
+    return ""
+
+
+def _legacy_capabilities(adapter) -> dict:
+    """Derive a conservative declaration from the legacy boolean fields."""
+    tools = bool(adapter.tools)
+    mcp = bool(adapter.mcp)
+    return {
+        "instructions": "none",
+        "ask": "queue" if tools else "none",
+        "internal_tools": "mcp" if tools and mcp else ("native" if tools else "none"),
+        "task_channel": "text" if tools else "none",
+        "attachments": "images" if adapter.images else "none",
+        "resume": bool(adapter.resume),
+        "steering": bool(adapter.steering),
+    }
+
+
+def _legacy_degradation(legacy: dict, prefix: str) -> dict[str, str]:
+    degraded = {}
+    for name, value in legacy.items():
+        gap = _capability_gap(name, value)
+        if gap:
+            degraded[name] = prefix + gap
+    return degraded
+
+
+def _capability_value_valid(name: str, value) -> bool:
+    if name in ("resume", "steering"):
+        return isinstance(value, bool)
+    return isinstance(value, str) and value in CAPABILITY_FIELDS[name]
+
+
+def _safe_capability_name(key) -> str:
+    if isinstance(key, str) and len(key) <= 32 and key.replace("_", "a").isalnum():
+        return key
+    return "未知字段"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Capabilities:
+    """Normalized capability declaration. Unknown input never raises here."""
+
+    version: int = CAPABILITIES_VERSION
+    declared: bool = False
+    instructions: str = "none"
+    ask: str = "none"
+    internal_tools: str = "none"
+    task_channel: str = "none"
+    attachments: str = "none"
+    resume: bool = False
+    steering: bool = False
+    degraded: tuple[tuple[str, str], ...] = ()
+
+    def as_dict(self) -> dict:
+        row = {
+            "version": self.version,
+            "declared": self.declared,
+            "instructions": self.instructions,
+            "ask": self.ask,
+            "internal_tools": self.internal_tools,
+            "task_channel": self.task_channel,
+            "attachments": self.attachments,
+            "resume": self.resume,
+            "steering": self.steering,
+            "degraded": dict(self.degraded),
+        }
+        return row
+
+
+def normalize_capabilities(adapter, raw) -> Capabilities:
+    """Accept legacy plugins, partial maps and unknown versions with reasons."""
+    legacy = _legacy_capabilities(adapter)
+    if isinstance(raw, Capabilities):
+        return raw
+    if raw is None:
+        degraded = {"legacy": "旧插件未声明 capabilities，按旧布尔字段推断。"}
+        degraded.update(_legacy_degradation(legacy, "旧插件未声明 capabilities："))
+        return Capabilities(**legacy, declared=False, degraded=tuple(degraded.items()))
+    if not isinstance(raw, Mapping):
+        reason = "capabilities 不是字典，已按旧布尔字段推断。"
+        degraded = {"legacy": reason}
+        degraded.update(_legacy_degradation(legacy, reason))
+        return Capabilities(**legacy, declared=False, degraded=tuple(degraded.items()))
+    degraded: dict[str, str] = {}
+    if "version" not in raw:
+        version = CAPABILITIES_VERSION
+        degraded["version"] = f"缺少 version，按当前能力版本 {CAPABILITIES_VERSION} 解析。"
+    else:
+        declared_version = raw["version"]
+        if type(declared_version) is not int or declared_version != CAPABILITIES_VERSION:
+            if isinstance(declared_version, int) and not isinstance(declared_version, bool):
+                reason = (
+                    f"能力声明版本 {declared_version} 不受支持"
+                    f"（当前能力版本为 {CAPABILITIES_VERSION}），已回退旧字段推断。"
+                )
+            else:
+                reason = (
+                    f"能力声明版本无法识别（当前能力版本为 {CAPABILITIES_VERSION}），"
+                    "已回退旧字段推断。"
+                )
+            degraded = {"version": reason}
+            degraded.update(_legacy_degradation(legacy, reason))
+            return Capabilities(**legacy, declared=False, degraded=tuple(degraded.items()))
+        version = declared_version
+    values = dict(legacy)
+    for key in raw:
+        if key in CAPABILITY_FIELDS or key in ("version", "declared", "degraded"):
+            continue
+        name = _safe_capability_name(key)
+        degraded[name] = f"未知能力 {name}：能力版本 {CAPABILITIES_VERSION} 未定义，已忽略。"
+    for name in CAPABILITY_FIELDS:
+        if name not in raw:
+            degraded[name] = f"缺少能力字段 {name}，已按旧字段推断为 {legacy[name]!r}。"
+            continue
+        value = raw[name]
+        if not _capability_value_valid(name, value):
+            degraded[name] = (
+                f"能力 {name} 取值无法识别，已降级为旧字段推断值 {legacy[name]!r}。"
+            )
+            continue
+        values[name] = value
+    return Capabilities(**values, version=version, declared=True, degraded=tuple(degraded.items()))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -62,6 +225,26 @@ class Provider:
     custom: bool = False
     context: int = DEFAULT_CONTEXT
     model_context: tuple[tuple[str, int], ...] = ()
+    capabilities: Capabilities | Mapping | None = None
+
+    def __post_init__(self) -> None:
+        raw = self.capabilities
+        normalized = normalize_capabilities(self, raw)
+        object.__setattr__(self, "capabilities", normalized)
+        # A new plugin that only declares capabilities still satisfies the
+        # legacy boolean entry points. Legacy plugins (raw None) and replace()
+        # copies are untouched so existing validation rules keep working.
+        if isinstance(raw, Mapping):
+            if normalized.resume:
+                object.__setattr__(self, "resume", True)
+            if normalized.steering:
+                object.__setattr__(self, "steering", True)
+            if normalized.attachments in ("images", "all"):
+                object.__setattr__(self, "images", True)
+            if normalized.internal_tools != "none":
+                object.__setattr__(self, "tools", True)
+            if normalized.internal_tools == "mcp":
+                object.__setattr__(self, "mcp", True)
 
     @property
     def local(self) -> bool:
@@ -86,6 +269,7 @@ class Provider:
             resume=self.resume,
             steering=self.steering,
             usage=self.usage,
+            capabilities=self.capabilities.as_dict(),
             quota=self.quota,
             defaultOff=self.default_off,
             contextChars=self.context,
@@ -169,6 +353,50 @@ def supports_mcp(provider: str, mode: str) -> bool:
     return bool(adapter and adapter.mcp)
 
 
+def capabilities(provider: str) -> dict:
+    """Return the versioned, JSON-native capability map for one provider."""
+    return get(provider).capabilities.as_dict()
+
+
+def supports_capability(provider: str, name: str, *, value=None) -> bool:
+    """Whether a provider supports a capability, optionally a specific mode."""
+    adapter = _PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if adapter is None or not isinstance(name, str) or name not in CAPABILITY_FIELDS:
+        return False
+    actual = getattr(adapter.capabilities, name)
+    if value is not None:
+        return actual == value
+    if isinstance(actual, bool):
+        return actual
+    return actual != "none"
+
+
+def capability_reason(provider: str, name: str, *, value=None) -> str:
+    """Return an explicit degradation reason, or "" when the request holds."""
+    adapter = _PROVIDERS.get(provider) if isinstance(provider, str) else None
+    if adapter is None:
+        return f"未知智能体 {provider!r}，无法确认 {name} 能力。"
+    if not isinstance(name, str) or name not in CAPABILITY_FIELDS:
+        return (
+            f"未知能力 {_safe_capability_name(name)}："
+            f"能力版本 {CAPABILITIES_VERSION} 未定义，已降级为不可用。"
+        )
+    actual = getattr(adapter.capabilities, name)
+    reasons = dict(adapter.capabilities.degraded)
+    reason = reasons.get(name, "")
+    if value is not None:
+        if actual == value:
+            return ""
+        return reason or f"{adapter.id} 的 {name} 为 {actual!r}，不支持 {value!r}。"
+    if isinstance(actual, bool):
+        supported = actual
+    else:
+        supported = actual != "none"
+    if supported:
+        return ""
+    return reason or f"{adapter.id} 未声明 {name} 能力。"
+
+
 def context_chars(provider: str, model: str = "") -> int:
     """Liny history budget in Unicode characters, independent of token limits."""
     try:
@@ -180,6 +408,15 @@ def context_chars(provider: str, model: str = "") -> int:
             if pattern == model or (pattern.startswith("*") and model.endswith(pattern[1:])):
                 return budget
     return adapter.context
+
+
+def reply_chars(provider: str, model: str = "") -> int:
+    """Length of one get_context reply that a CLI should pass on whole.
+
+    The history travels as a tool result, and CLIs cut or withhold long results.
+    Allow the history budget and half as much again for the other material.
+    """
+    return context_chars(provider, model) * 3 // 2
 
 
 def prepare_custom(profiles: list[dict]) -> dict[str, dict]:
@@ -211,6 +448,16 @@ def install_custom(profiles: dict[str, dict]) -> None:
             transport="api", custom=True, probe=_custom_probe, run=custom_api.run,
             images=True, tools=tools, mcp=tools, resume=True, steering=True, usage=True,
             modes=MODES if tools else ("ask",),
+            capabilities={
+                "version": CAPABILITIES_VERSION,
+                "instructions": "system",
+                "ask": "queue" if tools else "none",
+                "internal_tools": "native" if tools else "none",
+                "task_channel": "structured" if tools else "text",
+                "attachments": "images",
+                "resume": True,
+                "steering": True,
+            },
         )
     _PROVIDERS = entries
 

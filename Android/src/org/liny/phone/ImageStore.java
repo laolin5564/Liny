@@ -74,9 +74,9 @@ final class ImageStore {
         return !item.exists() || item.delete();
     }
 
-    static void clear(File dir) {
-        File[] files = dir.listFiles();
-        if (files != null) for (File f : files) f.delete();
+    void clearPairing() {
+        File[] files = vault.imageFolder.listFiles();
+        if (files != null) for (File f : files) if (f.getName().startsWith(scope)) f.delete();
     }
 
     /** Expand only inside the native transport, and only on the image-specific route. */

@@ -47,7 +47,7 @@
 - 桌面应用标识 `cn.laolin.minicode`、iPhone 应用标识 `cn.laolin.minicode.ios`、桌面资料库 `~/Library/Application Support/MiniCode` 和 Claude 目录 `~/.local/share/minicode/v1` 保持不变。退出旧版本再打开新版。
 - 新资料库默认使用本机 Claude。旧资料库缺少执行位置时，优先采用 `LINY_CLAUDE_HOST` 或本地 `~/.config/liny/claude-host` 中的原 SSH 地址。没有地址时显示「待设置」。可直接在界面指定原主机。SSH 别名的连接参数由 `~/.ssh/config` 管理。
 - Mac 保留原 `PhoneLink.json` 的配对记录。仅存设备令牌、没有中继地址的旧版 iPhone，在「更改连接地址」粘贴原地址或再次扫码。原设备验证成功时，保留原配对和待确认请求。仅更换网络或中继时也可这样操作。解除配对会清除 iPhone 上的待确认请求和草稿。新配对无法查询原设备的回执。
-- 本机自签版本可继续用相同的本机签名身份和 `~/.config/liny/local-signing.sha1`。显式选择 `release` 时要求本机持有对应身份。`community` 不需要这份文件。签名变化可能触发 macOS 重新授权。`debug` 生成独立应用标识的 LinyQA。
+- 本机自签版本可继续用相同的本机签名身份和 `~/.config/liny/local-signing.sha1`。显式选择 `release` 时要求本机持有对应身份，并在 `~/.config/liny/update.json` 填好[更新服务器](../tools/update.py)。`community` 不需要这份文件。签名变化可能触发 macOS 重新授权。`debug` 生成独立应用标识的 LinyQA。
 
 ### 当前开发版接续旧记录
 

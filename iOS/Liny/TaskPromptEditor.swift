@@ -1,6 +1,261 @@
 import SwiftUI
 import UIKit
 
+// Only a single-line slash command is replaceable. A path, a different
+// command or a multiline description is ordinary text and stays intact.
+struct PhonePromptInput {
+    let text, prefix, arguments: String
+
+    init(_ text: String) {
+        self.text = text
+        let command = text.prefix { !$0.isWhitespace }
+        if command.first == "/", !text.contains(where: \.isNewline),
+            !command.dropFirst().contains("/"), !command.contains("\\"), command != "/" || text == "/"
+        {
+            prefix = String(command)
+            arguments = String(text[command.endIndex...].drop(while: \.isWhitespace))
+        } else {
+            prefix = ""
+            arguments = ""
+        }
+    }
+
+    func replacesText(_ item: PhonePrompt) -> Bool {
+        text.isEmpty || (!prefix.isEmpty && item.command.lowercased().hasPrefix(prefix.lowercased()))
+    }
+
+    func inserting(_ expansion: String, for item: PhonePrompt) -> String {
+        replacesText(item) ? expansion : text + "\n\n" + expansion
+    }
+}
+
+struct PhonePromptButton: View {
+    @EnvironmentObject private var store: PhoneStore
+    let pid, sid: String
+    @Binding var focused: Bool
+    let apply: (String, NSRange) -> Void
+    @State private var presented: PhoneStore.PromptDraft?
+    @State private var resume = false
+
+    var body: some View {
+        Button {
+            let draft = store.promptDraft(pid: pid, sid: sid)
+            guard store.isCurrent(draft) else { return }
+            resume = focused
+            focused = false
+            presented = draft
+        } label: {
+            Label("技能", systemImage: "wand.and.stars").frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel("技能与提示词模板")
+        .accessibilityIdentifier(sid.isEmpty ? "newTask.prompts" : "reply.prompts")
+        .sheet(item: $presented, onDismiss: {
+            if resume { focused = true }
+            resume = false
+        }) { draft in
+            PhonePromptPicker(draft: draft) { text in
+                guard presented?.id == draft.id, store.isCurrent(draft) else { return }
+                apply(text, NSRange(location: text.utf16.count, length: 0))
+                presented = nil
+            }
+            .onChange(of: store.isCurrent(draft), initial: true) { _, current in
+                if !current, presented?.id == draft.id { presented = nil }
+            }
+        }
+    }
+}
+
+private struct PhonePromptPicker: View {
+    @EnvironmentObject private var store: PhoneStore
+    @Environment(\.dismiss) private var dismiss
+    let draft: PhoneStore.PromptDraft
+    let input: PhonePromptInput
+    let insert: (String) -> Void
+    @State private var query: String
+    @State private var items = [PhonePrompt]()
+    @State private var selected: PhonePrompt?
+    @State private var loading: UUID? = UUID()
+    @State private var failure = ""
+    @State private var arguments: [String: String] = [:]
+
+    init(draft: PhoneStore.PromptDraft, insert: @escaping (String) -> Void) {
+        self.draft = draft
+        self.insert = insert
+        input = PhonePromptInput(draft.text)
+        _query = State(initialValue: input.prefix == "/" ? "" : input.prefix)
+    }
+
+    private var matches: [PhonePrompt] {
+        let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if search.isEmpty { return items }
+        return items.filter { item in
+            [item.command, item.description, item.source].contains { $0.localizedCaseInsensitiveContains(search) }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading != nil {
+                    ProgressView("正在读取电脑上的技能与模板…")
+                } else if !failure.isEmpty {
+                    ContentUnavailableView("无法读取目录", systemImage: "wifi.exclamationmark", description: Text(failure))
+                } else if items.isEmpty {
+                    ContentUnavailableView("暂无技能或模板", systemImage: "wand.and.stars",
+                        description: Text("在电脑上添加技能或提示词模板后，点右上角刷新。"))
+                } else {
+                    directory
+                }
+            }
+            .navigationTitle("技能与模板")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.accessibilityIdentifier("prompts.cancel")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("刷新目录", systemImage: "arrow.clockwise") { loading = UUID() }
+                        .accessibilityIdentifier("prompts.reload")
+                }
+            }
+            .navigationDestination(item: $selected) { item in
+                PhonePromptArguments(
+                    draft: draft, input: input, item: item,
+                    args: Binding(
+                        get: { arguments[item.command] ?? (input.replacesText(item) ? input.arguments : "") },
+                        set: { arguments[item.command] = $0 })
+                ) { text in
+                    if selected == item { insert(text) }
+                }
+            }
+        }
+        .task(id: loading) {
+            guard let request = loading else { return }
+            do {
+                let result = try await store.prompts(for: draft)
+                guard !Task.isCancelled, request == loading else { return }
+                items = result
+                failure = ""
+            } catch {
+                guard !Task.isCancelled, request == loading else { return }
+                failure = error.localizedDescription
+            }
+            loading = nil
+        }
+    }
+
+    private var directory: some View {
+        let results = matches
+        return List {
+            ForEach([PhonePrompt.Kind.skill, .prompt], id: \.self) { kind in
+                let group = results.filter { $0.kind == kind }
+                if !group.isEmpty {
+                    Section(kind == .skill ? "技能" : "提示词模板") {
+                        ForEach(group) { item in
+                            Button {
+                                selected = item
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(verbatim: item.command).font(.headline).foregroundStyle(.tint)
+                                        if !item.description.isEmpty {
+                                            Text(verbatim: item.description).font(.subheadline).lineLimit(2)
+                                        }
+                                        Text(verbatim: item.source).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("prompts.item." + item.command)
+                        }
+                    }
+                }
+            }
+        }
+        .overlay { if results.isEmpty { ContentUnavailableView.search(text: query) } }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索命令、用途或来源")
+    }
+}
+
+private struct PhonePromptArguments: View {
+    @EnvironmentObject private var store: PhoneStore
+    let draft: PhoneStore.PromptDraft
+    let input: PhonePromptInput
+    let item: PhonePrompt
+    @Binding var args: String
+    let insert: (String) -> Void
+    @State private var selection: NSRange?
+    @State private var focused = false
+    @State private var composing = false
+    @State private var expanding: UUID?
+    @State private var failure = ""
+
+    private var editing: Binding<String> {
+        Binding(get: { args }, set: { value in
+            // Invalidate synchronously, even for canonically equal Unicode edits.
+            expanding = nil
+            failure = ""
+            args = value
+        })
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                if !item.description.isEmpty { Text(verbatim: item.description) }
+                Text(verbatim: item.source).font(.footnote).foregroundStyle(.secondary)
+            } header: {
+                Text(item.kind == .skill ? "技能" : "提示词模板")
+            }
+            Section {
+                TaskPromptEditor(
+                    text: editing, selection: $selection, focused: $focused,
+                    placeholder: "输入参数", identifier: "prompts.args", label: "参数",
+                    composing: $composing, lineLimit: 2...5, codeInput: true)
+            } header: {
+                Text("参数")
+            } footer: {
+                if !item.hint.isEmpty { Text(verbatim: item.hint) }
+            }
+            Section {
+                Button {
+                    focused = false
+                    failure = ""
+                    expanding = UUID()
+                } label: {
+                    if expanding != nil { ProgressView("正在展开…") }
+                    else { Text("填入草稿") }
+                }
+                .disabled(composing || expanding != nil)
+                .accessibilityIdentifier("prompts.insert")
+                if !failure.isEmpty {
+                    Text(failure).foregroundStyle(.red).accessibilityIdentifier("prompts.error")
+                }
+            } footer: {
+                Text(input.replacesText(item) ? "填入后可以继续编辑，确认内容后再发送。" : "将追加到已有正文下方，填入后可以继续编辑。")
+            }
+        }
+        .navigationTitle(item.command)
+        .onDisappear { expanding = nil }
+        .task(id: expanding) {
+            guard let request = expanding else { return }
+            let sent = args
+            do {
+                let text = try await store.expandPrompt(item, args: sent, for: draft)
+                guard !Task.isCancelled, request == expanding, sent.utf8.elementsEqual(args.utf8) else { return }
+                insert(input.inserting(text, for: item))
+            } catch {
+                guard !Task.isCancelled, request == expanding else { return }
+                failure = error.localizedDescription
+            }
+            expanding = nil
+        }
+    }
+}
+
 // UIKit reports both the selection and the Chinese input method's marked range on iOS 17.
 // Resizing this same text view preserves dictation, the undo stack and the insertion point.
 struct TaskPromptEditor: UIViewRepresentable {

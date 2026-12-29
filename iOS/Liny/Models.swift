@@ -10,7 +10,13 @@ struct ModelOption: Codable, Identifiable, Equatable {
     var supportsFast: Bool?
 }
 
+struct AccountChoice: Codable, Identifiable, Equatable {
+    let id, title: String
+}
+
 struct Provider: Codable, Identifiable, Equatable {
+    var accounts: [AccountChoice]?
+    var defaultAccount: String?
     let id, title: String
     let available: Bool
     let message, version: String
@@ -241,6 +247,7 @@ struct Session: Codable, Identifiable, Equatable {
     var goal: Goal?
     var imported: Bool?
     var codexFast: Bool?
+    var codexAccount: String?
     var activeID: String?
     var lastTurnID: String?
     var lastPhase: String?
@@ -252,13 +259,22 @@ struct Session: Codable, Identifiable, Equatable {
     var target: Target {
         Target(
             provider: provider, model: model, effort: effort, mode: mode, botID: botID,
-            auto: botID.isEmpty ? nil : auto, codexFast: provider == "codex" && botID.isEmpty ? codexFast : nil)
+            auto: botID.isEmpty ? nil : auto, codexFast: provider == "codex" && botID.isEmpty ? codexFast : nil,
+            codexAccount: provider == "codex" && botID.isEmpty ? codexAccount : nil)
     }
 
     // A team can assign different models and permissions to the same Bot.
     func usesAssignment(for choice: Target) -> Bool {
         groupID?.isEmpty == false && !botID.isEmpty && choice.botID == botID
     }
+}
+
+// Opaque identifiers belong to the connected computer. Commands and sources
+// are display metadata, never paths to resolve on the phone.
+struct PhonePrompt: Decodable, Identifiable, Hashable {
+    enum Kind: String, Decodable { case prompt, skill }
+    let id, version, command, description, hint, source: String
+    let kind: Kind
 }
 
 struct Catalog: Codable, Equatable {
@@ -275,6 +291,7 @@ struct Catalog: Codable, Equatable {
     var receiptLookup: Bool? = nil
     var imageSend: Bool? = nil
     var imageMaxBytes: Int? = nil
+    var promptTemplates: Bool? = nil
     var providersTag: String? = nil
     var providersUnchanged: Bool? = nil
     var supportsOrchestration: Bool { orchestration == true }
@@ -492,6 +509,7 @@ struct Turn: Codable, Identifiable, Equatable {
     var earlierVerifications: [CandidateVerification]?
     var teamFlow: String?
     var teamwork: String?
+    var teamProposal: PhoneTeamProposal?
     var goal: Goal?
     var canResume: Bool?
     var sessionRefs: [SessionReference]?
@@ -621,16 +639,19 @@ struct Target: Codable, Identifiable, Equatable {
     var writeScopes: [String]? = nil
     var followUpJID: String? = nil
     var codexFast: Bool?
+    var codexAccount: String?
     var id: String { slotID ?? (botID.isEmpty ? "agent:" + provider : "bot:" + botID) }
 
     /// A supported host needs an explicit standard speed to override the CLI's own default.
     func withCodexSpeed(in catalog: Catalog?) -> Target {
         var result = self
         if provider == "codex", botID.isEmpty, followUpJID == nil,
-            let agent = catalog?.providers.first(where: { $0.id == provider }), agent.supportsCodexFast == true
+            let agent = catalog?.providers.first(where: { $0.id == provider })
         {
-            result.codexFast = codexFast == true && agent.offersFast(for: self)
+            result.codexAccount = codexAccount ?? agent.defaultAccount
+            result.codexFast = agent.supportsCodexFast == true ? codexFast == true && agent.offersFast(for: self) : nil
         } else {
+            result.codexAccount = nil
             result.codexFast = nil
         }
         return result
@@ -820,8 +841,96 @@ struct Receipt: Codable, Equatable {
     }
 }
 
+struct PhoneTeamProposal: Codable, Equatable {
+    struct Member: Codable, Equatable {
+        let provider: String
+        var enabled: Bool?
+        var assignment: String?
+    }
+    struct Scope: Codable, Equatable {
+        let writeScopes: [String]
+        let dependencies: [Int]
+        var readOnly: Bool?
+    }
+    let members: [Member]
+    var writePlan: String?
+    var scopePlan: [Scope]?
+
+    var targets: [Target]? {
+        guard let scopePlan, scopePlan.count == members.count else { return nil }
+        return members.indices.map { i in
+            let item = members[i]
+            return Target(provider: item.provider, mode: scopePlan[i].readOnly == true ? "ask" : "agent",
+                          assignment: item.assignment, slotID: String(i),
+                          memberID: String(i), dependencies: scopePlan[i].dependencies.map(String.init),
+                          writeScopes: scopePlan[i].writeScopes)
+        }
+    }
+
+    static func plan(_ rows: [Target]) -> [Scope] {
+        rows.map { target in
+            Scope(writeScopes: target.trimmedScopes,
+                  dependencies: (target.dependencies ?? []).compactMap(Int.init))
+        }
+    }
+}
+
+extension Target {
+    var trimmedScopes: [String] {
+        (writeScopes ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    struct Overlap: Equatable {
+        let first, second: Int
+        let paths: [String]
+    }
+
+    // One invitation always belongs to one project. Compare whole components
+    // within that invitation, ignoring read-only work and all ordered pairs.
+    static func writeOverlaps(_ rows: [Target]) -> [Overlap] {
+        var upstream = [Set<String>]()
+        var scopes = [[String]]()
+        for row in rows {
+            var seen = Set<String>(), pending = row.dependencies ?? []
+            while let id = pending.popLast() {
+                guard seen.insert(id).inserted else { continue }
+                pending += rows.first { $0.memberID == id }?.dependencies ?? []
+            }
+            upstream.append(seen)
+            let role = row.assignment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let readOnly = row.mode == "ask" || ["只读", "[只读", "【只读"].contains { role.hasPrefix($0) }
+            scopes.append(readOnly ? [] : row.trimmedScopes.map { path in
+                let normalized = path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+                return normalized.isEmpty ? "." : normalized
+            })
+        }
+        var result = [Overlap]()
+        for i in rows.indices where !scopes[i].isEmpty {
+            for j in rows.indices where j > i && !scopes[j].isEmpty {
+                if upstream[i].contains(rows[j].memberID ?? "") || upstream[j].contains(rows[i].memberID ?? "") { continue }
+                var shared = [String](), seen = Set<String>()
+                for a in scopes[i] {
+                    for b in scopes[j] {
+                        let x = a.lowercased(), y = b.lowercased()
+                        let path: String
+                        if x == "." || y.hasPrefix(x + "/") { path = b }
+                        else if x == y || y == "." || x.hasPrefix(y + "/") { path = a }
+                        else { continue }
+                        if seen.insert(path.lowercased()).inserted { shared.append(path) }
+                    }
+                }
+                if !shared.isEmpty { result.append(Overlap(first: i, second: j, paths: shared)) }
+            }
+        }
+        return result
+    }
+}
+
 enum TurnAction: Equatable {
     case cancel, apply, undo, recover, retryTeam
+    case retestDelivery(checkID: String)
+    case startTeam(requestID: String, scopePlan: [PhoneTeamProposal.Scope]?)
+    case reviseDelivery(requestID: String, text: String, handoff: String?, checkID: String?, notes: [String] = [])
     case promote(to: String)
     case cancelMember(String)
     case approve(requestID: String, choice: String)
@@ -834,12 +943,16 @@ enum TurnAction: Equatable {
     enum Field: Encodable, Equatable {
         case text(String)
         case member(Target)
+        case scopePlan([PhoneTeamProposal.Scope])
+        case notes([String])
 
         func encode(to encoder: Encoder) throws {
             var container = encoder.singleValueContainer()
             switch self {
             case .text(let value): try container.encode(value)
             case .member(let value): try container.encode(value)
+            case .scopePlan(let plan): try container.encode(plan)
+            case .notes(let notes): try container.encode(notes)
             }
         }
     }
@@ -851,6 +964,9 @@ enum TurnAction: Equatable {
         case .undo: "undo"
         case .recover: "recover"
         case .retryTeam: "retryTeam"
+        case .retestDelivery: "retestDelivery"
+        case .startTeam: "startTeam"
+        case .reviseDelivery: "reviseDelivery"
         case .promote: "promote"
         case .cancelMember: "cancelMember"
         case .approve: "codexApproval"
@@ -869,6 +985,16 @@ enum TurnAction: Equatable {
         case .approve(let request, let choice):
             body["requestId"] = .text(request)
             body["choice"] = .text(choice)
+        case .retestDelivery(let check): body["checkID"] = .text(check)
+        case .startTeam(let request, let plan):
+            body["requestID"] = .text(request)
+            if let plan { body["scopePlan"] = .scopePlan(plan) }
+        case .reviseDelivery(let request, let text, let handoff, let check, let notes):
+            if !notes.isEmpty { body["notes"] = .notes(notes) }
+            body["requestID"] = .text(request)
+            body["text"] = .text(text)
+            if let handoff, !handoff.isEmpty { body["handoff"] = .text(handoff) }
+            if let check, !check.isEmpty { body["checkID"] = .text(check) }
         case .pauseGoal(let request): body["requestID"] = .text(request)
         case .resumeGoal(let request, let text):
             body["requestID"] = .text(request)

@@ -25,6 +25,12 @@ function messages(rows, gemini) {
       for (const part of item.native) parts.push(part);
     } else {
       parts.push(gemini ? { text: item.content } : { type: "text", text: item.content });
+      for (const url of item.images || []) {
+        const [meta, data] = url.split(",");
+        const mimeType = meta.slice(5, -7);
+        parts.push(gemini ? { inlineData: { mimeType, data } }
+          : { type: "image", source: { type: "base64", media_type: mimeType, data } });
+      }
     }
   }
   return out;
@@ -37,7 +43,8 @@ function payload(profile, model, rows, tools) {
       model, stream,
       messages: rows.map(row => row.role === "tool"
         ? { role: "tool", content: row.content, tool_call_id: row.call.id }
-        : row),
+        : row.images ? {role: row.role, content: [{type: "text", text: row.content},
+            ...row.images.map(url => ({type: "image_url", image_url: {url}}))]} : row),
     };
     if (stream) body.stream_options = { include_usage: true };
     if (tools.length) body.tools = tools.map(fn => ({ type: "function", function: fn }));

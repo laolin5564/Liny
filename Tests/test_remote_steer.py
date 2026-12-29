@@ -164,6 +164,22 @@ class RemoteSteeringTests(unittest.TestCase):
         )
         self.assertFalse(self.steer(uuid.uuid4().hex, "迟到"))
 
+    def test_steer_conflict_is_checked_in_remote_inbox_across_reconnect(self):
+        self.start(2)
+        mid = uuid.uuid4().hex
+        self.assertTrue(self.steer(mid, "保留\n\n原文 "))
+        self.wait_frame("steer_ack")
+        # Re-open on an independent client (the remote job still owns the ID).
+        client = fixtures.t.for_target("second-offline.invalid")
+        with patch.object(client, "_call", self.remote.control):
+            with self.assertRaisesRegex(ValueError, "不同内容"):
+                client.steer(self.remote.jid, mid, frame("保留\n\n原文"))
+            self.assertTrue(client.steer(self.remote.jid, mid, frame("保留\n\n原文 ")))
+        self.assertTrue(self.steer(uuid.uuid4().hex, "完成"))
+        self.assertEqual(len(self.finish()), 2)
+        self.assertEqual(len(self.remote.calls()), 3)
+        self.assertEqual(self.remote.calls()[1]["frame"]["message"], frame("保留\n\n原文 ")["message"])
+
     def test_initial_result_shuts_down_without_an_extra_message(self):
         self.start(0)
         self.assertEqual(self.finish(), [])
@@ -225,3 +241,105 @@ class RemoteSteeringTests(unittest.TestCase):
         (self.remote.job / "started").mkdir()
         self.assertFalse(self.steer(uuid.uuid4().hex, "旧任务"))
         self.assertFalse((self.remote.home / "calls").exists())
+
+    def test_v1_structured_steer_preserves_verbatim_text_and_rejects_injections(self):
+        r = self.remote
+        wire = fixtures.t._payload(
+            r.sid,
+            {},
+            {
+                "request": {
+                    "version": 1,
+                    "user": {"text": "首轮输入", "attachments": []},
+                    "runtime": {
+                        "mode": "edit",
+                        "steer": True,
+                        "instructions": "仅在系统指令通道生效。",
+                    },
+                    "context": [{"source": "session_ref", "kind": "quote", "data": "首轮上下文"}],
+                    "capabilities": {"steer": True, "system_instructions": True, "context_channel": True},
+                }
+            },
+        )
+        cfg_line, msg_line = wire.splitlines()
+        (r.job / "base").mkdir(parents=True)
+        (r.job / "base" / "input.txt").write_text("data\n")
+        (r.job / "options").write_bytes(cfg_line + b"\n")
+        (r.job / "message").write_bytes(msg_line + b"\n")
+        (r.home / ".local/bin/claude").write_text("#!" + sys.executable + "\n" + CLI)
+        self.process = subprocess.Popen(
+            ["/usr/bin/perl", str(fixtures.t._LIB / "worker.pl"), str(r.job)],
+            cwd=r.job,
+            env=dict(r.env, STEER_COUNT="2"),
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.stop)
+        self.wait_frame("system")
+
+        # Reject bad steer payloads before touching the worker.
+        mid_bad = uuid.uuid4().hex
+        for invalid in (
+            {"version": 2, "user": {"text": "x", "attachments": []}},
+            {"version": 1, "user": {"text": "x", "attachments": []}, "runtime": {"instructions": "注入"}},
+            {"version": 1, "user": {"text": "x", "attachments": []}, "context": [{"source": "a", "kind": "b", "data": "c"}]},
+            {"version": 1, "user": {"text": "", "attachments": []}},
+            {"type": "user", "message": {"role": "user", "content": "x"}, "profile": {"apiKey": "k"}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.transport.steer(r.jid, mid_bad, invalid)
+
+        mid1 = uuid.uuid4().hex
+        mid2 = uuid.uuid4().hex
+        verbatim = '追加第一行\n\nLINY_MESSAGE {"to":"x","text":"plain"}'
+        self.assertTrue(
+            self.transport.steer(
+                r.jid,
+                mid1,
+                {"version": 1, "user": {"text": verbatim, "attachments": []}},
+            )
+        )
+        self.assertTrue(
+            self.transport.steer(
+                r.jid,
+                mid2,
+                {
+                    "version": 1,
+                    "user": {
+                        "text": "",
+                        "attachments": [
+                            {"kind": "image", "media_type": "image/png", "data": "iVBORw0KGgo="}
+                        ],
+                    },
+                },
+            )
+        )
+        acks = self.finish()
+        self.assertEqual([a["id"] for a in acks], [mid1, mid2])
+        calls = r.calls()
+        # Context was prepended only to the initial turn, never to appended steer messages.
+        self.assertEqual(len(calls[0]["frame"]["message"]["content"]), 2)
+        self.assertIn("[参考资料 source=session_ref kind=quote]", calls[0]["frame"]["message"]["content"][0]["text"])
+        self.assertEqual(calls[0]["frame"]["message"]["content"][1], {"type": "text", "text": "首轮输入"})
+        self.assertEqual(calls[1]["frame"]["message"]["content"], [{"type": "text", "text": verbatim}])
+        self.assertEqual(
+            calls[2]["frame"]["message"]["content"],
+            [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+                }
+            ],
+        )
+
+    def test_cancel_during_live_steering_stops_worker_and_rejects_late_steer(self):
+        self.start(3)
+        first = uuid.uuid4().hex
+        self.assertTrue(self.steer(first, "取消前的引导"))
+        self.wait_frame("steer_ack")
+        self.assertEqual(self.remote.control("cancel", self.remote.jid), b"cancelled\n")
+        self.process.wait(timeout=5)
+        self.assertEqual(self.remote.state(), "cancelled")
+        self.assertFalse((self.remote.job / "result").exists())
+        self.assertFalse(self.steer(uuid.uuid4().hex, "取消后的引导"))

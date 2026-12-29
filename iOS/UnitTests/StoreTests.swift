@@ -83,6 +83,12 @@ private final class MemoryVault: DeviceVault {
     var detailRequests: [String] = []
     var sourceRequests: [String] = []
     var liny2: Bool?
+    var promptTemplates: Bool?
+    var promptGate: ReplyGate?
+    let prompt = PhonePrompt(
+        id: "opaque", version: "v1", command: "/review", description: "检查", hint: "文件名",
+        source: "项目 · .liny/prompts/review.md", kind: .prompt)
+    var promptCalls = [[String]]()
     var actions: [TurnAction] = []
     private(set) var actionJobIDs: [String] = []
 
@@ -97,7 +103,8 @@ private final class MemoryVault: DeviceVault {
         if let failure { throw failure }
         return Catalog(
             projects: projects, sessions: sessions, providers: providers, bots: bots, selected: "", revision: captured,
-            teamPresets: teamPresets, questions: questions, liny2: liny2, receiptLookup: supportsLookup)
+            teamPresets: teamPresets, questions: questions, liny2: liny2, receiptLookup: supportsLookup,
+            promptTemplates: promptTemplates)
     }
 
     func pollState(_ token: String, known: KnownProviders?) async throws -> Catalog {
@@ -135,6 +142,20 @@ private final class MemoryVault: DeviceVault {
         sourceRequests.append(id)
         if let operationError { throw operationError }
         return conversation(id)
+    }
+
+    func prompts(_ token: String, pid: String, sid: String) async throws -> [PhonePrompt] {
+        promptCalls.append([pid, sid])
+        await promptGate?.wait()
+        if let operationError { throw operationError }
+        return [prompt]
+    }
+
+    func expandPrompt(_ token: String, pid: String, sid: String, item: PhonePrompt, args: String) async throws -> String {
+        promptCalls.append([pid, sid, item.id, item.version, args])
+        await promptGate?.wait()
+        if let operationError { throw operationError }
+        return "请检查 " + args
     }
 
     private func conversation(_ id: String) -> Conversation {
@@ -206,6 +227,102 @@ final class StoreTests: XCTestCase {
         await store.pair("replacement")
         await store.refresh()
         XCTAssertEqual(peer.polledProviders, [nil, tag, tag, nil, nil])
+    }
+
+    @MainActor func testPromptDirectoryAndExpansionPreserveDraftWithoutDispatch() async throws {
+        let (store, peer, vault) = await makeStore()
+        peer.projects = [Project(id: "A", name: "相册")]
+        await store.refresh()
+        XCTAssertFalse(store.isCurrent(store.promptDraft(pid: "A", sid: "")))
+        peer.promptTemplates = true
+        await store.refresh()
+        var task = NewTaskDraft(catalog: try XCTUnwrap(store.catalog), projectID: "A")
+        task.prompt = "保留原文 👩🏽‍💻"
+        task.imageDraft.items = [PhoneImageItem(original: UUID(), rendered: UUID(), byteCount: 3)]
+        task.collaborators = [Target(provider: "codex", assignment: "审查")]
+        task.sessionRefs = [SessionReference(sid: "B", kind: "session", title: "参考")]
+        task.goalCommand = "make check"
+        store.saveNewTaskDraft(task)
+        let context = store.promptDraft(pid: "A", sid: "")
+        let items = try await store.prompts(for: context)
+        XCTAssertEqual(items, [peer.prompt])
+        let args = "\"A B\"  模块 👩🏼‍💻 "
+        peer.operationError = LinkFailure.rejected("模板已更新")
+        await expect(.rejected("模板已更新")) { _ = try await store.expandPrompt(peer.prompt, args: args, for: context) }
+        XCTAssertEqual(store.newTaskDrafts["A"], task)
+        peer.operationError = nil
+        let expanded = try await store.expandPrompt(peer.prompt, args: args, for: context)
+        XCTAssertEqual(expanded, "请检查 " + args)
+        XCTAssertEqual(peer.promptCalls, [["A", ""], ["A", "", "opaque", "v1", args], ["A", "", "opaque", "v1", args]])
+        XCTAssertEqual(store.newTaskDrafts["A"], task)
+        XCTAssertNil(try vault.load()?.pending)
+        XCTAssertTrue(peer.sent.isEmpty && peer.detailRequests.isEmpty)
+    }
+
+    @MainActor func testStalePromptResultsNeverReachAnotherEditor() async throws {
+        for change in ["editing", "members", "switch", "reopen", "cancel", "pair", "downgrade"] {
+            let (store, peer, _) = await makeStore()
+            store.path = [.session("A")]
+            peer.promptTemplates = true
+            await store.refresh()
+            store.replyDrafts["A"] = "/review 文本"
+            let gate = ReplyGate()
+            peer.promptGate = gate
+            let draft = store.promptDraft(pid: "scratch", sid: "A")
+            XCTAssertTrue(store.isCurrent(draft))
+            let work = Task {
+                _ = try await store.expandPrompt(peer.prompt, args: "文本", for: draft)
+            }
+            await fulfillment(of: [gate.entered], timeout: 2)
+            switch change {
+            case "editing":
+                store.replyDrafts["A"] = "输入其他内容"
+                store.replyDrafts["A"] = draft.text
+            case "members": store.replyMembers["A"] = [Target(provider: "codex")]
+            case "switch": store.path = [.session("B")]
+            case "reopen":
+                store.path = []
+                store.path = [.session("A")]
+                await store.refresh()
+            case "cancel": work.cancel()
+            case "pair":
+                try store.forget()
+                await store.pair("device")
+                store.path = [.session("A")]
+                await store.refresh()
+                store.replyDrafts["A"] = "新设备"
+            default:
+                peer.promptTemplates = nil
+                await store.refresh()
+            }
+            gate.release()
+            do {
+                try await work.value
+                XCTFail("过期结果仍然可用 \(change)")
+            } catch is CancellationError {}
+            XCTAssertEqual(store.replyDrafts["A"], change == "pair" ? "新设备" : draft.text)
+            XCTAssertEqual(peer.promptCalls, [["scratch", "A", "opaque", "v1", "文本"]])
+            XCTAssertTrue(peer.sent.isEmpty)
+        }
+    }
+
+    @MainActor func testPromptDirectoryCancelledOnClosingProject() async throws {
+        let (store, peer, _) = await makeStore()
+        peer.promptTemplates = true
+        await store.refresh()
+        let draft = store.promptDraft(pid: "scratch", sid: "")
+        let gate = ReplyGate()
+        peer.promptGate = gate
+        let loading = Task { try await store.prompts(for: draft) }
+        await fulfillment(of: [gate.entered], timeout: 2)
+        store.leaveComposer()
+        store.enterComposer()
+        gate.release()
+        do {
+            _ = try await loading.value
+            XCTFail("关闭后沿用了过期目录")
+        } catch is CancellationError {}
+        XCTAssertEqual(peer.promptCalls, [["scratch", ""]])
     }
 
     private func request(_ sid: String = "") -> Submission {
@@ -3371,5 +3488,76 @@ extension StoreTests {
         XCTAssertEqual(try vault.load()?.pending, intent)
         XCTAssertEqual(store.questionDrafts[next.key], "未发的新回复")
         XCTAssertTrue(peer.replies.isEmpty && peer.detailRequests.isEmpty)
+    }
+}
+
+extension StoreTests {
+    @MainActor func testComputerDirectoryPreservesLegacyPairingAndRoutesRepeatedIDs() async throws {
+        let domain = "liny.tests.fleet." + UUID().uuidString
+        let settings = UserDefaults(suiteName: domain)!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            settings.removePersistentDomain(forName: domain)
+            settings.removePersistentDomain(forName: domain + ".second")
+        }
+        let a = StorePeer(), b = StorePeer()
+        let first = MemoryVault(), second = MemoryVault()
+        try first.save(DeviceRecord(token: "legacy", pending: nil))
+        let create: (String) -> PhoneStore = { id in
+            PhoneStore(api: id.isEmpty ? a : b, vault: id.isEmpty ? first : second,
+                       preferences: id.isEmpty ? settings : UserDefaults(suiteName: domain + ".second")!, draftRoot: root)
+        }
+        let fleet = ComputerDirectory(settings: settings, create: create)
+        let original = fleet.current
+        XCTAssertTrue(original.store.paired)
+        let added = fleet.slotForPairing()
+        await added.store.pair("other")
+        let shared = Session(id: "s", pid: "p", title: "同名任务", updated: 1, provider: "codex",
+                             model: "", effort: "", mode: "ask", auto: false, botID: "",
+                             status: "已完成", running: false, unread: true, groupID: nil)
+        for peer in [a, b] {
+            peer.projects = [Project(id: "p", name: "同名项目")]
+            peer.sessions = [shared]
+        }
+        for (peer, account) in [(a, "a-default"), (b, "b-default")] {
+            peer.providers = [
+                Provider(accounts: [AccountChoice(id: account, title: "默认"),
+                                    AccountChoice(id: "work", title: "工作")], defaultAccount: account,
+                         id: "codex", title: "Codex", available: true, message: "", version: "", models: [], defaultModel: nil)
+            ]
+        }
+        await original.store.refresh()
+        await added.store.refresh()
+        XCTAssertEqual(shared.target.withCodexSpeed(in: original.store.catalog).codexAccount, "a-default")
+        XCTAssertEqual(shared.target.withCodexSpeed(in: added.store.catalog).codexAccount, "b-default")
+        let combined = fleet.hosts.flatMap { ComputerTask.rows($0) }
+        XCTAssertEqual(Set(combined.map(\.id)).count, 2)
+        XCTAssertTrue(combined.allSatisfy { $0.session.unread })
+        XCTAssertTrue(a.detailRequests.isEmpty && b.detailRequests.isEmpty)
+        original.store.replyDrafts["s"] = "第一台"
+        added.store.replyDrafts["s"] = "第二台"
+        a.stateError = LinkFailure.offline
+        await original.store.refresh()
+        XCTAssertEqual(original.store.addressSync, .interrupted)
+        fleet.select(added, session: shared)
+        await fleet.current.store.refresh()
+        XCTAssertEqual(b.detailRequests, ["s"])
+        XCTAssertTrue(a.detailRequests.isEmpty)
+        var sending = request("s")
+        sending.targets[0].codexAccount = "work"
+        b.sendError = LinkFailure.offline
+        await expect(.offline) { try await fleet.current.store.send(sending) }
+        XCTAssertTrue(a.sent.isEmpty)
+        XCTAssertEqual(b.sent, [sending])
+        fleet.rename(added, "第二台电脑")
+        let restored = ComputerDirectory(settings: settings, create: create)
+        XCTAssertEqual(restored.name(restored.current), "第二台电脑")
+        XCTAssertEqual(restored.current.store.pending?.requestID, sending.requestID)
+        XCTAssertEqual(restored.current.store.pending?.targets.first?.codexAccount, "work")
+        restored.select(restored.hosts[0])
+        XCTAssertNil(restored.current.store.pending)
+        XCTAssertEqual(restored.current.store.replyDrafts["s"], "第一台")
+        XCTAssertEqual(try first.load()?.token, "legacy")
     }
 }

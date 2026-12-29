@@ -433,7 +433,7 @@ enum AgentClientTests {
         let group = try need(batch.first?.groupID)
         try check(group.count == 32 && batch.allSatisfy { $0.groupID == group }, "shared group")
         try check(
-            batch.allSatisfy { $0.prompt == sheet.prompt.trimmed && $0.attachments == original.draft.attachments },
+            batch.allSatisfy { $0.prompt == sheet.prompt && $0.attachments == original.draft.attachments },
             "same brief and attachments")
         try check(
             batch[0].instruction == "你本次负责的部分\n负责主程序" && batch[1].instruction == "你本次负责的部分\n检查测试"
@@ -740,6 +740,40 @@ enum AgentClientTests {
         try check(
             ws.library.pending.last?.auto == bot.options.auto
                 && ws.library.pending.dropLast().last?.auto != bot.options.auto, "Bot keeps its own merge preference")
+    }
+
+    static func codexAccounts(_ ws: Workspace) throws {
+        let project = try need(ws.currentProject)
+        try ws.addProfile("测试甲")
+        let a = try need(ws.library.codexProfiles?.first)
+        let folder = Identity.root.appendingPathComponent("独立账号")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try ws.addProfile("测试乙", existing: folder)
+        let b = try need(ws.library.codexProfiles?.last)
+        try rejects("duplicate home") { try ws.addProfile("同一目录", existing: folder) }
+        try check(a.id != b.id && a.directory.resolvingSymlinksInPath() != b.directory.resolvingSymlinksInPath(), "different homes")
+        let prior = ws.phoneProvidersTag(ws.agents)
+        ws.makeDefault(a.id)
+        try check(ws.phoneProvidersTag(ws.agents) != prior, "mobile account catalog invalidation")
+        ws.newConversation(project.id, force: true)
+        ws.chooseAgent("codex")
+        let sid = try need(ws.library.selected)
+        try check(ws.options.accountID == a.id, "new conversation takes default")
+        var job = ws.submission(sid: sid, project: project, content: Draft(text: "模拟排队"), options: ws.options)
+        var choice = ws.options
+        choice.codexAccount = b.id
+        try ws.configureCollaboration(&job, host: ws.options, collaborators: [Recipient(options: choice)])
+        try check(job.codexAccount == a.id && job.members?.first?.codexAccount == b.id, "independent collaborator")
+        ws.makeDefault(b.id)
+        let stored = try JSONDecoder().decode(Library.self, from: JSONEncoder().encode(ws.library))
+        try check(stored.sessions.first { $0.id == sid }?.options.accountID == a.id && stored.defaultCodexAccount == b.id,
+                  "default does not change earlier sessions")
+        try acknowledge(ws, job)
+        try check(ws.indexedTurn(job.jid, in: sid)?.codexAccount == a.id, "delivered identity")
+        ws.toggleProfile(a.id)
+        try rejects("disabled account") { try ws.validateAccount(ws.options) }
+        try ws.validateAccount(choice)
+        try check(ws.accountTitle(a.id) == "测试甲" && job.codexAccount == a.id, "retain historical attribution")
     }
 
     static func codexPermissions(_ ws: Workspace) throws {
@@ -1127,6 +1161,23 @@ enum AgentClientTests {
         try check(ws.draftMembers.map(\.id) == [firstID, lastID] &&
                   ws.draftMembers.last?.dependencies == [firstID], "Adjusting a preview keeps review dependencies")
         ws.draft = Draft()
+        let pool = try JSONDecoder().decode(TeamProposal.self, from: Data(
+            #"{"id":"p","members":[],"state":"open","task":"","host":"","docs":["docs/PRD.md"]}"#.utf8))
+        try check(pool.isPool && pool.prompt.contains("开始开发"), "written documents start a pool")
+        // Two attached documents are enough to preview a task pool.
+        let before = ws.routeSignature
+        ws.draft.attachments = ["PRD.md", "TODO.md"].map {
+            Attachment(id: Identity.new(), kind: "file", name: $0, path: "/tmp/" + $0)
+        }
+        try check(ws.routeSignature != before, "attachments refresh the preview")
+        ws.requestRoute()
+        try deliver(ws, [
+            "kind": "routing", "ticket": try need(ws.routeAsked).ticket,
+            "routing": ["members": [guest, guest], "planning": true, "choose": 0, "swarm": true],
+        ])
+        try check(ws.visibleRoute?.preview.swarm == true && ws.invitesCollaboration, "the pool is shown before sending")
+        ws.draft = Draft()
+        try check(ws.visibleRoute == nil, "removing the documents removes the preview")
     }
 
     static func teamProposal(_ ws: Workspace) async throws {
@@ -1321,6 +1372,7 @@ enum AgentClientTests {
         try routePreview(ws)
         try await teamProposal(ws)
         try phoneBox()
+        try codexAccounts(ws)
         print("Agent client tests passed (\(checks) checks)")
     }
 }

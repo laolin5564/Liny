@@ -59,6 +59,7 @@ private enum SessionReferenceTests {
         for row in rows { ws.receive(Event(kind: "turn", turn: row)) }
 
         checkCandidates(ws, a: a, b: b, first: first, second: second, here: here, imported: imported, full: full)
+        checkTree(ws, project: a, first: first, second: second, other: other, full: full)
         checkSearch(ws, b: b, other: other)
         checkBrowser(ws, project: b)
         let immediate = ws.sessionReferenceIndex()
@@ -71,7 +72,8 @@ private enum SessionReferenceTests {
         precondition(interrupted.candidates.isEmpty && interrupted.projects.isEmpty && interrupted.sourceIDs.isEmpty)
         try await checkPreviews(ws, first: first, imported: imported, full: full)
         checkNavigation(ws, first: first, here: here, full: full)
-        print("Session reference tests passed: records, six sources, duplicate names, search, previews and navigation")
+        try await checkBranches(ws, project: a, source: here, imported: imported, stopped: stopped, running: running)
+        print("Session reference tests passed: records, six sources, duplicate names, search, previews, navigation, branches and conversation tree")
     }
 
     private static func checkRecord() throws {
@@ -256,6 +258,207 @@ private enum SessionReferenceTests {
         precondition(reply.excerpt == "已保存的原文")
         // The remaining conversation no longer needs a suffix.
         precondition(ws.sessionReferenceIndex().candidates.allSatisfy { !$0.session.contains("#") })
+    }
+
+    private static func checkBranches(
+        _ ws: Workspace, project: Project, source: Conversation, imported: Conversation, stopped: Turn, running: Turn
+    ) async throws {
+        precondition(!stopped.canBranchConversation && !running.canBranchConversation)
+        var partial = stopped
+        partial.blocks = [step("partial", "text", "ok", body: "已写出一段")]
+        precondition(partial.canBranchConversation)
+        ws.select(source.id)
+        let options = Options(mode: .edit, model: "test-model", effort: "low", auto: false, provider: "codex")
+        ws.options = options
+        let file = Attachment(kind: "file", name: "notes", path: "notes.md")
+        let draft = Draft(text: "保留原草稿", attachments: [file], members: [DraftMember(options: options)], goalCommand: "test")
+        ws.draft = draft
+        var anchor = turn(project, source.id, 2, "第二轮问题", "在这里探索另一条路")
+        anchor.native = "native-thread"
+        anchor.attachments = [file]
+        anchor.groupID = "group"
+        anchor.assignment = "独立评审"
+        anchor.jid = String(repeating: "3", count: 32)
+        var later = turn(project, source.id, 2, "同一时间的后续问题", "后续结论")
+        later.jid = String(repeating: "4", count: 32)
+        // Deliver equal-time turns out of engine order. The backend resolves ties by job id.
+        ws.receive(Event(kind: "turn", turn: later))
+        ws.receive(Event(kind: "turn", turn: anchor))
+        ws.receive(Event(kind: "turn", turn: turn(project, source.id, 3, "最后一轮", "最后结论")))
+        let before = ws.history
+        let pending = ws.library.pending
+        ws.branchConversation(from: anchor)
+        let child = ws.current!
+        precondition(child.id != source.id && child.pid == source.pid && child.options == options)
+        precondition(child.imported == nil && ws.history.isEmpty && ws.library.pending == pending)
+        precondition(ws.conversation(source.id)?.draft == draft && ws.turns[source.id] == before)
+        let ref = child.draft.sessionRefs!.first!
+        precondition(ref.source == .session && ref.sid == source.id && ref.jid == anchor.id && ref.excerpt == nil)
+        precondition(child.draft == Draft(sessionRefs: [ref]) && !child.draft.isBlank && !child.draft.hasContent)
+        let restored = try JSONDecoder().decode(Library.self, from: Data(contentsOf: Identity.libraryURL))
+        func tree() -> ConversationTree {
+            ConversationTree(projectID: project.id, library: ws.library, turns: ws.turns)
+        }
+        let reopened = ConversationTree(projectID: project.id, library: restored, turns: ws.turns)
+        precondition(reopened.nodes[child.id]?.parent?.number == 2)
+        precondition(reopened.nodes[child.id]?.parent?.id == anchor.id)
+        precondition(reopened.nodes[child.id]?.status == "草稿")
+        precondition(restored.sessions.first { $0.id == source.id }?.branchSessionIDs?[anchor.id] == [child.id])
+        precondition(restored.sessions.first { $0.id == child.id }?.draft == child.draft)
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id])
+        precondition(ws.conversationBranches(from: later).isEmpty)
+        let preview = await ws.referencePreview(ref)!
+        precondition(preview.contains("眼前的回答") && preview.contains("在这里探索另一条路"))
+        precondition(!preview.contains("后续") && !preview.contains("最后"))
+        ws.draft.text = "换个方向"
+        let quoted = ws.draftQuotingBranch(ref)!
+        precondition(quoted.hasPrefix("换个方向\n\n> 分支摘录") && quoted.contains("> 在这里探索另一条路"))
+        precondition(!quoted.contains("后续") && !quoted.contains("最后") && !quoted.contains("发送时会"))
+        ws.draft.text = quoted
+        precondition(ws.draftQuotingBranch(ref) == quoted && ws.draft.sessionRefs == [ref])
+        ws.draft = child.draft
+        let index = await SessionReferenceIndex.prepare(
+            library: ws.library, turns: ws.turns, current: child.id, selected: [ref])
+        precondition(index?.sourceIDs.contains(ref.id) == true)
+        precondition(index?.candidates.first { $0.id == ref.id }?.reference == ref)
+        precondition(index?.matches("后续", kind: .session).contains { $0.id == ref.id } == false)
+        ws.branchConversation(from: anchor)  // Menu belonged to the previously open session.
+        precondition(ws.current == child)
+        ws.draft = Draft()
+        precondition(ws.draftQuotingBranch(ref) == nil)
+        precondition(ws.conversationBranches(from: anchor).isEmpty)
+        precondition(tree().roots.contains(child.id))
+        let submission = ws.submission(
+            sid: child.id, project: project, content: Draft(text: "试试另一个方向", sessionRefs: [ref]), options: options)
+        precondition(submission.prompt == "试试另一个方向" && submission.sessionRefs == [ref])
+        precondition(submission.importSource == nil && submission.groupID == nil && submission.attachments.isEmpty)
+        ws.library.pending.append(submission)
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id])
+        precondition(tree().nodes[child.id]?.parent?.id == anchor.id)
+        var reply = turn(project, child.id, 4, submission.prompt, "另一条路可行")
+        reply.jid = submission.jid
+        var frozen = ref
+        frozen.excerpt = "已发送的快照"
+        reply.sessionRefs = [frozen]
+        ws.receive(Event(kind: "turn", turn: reply))
+        let ordinary = Conversation(pid: project.id, draft: Draft(sessionRefs: [ref]))
+        ws.library.sessions.append(ordinary)
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id])
+        precondition(ws.showSessionReference(frozen) && ws.revealTurnID == anchor.jid && ws.draft == draft)
+        ws.branchConversation(from: anchor)
+        let sibling = ws.current!
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id, sibling.id])
+        let siblings = tree()
+        precondition(siblings.nodes[source.id]?.children == [child.id, sibling.id])
+        precondition(siblings.roots.contains(ordinary.id))
+        precondition(siblings.nodes[child.id]?.conclusion == "另一条路可行")
+        precondition(siblings.nodes[sibling.id]?.conclusion == "")
+        precondition(!siblings.rows(collapsed: [source.id]).contains { $0.id == sibling.id })
+        let hits = siblings.rows(query: "另一条路可行", collapsed: [source.id])
+        precondition(hits.map(\.id) == [source.id, child.id] && hits.map(\.matched) == [false, true])
+        precondition(siblings.rows(query: "没有这样的对话").isEmpty)
+        ws.deleteConversation(sibling.id)
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id])
+        ws.select(source.id)
+        precondition(!ws.branchConversation(sid: child.id, jid: reply.id, projectID: imported.pid))
+        precondition(!ws.branchConversation(sid: child.id, jid: "missing", projectID: project.id))
+        precondition(ws.library.selected == source.id)
+        precondition(ws.branchConversation(sid: child.id, jid: reply.id, projectID: project.id))
+        let grandchild = ws.current!
+        let chain = tree().rows(query: grandchild.id)
+        precondition(chain.map(\.id) == [source.id, child.id, grandchild.id] && chain.map(\.depth) == [0, 1, 2])
+        precondition(ws.draft.sessionRefs?.count == 1 && ws.draft.sessionRefs?.first?.sid == child.id)
+        precondition(ws.conversationBranches(from: anchor).map(\.id) == [child.id])
+        ws.deleteConversation(source.id)
+        let orphan = tree()
+        precondition(orphan.roots.contains(child.id) && orphan.nodes[grandchild.id]?.parent?.id == reply.id)
+        precondition(!ws.branchConversation(sid: source.id, jid: anchor.id, projectID: project.id))
+        precondition(!ws.hasReferenceSource(frozen) && !ws.showSessionReference(frozen))
+        precondition(ws.turns[child.id]?.first?.sessionRefs?.first?.excerpt == "已发送的快照")
+        ws.select(imported.id)
+        ws.branchConversation(from: anchor)
+        precondition(ws.library.selected == imported.id && ws.history.isEmpty)
+    }
+
+    private static func checkTree(
+        _ ws: Workspace, project: Project, first: Conversation, second: Conversation, other: Conversation, full: Turn
+    ) {
+        var library = ws.library
+        var turns = ws.turns
+        var right = turns[second.id]![0]
+        right.merge = "preview"
+        right.files = [
+            Change(path: "Sources/Login.swift", kind: "modified", plus: 12, minus: 2, binary: false),
+            Change(path: "Header.swift", kind: "added", plus: 6, minus: 0, binary: false),
+        ]
+        right.verifications = [
+            CandidateCheck(id: "bad", state: "failed", command: "make verify", source: "user", host: "local",
+                           output: "失败", started: 1, ended: 2, exitCode: 1, workflowName: "项目构建验收")
+        ]
+        // Ordinary conversations with matching names remain independent.
+        turns[second.id] = [right]
+        let snapshot = ConversationTree(projectID: project.id, library: library, turns: turns)
+        let cancelled = ConversationTree(projectID: project.id, library: library, turns: turns, cancelled: { true })
+        precondition(cancelled.rows().isEmpty && cancelled.nodes.isEmpty)
+        let a = snapshot.nodes[first.id]!, b = snapshot.nodes[second.id]!
+        precondition(a.name != b.name && snapshot.nodes[other.id] == nil)
+        precondition(a.conclusion == "使用系统按钮。" && a.answerRound?.id == full.id && a.count == 3)
+        precondition(a.fileRound?.id == full.id && a.checkRound?.id == full.id)
+        precondition(a.checks.first?.passedCheck == true && b.checks.first?.passedCheck == false)
+        precondition(a.fileStatus == nil && b.fileStatus == "待合并")
+        precondition(snapshot.rows(query: "项目构建验收").map(\.id) == [second.id])
+        let files = ConversationTree.compare(a, b)
+        precondition(files.map(\.path) == ["Header.swift", "Sources/Login.swift", "logo.png"])
+        precondition(files[0].left == nil && files[1].left?.plus == 3 && files[1].right?.plus == 12)
+        precondition(files[2].left?.binary == true && files[2].right == nil)
+        precondition(snapshot.rows(query: "login.SWIFT 验收未通过").map(\.id) == [second.id])
+
+        // Swift String equality normalizes these two paths. Their patch IDs must remain distinct.
+        var composed = full, decomposed = right
+        composed.files[0].path = "caf\u{00e9}"
+        decomposed.files[0].path = "cafe\u{0301}"
+        let paths = ConversationTree(
+            projectID: project.id, library: library, turns: [first.id: [composed], second.id: [decomposed]])
+        precondition(ConversationTree.compare(paths.nodes[first.id]!, paths.nodes[second.id]!).count == 4)
+
+        // Both sides are malformed parents. Keep each node once and ignore external,
+        // self, duplicate and missing edges without modifying either stored record.
+        var left = full
+        left.sessionRefs = [SessionReference(sid: second.id, kind: "session", title: "", jid: right.id)]
+        right.sessionRefs = [SessionReference(sid: first.id, kind: "session", title: "", jid: left.id)]
+        turns[first.id] = [left]
+        turns[second.id] = [right]
+        var x = first, y = second
+        x.branchSessionIDs = [left.id: [x.id, y.id, y.id, other.id, "deleted"]]
+        y.branchSessionIDs = [right.id: [x.id]]
+        x.draft.sessionRefs = left.sessionRefs
+        library.sessions = [y, x, other]
+        let cycle = ConversationTree(projectID: project.id, library: library, turns: turns)
+        precondition(cycle.roots == [x.id] && cycle.rows().map(\.id) == [x.id, y.id])
+        precondition(cycle.nodes[x.id]?.children == [y.id] && cycle.nodes[y.id]?.children.isEmpty == true)
+        left.sessionRefs = nil
+        right.sessionRefs = nil
+        turns[first.id] = [left]
+        turns[second.id] = [right]
+        precondition(ConversationTree(projectID: project.id, library: library, turns: turns).roots == [x.id, y.id])
+
+        // Deep paths are traversed iteratively. The indentation cap never hides descendants.
+        let chain = (0..<256).map { Conversation(id: "n-\($0)", pid: project.id, label: "节点 \($0)") }
+        library.sessions = chain
+        for (index, item) in chain.enumerated() {
+            var row = turn(project, item.id, Double(index), "问题", "回答")
+            row.jid = "j-\(index)"
+            if index > 0 {
+                let parent = chain[index - 1]
+                row.sessionRefs = [SessionReference(sid: parent.id, kind: "session", title: "", jid: "j-\(index - 1)")]
+                library.sessions[index - 1].branchSessionIDs = ["j-\(index - 1)": [item.id]]
+            }
+            turns[item.id] = [row]
+        }
+        let deep = ConversationTree(projectID: project.id, library: library, turns: turns)
+        let path = deep.rows(query: "节点 255", collapsed: ["n-1"])
+        precondition(path.count == 256 && path.last?.depth == 255 && path.last?.matched == true)
+        precondition(deep.rows(collapsed: ["n-1"]).count == 2)
     }
 
     private static func step(_ id: String, _ kind: String, _ state: String, body: String = "", detail: String = "")

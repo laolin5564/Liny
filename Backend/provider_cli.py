@@ -14,7 +14,8 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, suppress, contextmanager
+from contextvars import ContextVar
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -182,6 +183,27 @@ def _path():
     )
 
 
+# Probes may overlap other probes or turns. Never mutate the engine's os.environ.
+_codex_home = ContextVar("codex_home", default=None)
+
+
+@contextmanager
+def codex_profile(root, account):
+    if not account or account == "default":
+        yield
+        return
+    if not isinstance(account, str) or not re.fullmatch("[a-f0-9]{32}", account):
+        raise PublicError("Codex 账号编号无效。")
+    path = root / "CodexAccounts" / account
+    if not path.is_dir():
+        raise PublicError("找不到指定的 Codex 账号目录，请在账号中心检查登录。")
+    token = _codex_home.set(str(path))
+    try:
+        yield
+    finally:
+        _codex_home.reset(token)
+
+
 def _environment(workspace):
     # Keep CLI-owned desktop login and toolchains. Never select API-key mode
     # or redirect requests using the parent process's API configuration.
@@ -208,6 +230,8 @@ def _environment(workspace):
         for k in os.environ
         if k == "CODEX_HOME" or not k.upper().startswith(excluded)
     }
+    if _codex_home.get():
+        env["CODEX_HOME"] = _codex_home.get()
     env.update(PATH=_path(), PWD=str(workspace), NO_COLOR="1")
     if getattr(sys, "frozen", False):
         # A provider can retain a service process across multiple engine lifetimes.
@@ -244,6 +268,7 @@ def _execute(
     timeout=None,
     include_stderr=False,
     redirect=None,
+    extra=None,
 ):
     """Drain stdout without blocking cancellation on a partial line or silent CLI."""
     if cancelled():
@@ -255,7 +280,7 @@ def _execute(
         process = subprocess.Popen(
             argv,
             cwd=cwd,
-            env=_environment(cwd),
+            env=_environment(cwd) | (extra or {}),
             stdin=source,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
@@ -313,7 +338,7 @@ def _check(exe, args, cancelled, *, combined=False, timeout=8):
 
 
 def _codex_models(exe, cancelled):
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    home = Path(_codex_home.get() or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
         rows = _codex_rows(json.loads((home / "models_cache.json").read_bytes()))
         if rows:
@@ -852,8 +877,13 @@ def _grok_command(exe, model, effort, mode, native, prompt, _images, folder):
         argv += ["--model", model]
     if effort:
         argv += ["--reasoning-effort", effort]
-    if mode == "edit":
-        argv += ["--disallowed-tools", "Bash"]
+    # Grok accepts the permission modes above without enforcing them, and its
+    # "monitor" runs commands past every permission rule. So name the tools that
+    # these modes get. Liny's own tools stay available.
+    if mode == "ask":
+        argv += ["--tools", "read_file,list_dir,grep"]
+    elif mode == "edit":
+        argv += ["--tools", "read_file,list_dir,grep,search_replace", "--allow", "Edit"]
     source.write_text(prompt, encoding="utf-8")
     source.chmod(0o600)
     return argv, None, native
@@ -890,21 +920,38 @@ def _codex(argv, workspace, stage, options, stream, prompt, images, cancelled):
             stream.finish(0)
 
 
-def _guidance(items, provider, folder, images):
+def _guidance(items, provider, folder, images, *, structured=False):
     parts = [
         "以下是用户在本轮任务中追加的引导，请按顺序结合原任务处理，以最新要求为准。"
         "继续使用当前工作副本，先核对已有进度，不要重复已完成的操作。"
     ]
+    if structured:
+        parts.clear()
     for mid, message in items:
         private = folder / mid
         private.mkdir(mode=0o700)
         text, attached = _contents(message, provider, private)
+        if structured and message.get("version") == 1:
+            text = message["user"]["text"]
         parts.append(text)
         images.extend(attached)
     return "\n\n".join(parts)
 
 
-def _segment(argv, source, workspace, stream, inbox, pending, cancelled):
+def _reply_limit(protocol, provider, model, request):
+    """Let this round's material through a CLI that cuts tool results short.
+
+    The variable covers every tool, so ask for no more than the round needs. The
+    minimum leaves room for a full history lookup.
+    """
+    if not protocol.reply_env:
+        return {}
+    size = len(json.dumps(request["context"], ensure_ascii=False).encode()) + 4096
+    most = providers.reply_chars(provider, model) * 3
+    return {protocol.reply_env: str(min(max(size, 48_000), most))}
+
+
+def _segment(argv, source, workspace, stream, inbox, pending, cancelled, extra=None):
     """Run until the next change of direction, or seal the completed job."""
     incoming = []
 
@@ -919,12 +966,12 @@ def _segment(argv, source, workspace, stream, inbox, pending, cancelled):
 
     def redirect():
         # Let a command in progress settle before redirecting the model.
-        if _accepted(stream) and not stream.result and not stream.in_flight:
+        if _accepted(stream) and not stream.result and not stream.busy():
             incoming.extend(inbox.drain())
         return bool(incoming)
 
     code, _ = _execute(
-        argv, workspace, cancelled, stdin=source, line=line, redirect=redirect
+        argv, workspace, cancelled, stdin=source, line=line, redirect=redirect, extra=extra
     )
     if cancelled():
         raise _Cancelled
@@ -953,6 +1000,16 @@ def run(
     emit: Callable[[dict], None],
     cancelled: Callable[[], bool],
 ) -> None:
+    """Resolve the identity before the first CLI call, including login checks."""
+    account = options.get("codexAccount") if options.get("provider") == "codex" else None
+    if account:
+        # Real turns are staged under <library>/Runs/<jid>.
+        with codex_profile(Path(stage).parent.parent, account):
+            return _run_turn(workspace, stage, message, options, emit, cancelled)
+    return _run_turn(workspace, stage, message, options, emit, cancelled)
+
+
+def _run_turn(workspace, stage, message, options, emit, cancelled):
     """Run one turn, without retrying a model invocation or echoing CLI diagnostics."""
     provider = options.get("provider")
     try:
@@ -989,6 +1046,8 @@ def run(
         ) as private, ExitStack() as stack:
             folder = Path(private)
             text, images = _contents(message, provider, folder)
+            if options.get("request"):
+                text = options["request"]["user"]["text"]
             if protocol.prepare:
                 model = protocol.prepare(exe, stage, model, cancelled)
             else:
@@ -1005,9 +1064,23 @@ def run(
                 if providers.supports_mcp(provider, mode) and protocol.injection
                 else []
             )
-            if servers:
-                hub = stack.enter_context(mcp_hub.Session(servers))
-                prompt += hub.hint()
+            request = options.get("request")
+            internal = bool(request and request["capabilities"].get("internal_tools") and protocol.injection)
+            service, extra = {}, {}
+            if request:
+                prompt = ""
+                if internal:
+                    extra = _reply_limit(protocol, provider, model, request)
+                    import control_bridge
+                    identity = options["control_identity"]
+                    service = dict(internal=control_bridge.worker_handle,
+                                   binding=lambda: dict(identity, call_id=uuid.uuid4().hex),
+                                   policy=dict(mode=mode, capabilities=request["capabilities"],
+                                               instructions=request["runtime"]["instructions"] if provider == "agy" else ""))
+            if servers or internal:
+                hub = stack.enter_context(mcp_hub.Session(servers, **service))
+                if not request:
+                    prompt += hub.hint()
             inbox = Inbox(stage)
             pending = [] if protocol.rpc else inbox.drain()
             permissions = []
@@ -1018,20 +1091,34 @@ def run(
                 if cancelled():
                     return
                 if pending:
-                    guidance = _guidance(pending, provider, folder, images)
+                    guidance = _guidance(pending, provider, folder, images, structured=bool(request))
                     text = text + "\n\n" + guidance if text else guidance
                 user = prompt + "\n\n" + text if prompt else text
+                separate_images = request and provider == "agy" and images
                 argv, source, native = _command(
-                    provider, exe, model, effort, mode, native, user, images, folder
+                    provider, exe, model, effort, mode, native, user, [] if separate_images else images, folder
                 )
-                if servers and not segment:
+                if separate_images:
+                    if not internal:
+                        raise PublicError("此版本的 Antigravity 需要内部工具读取图片附件。")
+                    for directory in dict.fromkeys(path.parent for path in images):
+                        argv += ["--add-dir", str(directory)]
+                    hub.policy["instructions"] = request["runtime"]["instructions"] + "用 read_file 读取图片附件：" + "\n".join(map(str, images))
+                if request and provider == "grok":
+                    argv += ["--rules", request["runtime"]["instructions"]]
+                if (servers or internal) and not segment:
                     command, args = hub.client()
-                    argv = mcp_inject.inject(provider, argv, command, args, folder)
+                    limits = {"internal_session": True} if internal else None
+                    argv = mcp_inject.inject(provider, argv, command, args, folder, capability=limits)
                     active = stack.enter_context(
                         mcp_inject.project(provider, workspace, folder)
                     )
-                    if active:
+                    if active and (mode == "agent" or protocol.injection.asks_always):
                         permissions = mcp_inject.permissions(provider)
+                    elif internal and not active:
+                        emit({"type": "control_notice", "message": "项目已有工具配置或配置不可用，未启用内部调度。"})
+                        if request["runtime"]["role"] in ("worker", "planner"):
+                            raise PublicError("内部调度不可用，无法获取该席位的分工。")
                 stream = Stream(
                     provider,
                     model,
@@ -1052,6 +1139,7 @@ def run(
                     inbox,
                     pending,
                     cancelled,
+                    extra,
                 )
                 if stream.result:
                     turns += stream.result["num_turns"]

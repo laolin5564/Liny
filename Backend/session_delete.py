@@ -26,7 +26,7 @@ def purge(root: Path, sid: str, turns) -> None:
             raise ValueError("本地任务目录不可用。")
         if not stage.exists():
             continue
-        for rec in [*turn.get("_children", []), turn.get("_planner")]:
+        for rec in [*turn.get("_children", []), *turn.get("_retired", []), turn.get("_planner")]:
             if not rec or not re.fullmatch("[0-9a-f]{32}", rec["jid"]):
                 continue
             child = runs / rec["jid"]

@@ -116,6 +116,53 @@ main{flex:1;min-width:0;display:flex;flex-direction:column;container-type:inline
 #title{font-size:13px;color:var(--muted);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #title:before{content:"/";color:var(--faint);margin-right:13px}
 #changes{font-size:13px;color:var(--muted)}
+/* The session tree is shared by the main chat and each split pane. */
+#top #conversation-tree{width:auto;padding:0 8px;font-size:13px}
+#branch-source{flex:none;padding:3px 16px;gap:4px;font-size:13px;background:var(--sub);border-bottom:1px solid var(--line)}
+#branch-source .grow{justify-content:flex-start;color:var(--muted)}
+#branch-source .link,.branch-at{padding:4px 7px;gap:5px}
+.branch-at:hover{color:var(--accent)}
+@container (max-width:610px){
+  #top #conversation-tree{width:32px;padding:0}
+  #conversation-tree span{display:none}
+  #branch-source{padding-inline:6px}
+}
+#panel:has(.conversation-tree){width:min(1000px,94vw)}
+.conversation-tree{display:grid;grid-template-columns:minmax(238px,30%) minmax(0,1fr);height:min(690px,78vh);min-height:0}
+.tree-navigator,.tree-details{min-height:0;overflow:auto;scroll-padding:12px}
+.tree-navigator{background:var(--panel);border-right:1px solid var(--line);padding:10px 14px 20px}
+.tree-navigator>.row{padding-left:8px}
+.tree-outline,.tree-outline ol{list-style:none;margin:0;padding:0}
+.tree-outline ol{padding-left:20px}
+.tree-outline li{position:relative;padding-top:6px;min-width:135px}
+.tree-outline ol>li:before,.tree-outline ol>li:after{position:absolute;content:"";left:-10px;top:0;border-left:1.5px solid var(--edge)}
+.tree-outline ol>li:before{height:33px;width:10px;border-bottom:1.5px solid var(--edge);border-radius:0 0 0 7px}
+.tree-outline ol>li:not(:last-child):after{bottom:0}
+.tree-node{display:grid;grid-template-columns:1fr;gap:1px;justify-items:start;width:100%;text-align:left;border:1px solid transparent;padding:8px 10px}
+.tree-line{display:flex;gap:6px;align-items:center;width:100%;min-width:0}
+.tree-line .ellipsis{flex:1}
+.tree-node[aria-pressed=true]{background:var(--input);border-color:var(--accent)}
+.tree-node[aria-current=true] .tree-line{color:var(--accent)}
+.tree-node small{font-size:12px;white-space:normal}
+.tree-details{display:flex;flex-direction:column;gap:13px;padding:22px;overflow-wrap:anywhere}
+.tree-details>*{flex:none}
+.tree-details .actions{flex-wrap:wrap;gap:7px}
+.tree-cutoff{flex:1 1 155px;min-width:0;font-size:13px}
+.tree-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:14px;align-items:start}
+.tree-result{display:grid;gap:6px;min-width:0;padding:15px;border:1px solid var(--edge);border-radius:12px;background:var(--input)}
+.tree-result h3{font-size:13px;margin-top:9px}
+.tree-answer,.tree-preview p{white-space:pre-wrap;user-select:text}
+.tree-path,.tree-check{display:flex;gap:6px;align-items:baseline;font-size:13px}
+.tree-path small,.tree-check span{flex:none}
+.tree-result .tree-locate{justify-self:start;padding-inline:0}
+.tree-preview{border-block:1px solid var(--line);padding-block:10px;font-size:13px}
+.tree-preview summary{color:var(--accent)}
+.tree-preview p{margin-top:10px}
+@media(max-width:670px){
+  .conversation-tree{grid-template-columns:minmax(0,1fr);grid-template-rows:32% minmax(0,1fr)}
+  .tree-navigator{padding-top:3px;border-right:none;border-bottom:1px solid var(--line)}
+  .tree-details{padding:13px}
+}
 .inner{width:min(780px,calc(100% - 64px));margin-inline:auto}
 #feed{flex:1;min-height:0;display:flex;flex-direction:column;overflow:auto;scroll-padding-bottom:24px}
 
@@ -185,6 +232,15 @@ main:has(#blank:not([hidden])) #top{position:sticky;top:0;z-index:1}
 .turn .actions{gap:7px}
 .turn .error{margin-block:9px}
 .bottom{position:relative;flex:none;padding:8px 0 13px}
+#prompt-menu{position:absolute;inset-inline:0;z-index:2;display:flex;flex-direction:column;background:var(--input);border:1px solid var(--edge);border-radius:13px;box-shadow:var(--elevation);overflow:hidden}
+#prompt-options{padding:4px;overflow:auto;overscroll-behavior:contain}
+#prompt-options button{display:grid;grid-template-columns:minmax(0,1fr);width:100%;text-align:left;gap:0;padding:6px 10px}
+#prompt-options button[aria-selected=true]{background:var(--orange)}
+#prompt-options button[aria-selected=true] strong{color:var(--accent)}
+.prompt-name{display:flex;gap:8px;align-items:baseline}
+.prompt-name strong{flex-shrink:0;max-width:65%}
+.prompt-name small:last-child{margin-left:auto;max-width:47%;font-size:12px;text-align:right}
+#prompt-help{font-size:12px;flex:none;padding:5px 13px;border-top:1px solid var(--line)}
 #composer{background:var(--input);border-radius:19px;padding:14px 13px 12px 15px;border:1px solid var(--edge);box-shadow:var(--shadow);transition:border-color .15s}
 #composer:focus-within{border-color:var(--accent)}
 #composer:has(#prompt:focus-visible){outline:2px solid var(--accent);outline-offset:-1px}
@@ -216,6 +272,26 @@ dialog::backdrop{background:var(--shade)}
 #panel:has(.settings-wrap){width:min(928px,94vw)}
 #editor:has(.source){width:min(610px,91vw)}
 #editor:has(.diff){width:min(940px,91vw)}
+#top #workflows{width:auto;padding:0 8px;font-size:13px}
+@container (max-width:740px){
+  #top #workflows{width:32px;padding:0}
+  #workflows span{display:none}
+}
+#panel:has(.project-workflows),#editor:has(.workflow-output){width:min(680px,93vw)}
+.project-workflows>*{flex:none}
+.project-workflows .workflow-folder{align-self:flex-start;min-height:24px;padding:0}
+.project-workflows .row{flex-wrap:wrap;gap:6px 10px}
+.project-workflows :is(.workflow-item,.workflow-check){gap:8px;overflow-wrap:anywhere}
+.project-workflows .workflow-list,.project-workflows .workflow-results{gap:10px}
+.project-workflows .workflow-results:empty{display:none}
+.workflow-state,.workflow-log summary,.workflow-item label{font-size:13px}
+.workflow-command,.workflow-output,#workflow-command{font:13px/1.6 ui-monospace,"Cascadia Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.workflow-command,.project-workflows .workflow-output{padding:10px 12px;margin:0;border-radius:8px;background:var(--sub);overflow:auto;max-height:25vh}
+.workflow-log pre{margin-top:8px;user-select:text}
+.workflow-log .workflow-command{background:none;color:var(--muted);padding:0}
+.workflow-badge[data-state="passed"],.workflow-check[data-state="passed"] .workflow-state{color:var(--green)}
+.workflow-badge:is([data-state="failed"],[data-state="error"]),.workflow-check:is([data-state="failed"],[data-state="error"]) .workflow-state{color:var(--red)}
+.workflow-badge[data-state="running"],.workflow-check[data-state="running"] .workflow-state{color:var(--accent)}
 .dialog-title,.dialog-body>footer{flex:none;padding:14px 22px;border-bottom:1px solid var(--line)}
 .dialog-body>footer{border-top:1px solid var(--line);border-bottom:0;background:var(--sub)}
 .dialog-body>footer .error{min-width:0;max-height:15vh;overflow:auto}
@@ -325,13 +401,14 @@ dialog::backdrop{background:var(--shade)}
   #composer{padding-inline:10px}
   .turn .actions{flex-wrap:wrap}
 }
-@container(max-width:464px){
+@container(max-width:510px){
   /* Give a long model name its own line. Regardless of the mode, the send
      and stop buttons stay together on the right rather than wrapping alone. */
   .toolbar .target{flex:1 0 100%;max-width:100%;justify-content:flex-start;padding:6px 9px}
   .toolbar:has(#codex-fast:not([hidden])) .target{flex-basis:calc(100% - 39px)}
   .toolbar .target i{margin-left:auto}
-  .toolbar{flex-wrap:wrap;gap:5px}
+  .toolbar{flex-wrap:wrap;gap:3px}
+  .toolbar button{padding-inline:6px}
   .inner{width:calc(100% - 26px)}
   #composer{padding:10px 9px 8px;border-radius:15px}
   #top{padding-inline:8px;gap:3px}
@@ -402,3 +479,53 @@ dialog::backdrop{background:var(--shade)}
   .patch{min-height:120px}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* Project workbench. Tabs do not own their underlying processes. */
+.workbench,.studio-content,.studio-pane,:host(.studio-content){flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+.studio-content>main,main{min-height:0}
+.studio-tools,.studio-strip{display:flex;align-items:center;gap:3px;flex:none;overflow:auto;padding:4px 9px;border-bottom:1px solid var(--line);background:var(--panel);font-size:13px}
+.studio-tools button,.studio-strip button{flex:none;padding:4px 8px;border-radius:6px}
+.studio-tools .check{white-space:nowrap;gap:4px}
+.studio-tools .grow{min-width:62px}
+.studio-list{max-width:28%;font-size:13px;flex:0 0 auto}
+.studio-grid{min-height:0;min-width:0;flex:1;display:flex}
+.studio-branch{min-width:0;min-height:0;display:grid;flex:1;overflow:hidden}
+.studio-branch.x{grid-template-columns:clamp(var(--first),var(--fraction),calc(100% - var(--second) - 5px)) 5px minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.studio-branch.y{grid-template-rows:clamp(var(--first),var(--fraction),calc(100% - var(--second) - 5px)) 5px minmax(0,1fr);grid-template-columns:minmax(0,1fr)}
+.studio-divider{background:var(--line);touch-action:none;cursor:col-resize}
+.y>.studio-divider{cursor:row-resize}
+.studio-divider:hover,.studio-divider:focus-visible{background:var(--accent)}
+.studio-pane{position:relative;container-type:inline-size}
+.studio-strip{padding:2px 6px;gap:0;background:var(--sub)}
+.studio-tab{max-width:220px;overflow:hidden;white-space:nowrap;display:block;text-overflow:ellipsis;text-align:left;cursor:grab;color:var(--muted)}
+.studio-tab[aria-pressed=true]{color:var(--ink);background:var(--bg);box-shadow:var(--shadow)}
+.focused>.studio-strip .studio-tab[aria-pressed=true]{color:var(--accent);font-weight:600}
+.studio-pane[data-zone]:after{content:"";position:absolute;inset:2px;pointer-events:none;z-index:2;background:color-mix(in srgb,var(--accent) 17%,transparent);border:2px solid var(--accent);border-radius:9px}
+.studio-pane[data-zone=left]:after{right:50%}
+.studio-pane[data-zone=right]:after{left:50%}
+.studio-pane[data-zone=top]:after{bottom:50%}
+.studio-pane[data-zone=bottom]:after{top:50%}
+.studio-picker{max-width:min(620px,94vw);padding:12px}
+.studio-picker>.studio-tools{background:transparent;margin-bottom:8px}
+.studio-results{display:flex;flex-direction:column;gap:2px;max-height:54vh;overflow:auto;margin-top:6px}
+.studio-results button{justify-content:flex-start;font:13px/1.65 monospace;white-space:normal;word-break:break-all;text-align:left}
+.studio-content>.patch{max-height:none;min-height:0;overflow:auto;flex:1}
+.source-mount{flex:1;overflow:hidden;min-height:0}
+.source-mount .cm-editor{height:100%;font-size:14px}
+.source-mount .cm-scroller{font-family:Consolas,Menlo,monospace}
+.source-mount .cm-search input{width:auto}
+.disk-conflict{flex:none;max-height:46%;overflow:auto}
+.disk-conflict:empty{display:none}
+.disk-conflict .patch{padding:6px;min-height:0;overflow:auto}
+.tty{flex:1;min-height:0;overflow:hidden;background:#181b20;padding:6px}
+.tty .xterm{height:100%}
+.studio-side{display:none}
+@media(max-width:580px){.studio-side{display:flex}.studio-tools{padding-inline:2px}}
+#previews{display:flex;overflow:auto;gap:5px;padding-bottom:4px}
+#previews img{width:45px;height:45px;object-fit:cover;border-radius:6px}
+@container(max-width:350px){
+  .inner{width:calc(100% - 14px)}
+  .toolbar{gap:2px;font-size:12px}
+  #mode,#auto-holder{padding-inline:2px}
+  #attach,#team,#stop,#send{width:29px;height:29px;padding:0;flex:none}
+}

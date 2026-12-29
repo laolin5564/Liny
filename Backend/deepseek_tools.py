@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
 import mcp_hub
 import provider_registry as providers
-from frames import _save_output
+from frames import _diagnostic, _save_output
 
 
 def environment() -> dict[str, str]:
@@ -154,6 +157,532 @@ _READ_ONLY = {
     "read_tool_output", "search_tool_output", "list_history_images",
 }
 
+CONTROL_STATUSES = ("ok", "waiting", "error", "cancelled", "duplicate")
+ROLES = ("host", "planner", "worker", "summarizer", "solo")
+_READ_ACTIONS = ("get_workspace", "get_context", "get_workflow", "task_status")
+ROLE_ACTIONS = {
+    "host": ("ask_user", "propose_team", "send_message", *_READ_ACTIONS),
+    "planner": ("submit_plan", "ask_user", *_READ_ACTIONS),
+    "worker": ("send_message", *_READ_ACTIONS),
+    "summarizer": ("ask_user", *_READ_ACTIONS),
+    "solo": ("ask_user", *_READ_ACTIONS),
+}
+_CAPABILITY_FLAGS = {
+    "ask_user": ("ask_user", "questions"),
+    "propose_team": ("propose_team", "team_proposal"),
+    "submit_plan": ("submit_plan", "structured_plan", "planning"),
+    "send_message": ("send_message", "crew_mail", "messaging"),
+    "get_workspace": ("get_workspace", "context_queries"),
+    "get_context": ("get_context", "context_queries"),
+    "get_workflow": ("get_workflow", "context_queries"),
+    "task_status": ("task_status", "context_queries"),
+}
+_BINDING_REQUIRED = ("project_id", "session_id", "task_id", "attempt_id")
+_BINDING_ALLOWED = (
+    "project_id",
+    "session_id",
+    "task_id",
+    "attempt_id",
+    "role",
+    "member_id",
+    "team_id",
+    "provider",
+)
+_CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f\ud800-\udfff]")
+
+_CONTROL_SPECS = {
+    "ask_user": _schema(
+        "ask_user",
+        "向用户提出一至多个需要决定或补充信息的问题，每题需提供稳定 id，支持可选项或自由输入。",
+        {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "question": {"type": "string", "minLength": 1},
+                            "options": {
+                                "type": "array",
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                            "allow_free_text": {"type": "boolean"},
+                        },
+                        "required": ["id", "question"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["questions"],
+            "additionalProperties": False,
+        },
+    ),
+    "propose_team": _schema(
+        "propose_team",
+        "向用户提议多模型协作方案，包含共同目标、主持人职责，以及互斥的成员列表 members 或文档路径 docs。",
+        {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "minLength": 1},
+                "host": {"type": "string"},
+                "members": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "agent": {"type": "string", "minLength": 1},
+                            "assignment": {"type": "string", "minLength": 1},
+                            "scopes": {
+                                "type": "array",
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                            "after": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 1},
+                            },
+                            "read_only": {"type": "boolean"},
+                        },
+                        "required": ["agent", "assignment"],
+                        "additionalProperties": False,
+                    },
+                },
+                "docs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string", "minLength": 1},
+                },
+            },
+            "required": ["task"],
+            "additionalProperties": False,
+        },
+    ),
+    "submit_plan": _schema(
+        "submit_plan",
+        "规划回合提交完整的固定席位（fixed）或任务池（pool）执行计划，由引擎校验后派发。",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["fixed", "pool"]},
+                "host": {"type": "string"},
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "assignment": {"type": "string", "minLength": 1},
+                            "agent": {"type": "string", "minLength": 1},
+                            "scopes": {
+                                "type": "array",
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                            "after": {
+                                "type": "array",
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                            "read_only": {"type": "boolean"},
+                        },
+                        "required": ["id", "assignment"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["kind", "tasks"],
+            "additionalProperties": False,
+        },
+    ),
+    "send_message": _schema(
+        "send_message",
+        "向当前团队中的另一位成员发送协作资料或补充要求，发送者身份由引擎绑定。",
+        {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "minLength": 1},
+                "text": {"type": "string", "minLength": 1},
+            },
+            "required": ["to", "text"],
+            "additionalProperties": False,
+        },
+    ),
+    "get_workspace": _schema(
+        "get_workspace",
+        "按需查询当前项目工作区信息，如分支、文件摘要或指定相对路径状态。",
+        {
+            "type": "object",
+            "properties": {
+                "include": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "path": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "get_context": _schema(
+        "get_context",
+        "按需查询带来源的项目记忆、引用、目标或交接上下文片段。要查此前对话的原话，"
+        "传 kinds=[\"history\"]，topic 填关键词或「第 5 轮」，不填则列出用户说过的话。",
+        {
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "minLength": 1},
+                "kinds": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "limit": {"type": "integer", "minimum": 1},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "get_workflow": _schema(
+        "get_workflow",
+        "按需查询当前适用工作流的规范、文档模板、验收或交接要求。",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "topic": {"type": "string", "minLength": 1},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    "task_status": _schema(
+        "task_status",
+        "按需查询当前团队、成员或任务池的执行状态与汇总进度。",
+        {
+            "type": "object",
+            "properties": {
+                "member_id": {"type": "string", "minLength": 1},
+                "item_id": {"type": "string", "minLength": 1},
+                "include_results": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    ),
+}
+CONTROL_ACTIONS = tuple(_CONTROL_SPECS)
+
+
+def _check_text(value, label, *, allow_empty=False, single_line=False):
+    if not isinstance(value, str) or "\0" in value:
+        raise _Error(f"{label}应为有效文本。")
+    if single_line and _CONTROL_CHAR.search(value):
+        raise _Error(f"{label}不能包含换行或控制字符。")
+    if not allow_empty and not value.strip():
+        raise _Error(f"{label}不能为空。")
+    return value
+
+
+def _check_relpath(value, label):
+    _check_text(value, label, single_line=True)
+    raw = value.strip()
+    path = Path(raw)
+    if (
+        raw.startswith(("/", "~"))
+        or path.is_absolute()
+        or ".." in path.parts
+    ):
+        raise _Error(f"{label}必须是项目内的相对路径。")
+    return raw
+
+
+def _validate_schema(value, schema, label="参数"):
+    expected = schema.get("type")
+    if expected == "object":
+        if not isinstance(value, dict):
+            raise _Error(f"{label}应为对象。")
+        props = schema.get("properties", {})
+        required = schema.get("required", [])
+        missing = [k for k in required if k not in value]
+        if missing:
+            raise _Error(f"{label}缺少必填字段：{', '.join(missing)}。")
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in value if k not in props]
+            if extra:
+                raise _Error(f"{label}包含不支持的字段：{', '.join(extra)}。")
+        for key, item in value.items():
+            if key in props:
+                _validate_schema(item, props[key], f"{label}.{key}")
+    elif expected == "array":
+        if not isinstance(value, list):
+            raise _Error(f"{label}应为数组。")
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            raise _Error(f"{label}至少需要 {schema['minItems']} 项。")
+        item_schema = schema.get("items")
+        if item_schema:
+            for index, item in enumerate(value):
+                _validate_schema(item, item_schema, f"{label}[{index}]")
+    elif expected == "string":
+        allow_empty = schema.get("minLength", 0) == 0
+        _check_text(value, label, allow_empty=allow_empty)
+        if "enum" in schema and value not in schema["enum"]:
+            raise _Error(f"{label}只能为 {', '.join(schema['enum'])}。")
+    elif expected == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise _Error(f"{label}应为整数。")
+        if "minimum" in schema and value < schema["minimum"]:
+            raise _Error(f"{label}不能小于 {schema['minimum']}。")
+    elif expected == "boolean":
+        if not isinstance(value, bool):
+            raise _Error(f"{label}应为布尔值。")
+
+
+def _validate_control_args(action: str, args: dict, mode: str) -> None:
+    if not isinstance(args, dict):
+        raise _Error("请提供对象形式的业务参数。")
+    _validate_schema(args, _CONTROL_SPECS[action]["function"]["parameters"], action)
+    if action == "ask_user":
+        seen = set()
+        for index, item in enumerate(args["questions"]):
+            qid = _check_text(item["id"], f"questions[{index}].id", single_line=True).strip()
+            if qid in seen:
+                raise _Error(f"问题编号 {qid} 重复。")
+            seen.add(qid)
+            options = item.get("options")
+            if options is not None:
+                seen_opts = set()
+                for opt_i, opt in enumerate(options):
+                    text = _check_text(opt, f"questions[{index}].options[{opt_i}]").strip()
+                    if text in seen_opts:
+                        raise _Error(f"问题 {qid} 存在重复选项。")
+                    seen_opts.add(text)
+            if item.get("allow_free_text") is False and not options:
+                raise _Error(f"问题 {qid} 禁用自由输入时必须提供至少一个选项。")
+    elif action == "propose_team":
+        has_members = "members" in args
+        has_docs = "docs" in args
+        if has_members == has_docs:
+            raise _Error("propose_team 必须且只能提供 members 或 docs 之一。")
+        if has_docs:
+            if mode == "ask":
+                raise _Error("问答模式不支持文档提案，请仅提议成员分工。")
+            for index, doc in enumerate(args["docs"]):
+                _check_relpath(doc, f"docs[{index}]")
+        else:
+            for index, member in enumerate(args["members"]):
+                _check_text(member["agent"], f"members[{index}].agent", single_line=True)
+                for s_i, scope in enumerate(member.get("scopes", [])):
+                    _check_relpath(scope, f"members[{index}].scopes[{s_i}]")
+    elif action == "submit_plan":
+        kind = args["kind"]
+        if kind == "pool" and mode == "ask":
+            raise _Error("问答模式不支持任务池计划。")
+        seen_ids = set()
+        for index, task in enumerate(args["tasks"]):
+            tid = _check_text(task["id"], f"tasks[{index}].id", single_line=True).strip()
+            if tid in seen_ids:
+                raise _Error(f"任务编号 {tid} 重复。")
+            seen_ids.add(tid)
+            if kind == "fixed" and not task.get("agent", "").strip():
+                raise _Error(f"固定席位计划的任务 {tid} 必须指定 agent。")
+            if "agent" in task:
+                _check_text(task["agent"], f"tasks[{index}].agent", single_line=True)
+            for s_i, scope in enumerate(task.get("scopes", [])):
+                _check_relpath(scope, f"tasks[{index}].scopes[{s_i}]")
+            for a_i, dep in enumerate(task.get("after", [])):
+                _check_text(dep, f"tasks[{index}].after[{a_i}]", single_line=True)
+    elif action == "send_message":
+        _check_text(args["to"], "to", single_line=True)
+    elif action == "get_workspace":
+        if "path" in args:
+            _check_relpath(args["path"], "path")
+        for index, item in enumerate(args.get("include", [])):
+            _check_text(item, f"include[{index}]", single_line=True)
+    elif action == "get_context":
+        for index, kind in enumerate(args.get("kinds", [])):
+            _check_text(kind, f"kinds[{index}]", single_line=True)
+    elif action == "get_workflow":
+        if "name" in args:
+            _check_text(args["name"], "name", single_line=True)
+    elif action == "task_status":
+        for field in ("member_id", "item_id"):
+            if field in args:
+                _check_text(args[field], field, single_line=True)
+
+
+def _action_set(value, label):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple, set, frozenset)) or not all(
+        isinstance(item, str) for item in value
+    ):
+        raise ValueError(f"capabilities.{label} 应为动作名称列表。")
+    return set(value)
+
+
+def _normalize_capabilities(capabilities, has_control: bool) -> dict:
+    if capabilities is None:
+        return {
+            "tools": True,
+            "internal_tools": has_control,
+            "mcp": None,
+            "allowed_actions": None,
+            "disabled_actions": set(),
+            "flags": {},
+        }
+    if not isinstance(capabilities, dict):
+        raise ValueError("capabilities 应为字典。")
+    tools = capabilities.get("tools", True)
+    if not isinstance(tools, bool):
+        raise ValueError("capabilities.tools 应为布尔值。")
+    internal = capabilities.get("internal_tools", has_control)
+    if not isinstance(internal, bool):
+        raise ValueError("capabilities.internal_tools 应为布尔值。")
+    mcp = capabilities.get("mcp")
+    if mcp is not None and not isinstance(mcp, bool):
+        raise ValueError("capabilities.mcp 应为布尔值。")
+    allowed = _action_set(
+        capabilities.get("actions", capabilities.get("allowed_actions")), "actions"
+    )
+    disabled = _action_set(capabilities.get("disabled_actions"), "disabled_actions") or set()
+    flags = {}
+    for action, keys in _CAPABILITY_FLAGS.items():
+        for key in keys:
+            if key in capabilities:
+                if not isinstance(capabilities[key], bool):
+                    raise ValueError(f"capabilities.{key} 应为布尔值。")
+                if not capabilities[key]:
+                    flags[action] = False
+    return {
+        "tools": tools,
+        "internal_tools": tools and internal,
+        "mcp": mcp,
+        "allowed_actions": allowed,
+        "disabled_actions": disabled,
+        "flags": flags,
+    }
+
+
+def _normalize_binding(binding, role: str | None) -> tuple[str, dict]:
+    if binding is not None and not isinstance(binding, dict):
+        raise ValueError("binding 应为字典。")
+    raw_role = binding.get("role") if binding else None
+    if raw_role is not None and raw_role not in ROLES:
+        raise ValueError("不支持的调度角色。")
+    if role is not None and role not in ROLES:
+        raise ValueError("不支持的调度角色。")
+    if role is not None and raw_role is not None and role != raw_role:
+        raise ValueError("工具角色与绑定身份不一致。")
+    resolved_role = role or raw_role or "host"
+    clean = {}
+    if binding:
+        for key in _BINDING_ALLOWED:
+            if key not in binding or binding[key] is None:
+                continue
+            value = binding[key]
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or _CONTROL_CHAR.search(value)
+            ):
+                raise ValueError(f"绑定身份字段 {key} 无效。")
+            clean[key] = value
+    clean["role"] = resolved_role
+    return resolved_role, clean
+
+
+def exposed_control_actions(
+    role: str = "host",
+    mode: str = "edit",
+    capabilities: dict | None = None,
+    *,
+    has_control: bool = True,
+) -> tuple[str, ...]:
+    """Return the internal orchestration actions visible for this role, mode and capabilities."""
+    if mode not in _TOOLS:
+        raise ValueError("请选择问答、编辑或开发模式。")
+    if role not in ROLES:
+        raise ValueError("不支持的调度角色。")
+    caps = _normalize_capabilities(capabilities, has_control)
+    if not caps["tools"] or not caps["internal_tools"]:
+        return ()
+    allowed = caps["allowed_actions"]
+    disabled = caps["disabled_actions"]
+    flags = caps["flags"]
+    actions = []
+    for action in ROLE_ACTIONS[role]:
+        if allowed is not None and action not in allowed:
+            continue
+        if action in disabled or flags.get(action) is False:
+            continue
+        actions.append(action)
+    return tuple(actions)
+
+
+def control_schemas(
+    role: str = "host",
+    mode: str = "edit",
+    capabilities: dict | None = None,
+    *,
+    has_control: bool = True,
+) -> list[dict]:
+    """Build OpenAI-style function declarations for the exposed internal orchestration actions."""
+    specs = []
+    for name in exposed_control_actions(
+        role, mode, capabilities, has_control=has_control
+    ):
+        spec = copy.deepcopy(_CONTROL_SPECS[name])
+        if mode == "ask" and not (capabilities or {}).get("pool_planner"):
+            props = spec["function"]["parameters"]["properties"]
+            if name == "propose_team":
+                props.pop("docs", None)
+                spec["function"]["description"] = (
+                    "向用户提议只读多模型协作方案，包含共同目标、主持人职责和成员列表 members。"
+                )
+            elif name == "submit_plan":
+                props["kind"]["enum"] = ["fixed"]
+                spec["function"]["description"] = (
+                    "规划回合提交固定席位（fixed）只读执行计划，由引擎校验后派发。"
+                )
+        specs.append(spec)
+    return specs
+
+
+def _receipt(status: str, call_id: str, result=None, error=None) -> dict:
+    return {
+        "status": status,
+        "call_id": call_id,
+        "result": copy.deepcopy(result),
+        "error": copy.deepcopy(error),
+    }
+
+
+def format_receipt(receipt: dict) -> str:
+    return json.dumps(
+        receipt, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+
+
+def _fingerprint(action: str, args) -> str:
+    try:
+        encoded = json.dumps(
+            args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):
+        encoded = repr(args)
+    return f"{action}:{encoded}"
+
+
+def _json_safe(value):
+    return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
+def _sanitize_error(value):
+    if isinstance(value, str):
+        return _diagnostic(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_error(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_error(v) for v in value]
+    return value
+
 
 def excerpt(text, limit, key=None, size=None, *, display=False):
     if len(text) <= limit:
@@ -178,34 +707,68 @@ class Tools:
     def __init__(
         self, workspace: Path, stage: Path, mode: str, cancelled: Callable[[], bool],
         *, budget=65536, history=None, provider="deepseek",
+        role: str | None = None, capabilities: dict | None = None,
+        binding: dict | None = None, control=None,
     ):
         if mode not in _TOOLS:
             raise ValueError("请选择问答、编辑或开发模式。")
         self.root = workspace.resolve(strict=True)
         self.stage = stage
+        self.mode = mode
+        self.pool_planner = bool((capabilities or {}).get("pool_planner"))
         self.history = history
         self.outputs = {}
         self.inline = max(1024, min(16384, budget // 6))
         self.total = max(self.inline, budget // 3)
         self.cancelled = cancelled
+        self.control = control
+        self.role, self.binding = _normalize_binding(binding, role)
+        self.capabilities = _normalize_capabilities(capabilities, control is not None)
+        self.tools_enabled = self.capabilities["tools"]
+        self._orchestration_active = (
+            control is not None or capabilities is not None or binding is not None or role is not None
+        )
         self.local = {}
-        # Each mode includes the tools of the preceding ones.
-        for level in ("ask", "edit", "agent"):
-            for spec in _TOOLS[level]:
-                self.local[spec["function"]["name"]] = spec
-            if level == mode:
-                break
-        self.schemas = list(self.local.values())
-        if history and history.images:
-            self._enable(_IMAGE_TOOLS)
+        self.control_tools = {}
+        self.schemas = []
+        if self.tools_enabled:
+            # Each mode includes the tools of the preceding ones.
+            for level in ("ask", "edit", "agent"):
+                for spec in _TOOLS[level]:
+                    self.local[spec["function"]["name"]] = spec
+                if level == mode:
+                    break
+            self.schemas = list(self.local.values())
+            for spec in control_schemas(
+                self.role, mode, capabilities, has_control=control is not None
+            ):
+                name = spec["function"]["name"]
+                self.control_tools[name] = spec
+                self.schemas.append(spec)
+            if history and history.images:
+                self._enable(_IMAGE_TOOLS)
+        allow_mcp = (
+            self.tools_enabled
+            and (
+                providers.supports_mcp(provider, mode)
+                if self.capabilities["mcp"] is None
+                else (self.capabilities["mcp"] and mode == "agent")
+            )
+        )
         self.servers = (
-            mcp_hub.services(stage.parent.parent, provider)
-            if providers.supports_mcp(provider, mode) else []
+            mcp_hub.services(stage.parent.parent, provider) if allow_mcp else []
         )
         self.stack = ExitStack()
         self.remote = set()
+        self.receipts: dict[str, dict] = {}
+        self.waiting_calls: list[str] = []
+        self._control_cache: dict[str, tuple[str, dict]] = {}
+        self._in_flight: dict[str, tuple[str, threading.Event]] = {}
+        self._control_lock = threading.Lock()
 
     def _enable(self, specs):
+        if not self.tools_enabled:
+            return
         for spec in specs:
             name = spec["function"]["name"]
             if name not in self.local:
@@ -213,10 +776,19 @@ class Tools:
                 self.schemas.append(spec)
 
     def parallel(self, name):
-        return name in _READ_ONLY and name in self.local and name not in self.remote
+        return (
+            self.tools_enabled
+            and name in _READ_ONLY
+            and name in self.local
+            and name not in self.remote
+            and name not in _CONTROL_SPECS
+        )
+
+    def is_control(self, name: str) -> bool:
+        return isinstance(name, str) and name in _CONTROL_SPECS
 
     def __enter__(self):
-        if self.servers and not self.cancelled():
+        if self.tools_enabled and self.servers and not self.cancelled():
             try:
                 self.hub = self.stack.enter_context(mcp_hub.Session(self.servers))
                 for item in self._rpc("tools/list", {}).get("tools", []):
@@ -224,9 +796,13 @@ class Tools:
                     if not isinstance(schema, dict) or schema.get("type") != "object":
                         continue
                     name = item["name"]
-                    if name in self.local or any(
-                        name == spec["function"]["name"]
-                        for spec in _OUTPUT_TOOLS + _IMAGE_TOOLS
+                    if (
+                        name in self.local
+                        or name in _CONTROL_SPECS
+                        or any(
+                            name == spec["function"]["name"]
+                            for spec in _OUTPUT_TOOLS + _IMAGE_TOOLS
+                        )
                     ):
                         continue
                     description = item.get("description")
@@ -284,9 +860,227 @@ class Tools:
             raise _Error("\n".join(parts) or "MCP 工具调用失败。")
         return "\n".join(parts) or "MCP 工具已执行，未返回文本。"
 
-    def call(self, name: str, args: dict) -> str:
+    def _control_handler(self):
+        if self.control is None:
+            return None
+        if callable(self.control):
+            return self.control
+        handle = getattr(self.control, "handle", None)
+        return handle if callable(handle) else None
+
+    def _cancel_control(self, call_id: str) -> None:
+        cancel = getattr(self.control, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel(call_id)
+            except Exception:
+                pass
+
+    def _normalize_receipt(self, raw, call_id: str) -> dict:
+        if not isinstance(raw, dict):
+            return _receipt("error", call_id, None, "内部控制入口返回了无效回执。")
+        status = raw.get("status")
+        if status not in CONTROL_STATUSES:
+            return _receipt("error", call_id, None, "内部控制入口返回了未知回执状态。")
+        returned_id = raw.get("call_id")
+        if returned_id is not None and returned_id != call_id:
+            return _receipt("error", call_id, None, "控制回执的 call_id 与本次调用不匹配。")
+        try:
+            result = _json_safe(raw.get("result"))
+            error = _json_safe(raw.get("error"))
+        except (TypeError, ValueError):
+            return _receipt("error", call_id, None, "内部控制回执包含无法序列化的数据。")
+        if status == "error" and not error:
+            error = "内部控制调用失败。"
+        if status == "cancelled" and not error:
+            error = "本轮已停止。"
+        if error is not None:
+            error = _sanitize_error(error)
+        return _receipt(status, call_id, result, error)
+
+    def _dispatch_control(self, action: str, args: dict, call_binding: dict) -> dict:
+        call_id = call_binding["call_id"]
+        handler = self._control_handler()
+        if handler is None:
+            return _receipt("error", call_id, None, "内部控制入口未连接。")
+        box: dict = {}
+
+        def invoke():
+            try:
+                box["reply"] = handler(
+                    action, copy.deepcopy(args), dict(call_binding)
+                )
+            except Exception as exc:
+                box["exc"] = exc
+
+        thread = threading.Thread(target=invoke, daemon=True)
+        thread.start()
+        while thread.is_alive():
+            thread.join(0.05)
+            if self.cancelled():
+                self._cancel_control(call_id)
+                return _receipt("cancelled", call_id, None, "本轮已停止。")
+        if self.cancelled():
+            self._cancel_control(call_id)
+            return _receipt("cancelled", call_id, None, "本轮已停止。")
+        if "exc" in box:
+            message = _diagnostic(str(box["exc"]) or "内部控制调用失败。")
+            return _receipt("error", call_id, None, message)
+        return self._normalize_receipt(box.get("reply"), call_id)
+
+    def call_control(
+        self, name: str, args: dict, *, call_id: str | None = None
+    ) -> dict:
+        """Execute one orchestration action through the bound control entry."""
+        if call_id is None:
+            cid = "ctrl-" + uuid.uuid4().hex
+        elif (
+            not isinstance(call_id, str)
+            or not call_id.strip()
+            or _CONTROL_CHAR.search(call_id)
+        ):
+            return _receipt("error", "", None, "无效的 call_id。")
+        else:
+            cid = call_id
+
+        def finish(receipt: dict, *, overwrite: bool = True) -> dict:
+            with self._control_lock:
+                if overwrite or cid not in self.receipts:
+                    self.receipts[cid] = copy.deepcopy(receipt)
+                if receipt["status"] == "waiting" and cid not in self.waiting_calls:
+                    self.waiting_calls.append(cid)
+            return copy.deepcopy(receipt)
+
+        if self.cancelled():
+            return finish(_receipt("cancelled", cid, None, "本轮已停止。"), overwrite=False)
+        if not isinstance(name, str) or name not in _CONTROL_SPECS:
+            return finish(_receipt("error", cid, None, "不支持的内部调度动作。"))
+        if not self.tools_enabled:
+            return finish(_receipt("error", cid, None, "当前配置未启用工具。"))
+        if not self.capabilities["internal_tools"]:
+            return finish(_receipt("error", cid, None, "当前配置未启用内部调度工具。"))
+        if name not in ROLE_ACTIONS[self.role]:
+            return finish(
+                _receipt("error", cid, None, f"当前角色 {self.role} 不允许调用 {name}。")
+            )
+        if name not in self.control_tools:
+            return finish(_receipt("error", cid, None, f"当前能力配置未开放 {name}。"))
+
+        fp = _fingerprint(name, args)
+        validated = False
+        done = threading.Event()
+        while True:
+            wait_event = None
+            early = None
+            with self._control_lock:
+                cached = self._control_cache.get(cid)
+                if cached is not None:
+                    cached_fp, cached_receipt = cached
+                    if cached_fp != fp:
+                        early = _receipt(
+                            "error",
+                            cid,
+                            None,
+                            "同一 call_id 不能用于不同的动作或参数。",
+                        )
+                    else:
+                        early = _receipt(
+                            "duplicate",
+                            cid,
+                            cached_receipt["result"],
+                            cached_receipt["error"],
+                        )
+                else:
+                    flight = self._in_flight.get(cid)
+                    if flight is not None:
+                        flight_fp, wait_event = flight
+                        if flight_fp != fp:
+                            early = _receipt(
+                                "error",
+                                cid,
+                                None,
+                                "同一 call_id 不能用于不同的动作或参数。",
+                            )
+                    elif validated:
+                        self._in_flight[cid] = (fp, done)
+                        break
+            if early is not None:
+                return finish(early, overwrite=False)
+            if wait_event is not None:
+                while not wait_event.wait(0.05):
+                    if self.cancelled():
+                        return finish(
+                            _receipt("cancelled", cid, None, "本轮已停止。"),
+                            overwrite=False,
+                        )
+                continue
+            try:
+                _validate_control_args(name, args, "edit" if name == "submit_plan" and self.pool_planner else self.mode)
+            except _Error as exc:
+                return finish(_receipt("error", cid, None, str(exc)))
+            missing_identity = [
+                k for k in _BINDING_REQUIRED if not self.binding.get(k)
+            ]
+            if missing_identity:
+                return finish(
+                    _receipt(
+                        "error",
+                        cid,
+                        None,
+                        f"缺少引擎绑定的调用身份：{', '.join(missing_identity)}。",
+                    )
+                )
+            validated = True
+
+        call_binding = {**self.binding, "role": self.role, "call_id": cid}
+        try:
+            receipt = self._dispatch_control(name, args, call_binding)
+            with self._control_lock:
+                self._control_cache[cid] = (fp, copy.deepcopy(receipt))
+            return finish(receipt)
+        finally:
+            with self._control_lock:
+                self._in_flight.pop(cid, None)
+            done.set()
+
+    def execute_tool_call(self, call: dict) -> tuple[dict, dict | None]:
+        """Execute a protocol tool call and return the paired tool message and receipt."""
+        if not isinstance(call, dict):
+            raise ValueError("无效的工具调用对象。")
+        call_id = call.get("id")
+        fn = call.get("function") or {}
+        name = fn.get("name")
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args or "{}")
+            except ValueError:
+                args = None
+        else:
+            args = None
+        if isinstance(name, str) and name in _CONTROL_SPECS and (
+            self._orchestration_active or call_id is not None
+        ):
+            receipt = self.call_control(name, args, call_id=call_id)
+            content = format_receipt(receipt)
+            return (
+                {"role": "tool", "tool_call_id": call_id, "content": content},
+                receipt,
+            )
+        content = self.call(name, args, call_id=call_id)
+        return {"role": "tool", "tool_call_id": call_id, "content": content}, None
+
+    def call(self, name: str, args: dict, *, call_id: str | None = None) -> str:
+        if isinstance(name, str) and name in _CONTROL_SPECS and (
+            self._orchestration_active or call_id is not None
+        ):
+            return format_receipt(self.call_control(name, args, call_id=call_id))
         try:
             self._check()
+            if not self.tools_enabled:
+                raise _Error("当前配置未启用工具。")
             if not isinstance(name, str) or not isinstance(args, dict):
                 raise _Error("请提供工具名和对象参数。")
             if name in self.remote:

@@ -166,6 +166,13 @@ function hosted(guests, prompt) {
 }
 
 export function workspace(liny2 = false) {
+  let simulateChange = true;
+  const prompts = [
+    { id: id(), version: id(), kind: "skill", command: "/skill:triage", description: "排查复现步骤，给出定位顺序",
+      source: "项目 · .liny/skills/triage/SKILL.md", hint: "填写需要排查的模块" },
+    { id: id(), version: id(), kind: "prompt", command: "/review", description: "审查改动并列出待验证项",
+      source: "项目 · .liny/prompts/review.md", hint: "文件名或功能范围" },
+  ];
   const controls = new Map();
   const threads = new Map();
   const receipts = new Map();
@@ -389,8 +396,27 @@ export function workspace(liny2 = false) {
       case "GET /state": {
         const sessions = [...threads.values()].map(summary).sort((a, b) => b.updated - a.updated);
         return { sessions, selected, projects, providers, bots, orchestration: true, liny2: liny2 || undefined,
+          promptTemplates: liny2 || undefined,
           questions: [...threads.values()].flatMap(t => t.turns.flatMap(r => questions(t, r))),
           teamPresets: presets, revision: Date.now() };
+      }
+      case "POST /prompts":
+      case "POST /prompt": {
+        const { pid, sid, id: key, version, args } = body;
+        if (!liny2 || typeof sid !== "string" || (sid && threads.get(sid)?.session.pid !== pid)
+            || (pid !== "scratch" && !projects.some(p => p.id === pid))) throw Error("项目或对话不可用。");
+        const items = pid === projects[0].id ? prompts : [];
+        if (pathname === "/prompts" && Object.keys(body).length === 2) return { items };
+        const entry = items.find(item => item.id === key && item.version === version);
+        if (pathname !== "/prompt" || !entry || Object.keys(body).length !== 5 || typeof args !== "string") {
+          throw Error("请刷新目录。");
+        }
+        if (args === "SearchBar.swift" && simulateChange) {
+          simulateChange = false;
+          entry.version = id();
+          throw Error("模板已更新，请返回并刷新目录。");
+        }
+        return { text: (entry.kind === "prompt" ? "请审查 " : "请排查 ") + args };
       }
       case "GET /sources":
       case "GET /session": {

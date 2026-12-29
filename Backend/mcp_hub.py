@@ -2,6 +2,13 @@
 
 Only the client pipe and a private per-turn Unix socket are exposed. Servers run
 on the desktop, including for Claude, and share state across tool calls.
+
+The internal scheduling tools (ask_user, propose_team, submit_plan, send_message,
+get_workspace, get_context, get_workflow, task_status) are registered by the hub
+itself, independent of desktop, browser and external services. They are trimmed
+by role, mode, turn and provider capability, and every call is forwarded to the
+engine-bound control entry with identity supplied by the engine, never by the
+model.
 """
 
 from __future__ import annotations
@@ -56,6 +63,272 @@ READ_SCREEN = {
         "additionalProperties": False,
     },
 }
+
+
+# 内部调度工具独立于桌面、浏览器和外部 MCP 服务注册。模型只提供业务参数，
+# 调用身份（project/session/task/attempt/call/role）始终由引擎绑定。
+INTERNAL = ("@liny", "internal")
+
+
+def _reserved(name):
+    return (INTERNAL, name)
+
+
+INTERNAL_ACTIONS = (
+    "ask_user",
+    "propose_team",
+    "submit_plan",
+    "send_message",
+    "get_workspace",
+    "get_context",
+    "get_workflow",
+    "task_status",
+)
+
+# 模型不得自报身份或团队归属；命中即拒绝。
+IDENTITY_KEYS = frozenset(
+    {
+        "project_id",
+        "session_id",
+        "task_id",
+        "attempt_id",
+        "call_id",
+        "role",
+        "team",
+        "team_id",
+        "sender",
+        "member",
+        "actor",
+        "from",
+        "binding",
+    }
+)
+
+_QUERY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "kinds": {"type": "array", "items": {"type": "string"}},
+    },
+    "additionalProperties": False,
+}
+
+INTERNAL_TOOLS = {
+    "ask_user": {
+        "description": "向用户提问，待答后继续。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "question": {"type": "string"},
+                            "options": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["id", "question"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": False,
+        },
+    },
+    "propose_team": {
+        "description": "提议协作，members 与 docs 二选一。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string"},
+                "host": {"type": "string"},
+                "members": {"type": "array", "items": {"type": "object", "properties": {
+                    "agent": {"type": "string"}, "assignment": {"type": "string"},
+                    "scopes": {"type": "array", "items": {"type": "string"}},
+                    "after": {"type": "array", "items": {"type": "integer"}},
+                    "read_only": {"type": "boolean"}}, "required": ["agent", "assignment"]}},
+                "docs": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["task", "host"],
+            "additionalProperties": False,
+        },
+    },
+    "submit_plan": {
+        "description": "整份提交分工计划：kind 为 fixed 或 pool，含 host 与 tasks。校验通过后才执行，无效计划不派发。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["fixed", "pool"]},
+                "host": {"type": "string"},
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "assignment": {"type": "string"},
+                            "agent": {"type": "string"},
+                            "scopes": {"type": "array", "items": {"type": "string"}},
+                            "after": {"type": "array", "items": {"type": "string"}},
+                            "read_only": {"type": "boolean"},
+                        },
+                        "required": ["id", "assignment", "scopes"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["kind", "tasks", "host"],
+            "additionalProperties": False,
+        },
+    },
+    "send_message": {
+        "description": "向当前团队允许的一名成员发送单跳消息。只填写 to 和 text，发送者与团队由引擎绑定。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            "required": ["to", "text"],
+            "additionalProperties": False,
+        },
+    },
+    "get_workspace": {
+        "description": "查询工作区。",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"},
+                        "include": {"type": "array", "items": {"type": "string"}}}},
+    },
+    "get_context": {
+        "description": "读取本轮资料。要查此前对话的原话，传 kinds=[\"history\"]，"
+                       "query 填关键词或「第 5 轮」，不填则列出用户说过的话。",
+        "inputSchema": _QUERY_SCHEMA,
+    },
+    "get_workflow": {
+        "description": "查工作流规范。",
+        "inputSchema": {"type": "object", "properties": {"workflow": {"type": "string"},
+                        "sections": {"type": "array", "items": {"type": "string"}}}},
+    },
+    "task_status": {
+        "description": "查询任务进度。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+}
+
+_ROLES = ("host", "planner", "worker", "summarizer", "solo")
+_MODES = ("ask", "edit", "agent")
+_TURNS = ("normal", "readonly", "summary")
+
+# 权限映射：角色（binding.role）、模式（policy.mode）、回合（policy.turn）
+# 和提供商能力（policy.capabilities[capability]）任一不满足即裁剪。
+INTERNAL_POLICY = {
+    "ask_user": {
+        "roles": frozenset(_ROLES),
+        "modes": frozenset(_MODES),
+        "turns": frozenset({"normal"}),
+        "capability": "ask_user",
+    },
+    "propose_team": {
+        "roles": frozenset({"host", "solo"}),
+        "modes": frozenset({"edit", "agent"}),
+        "turns": frozenset({"normal"}),
+        "capability": "propose_team",
+    },
+    "submit_plan": {
+        "roles": frozenset({"host", "planner"}),
+        "modes": frozenset({"edit", "agent"}),
+        "turns": frozenset({"normal"}),
+        "capability": "submit_plan",
+    },
+    "send_message": {
+        "roles": frozenset({"host", "planner", "worker", "summarizer"}),
+        "modes": frozenset(_MODES),
+        "turns": frozenset({"normal"}),
+        "capability": "send_message",
+    },
+    "get_workspace": {
+        "roles": frozenset(_ROLES),
+        "modes": frozenset(_MODES),
+        "turns": frozenset(_TURNS),
+        "capability": "task_context",
+    },
+    "get_context": {
+        "roles": frozenset(_ROLES),
+        "modes": frozenset(_MODES),
+        "turns": frozenset(_TURNS),
+        "capability": "task_context",
+    },
+    "get_workflow": {
+        "roles": frozenset(_ROLES),
+        "modes": frozenset(_MODES),
+        "turns": frozenset(_TURNS),
+        "capability": "task_context",
+    },
+    "task_status": {
+        "roles": frozenset(_ROLES),
+        "modes": frozenset(_MODES),
+        "turns": frozenset(_TURNS),
+        "capability": "task_status",
+    },
+}
+
+# 回执状态由统一约定固定，未知状态按错误处理。
+RECEIPT_STATUS = ("ok", "waiting", "error", "cancelled", "duplicate")
+
+
+def _capability_reason(capabilities, key):
+    """Return why the provider cannot host this capability, or None."""
+    if capabilities is None:
+        return None
+    if not isinstance(capabilities, dict):
+        return "提供商能力声明格式无效"
+    if capabilities.get("internal_tools") is False:
+        return "当前提供商未开放内部工具"
+    value = capabilities.get(key)
+    if value is None or value is True:
+        return None
+    if value is False:
+        return f"当前提供商能力不支持 {key}"
+    return f"提供商能力 {key} 的声明无效"
+
+
+def internal_tools(binding=None, policy=None):
+    """List the internal scheduling tools for one turn and why others were trimmed."""
+    binding = binding if isinstance(binding, dict) else {}
+    policy = policy if isinstance(policy, dict) else {}
+    role = binding.get("role") or policy.get("role") or "solo"
+    mode = policy.get("mode") or "agent"
+    turn = policy.get("turn") or "normal"
+    capabilities = policy.get("capabilities")
+    tools, trimmed = [], {}
+    for name in INTERNAL_ACTIONS:
+        rule = INTERNAL_POLICY[name]
+        reason = None
+        if turn not in rule["turns"]:
+            reason = f"当前回合（{turn}）不提供 {name}"
+        elif role not in rule["roles"]:
+            reason = f"当前角色（{role}）不能使用 {name}"
+        elif mode not in rule["modes"] and not (role == "planner" and name == "submit_plan" and mode == "ask"):
+            reason = f"当前模式（{mode}）不提供 {name}"
+        else:
+            reason = _capability_reason(capabilities, rule["capability"])
+        if reason:
+            trimmed[name] = reason
+            continue
+        tool = {"name": name, **INTERNAL_TOOLS[name]}
+        if name == "get_context" and policy.get("reply_chars"):
+            # Above 50,000 characters Claude Code saves a result to a file and
+            # shows the model only the beginning. This one holds the history.
+            tool["_meta"] = {"anthropic/maxResultSizeChars": policy["reply_chars"]}
+        tools.append(tool)
+    return tools, trimmed
 
 
 def settings(root, provider=None):
@@ -126,6 +399,8 @@ class Server:
         self.listed_revision = None
         self.names = set()
         self.stopped = False
+        # Last discovery failure, reported by Session.diagnostics().
+        self.error = None
 
     @property
     def current(self):
@@ -502,13 +777,30 @@ class _Socket(socketserver.ThreadingUnixStreamServer):
 
 
 class Session:
-    def __init__(self, configs, *, builtin=None):
+    def __init__(
+        self, configs, *, builtin=None, internal=None, binding=None, policy=None
+    ):
         self.configs = configs
         self.catalog = {}
+        self.conflicts = {}
+        self.internal = internal
+        self.binding = binding
+        self.policy = dict(policy) if isinstance(policy, dict) else {}
+        # 内部调度工具只在引擎显式接入本轮调度时出现，外部服务不会被动获得它们。
+        self.scheduling = any(x is not None for x in (internal, binding, policy))
+        self.trimmed = {}
         if builtin is not None:
             client, spec = builtin
-            self.catalog[spec["name"]] = (client, spec["name"], spec)
-        self.owners = {name: (None, name) for name in self.catalog}
+            name = spec["name"]
+            if name in INTERNAL_ACTIONS:
+                # 保留名归内部调度，外部同名工具改名后才对外可见。
+                self.conflicts.setdefault(name, set()).add("builtin")
+                alias = name + "_" + hashlib.sha256(packet(["builtin", name])).hexdigest()[:8]
+                self.catalog[alias] = (client, name, {**spec, "name": alias})
+            else:
+                self.catalog[name] = (client, name, spec)
+        self.owners = {name: _reserved(name) for name in INTERNAL_ACTIONS}
+        self.owners.update({name: (None, name) for name in self.catalog})
         self.listed = None
         self.lock = threading.Lock()
         self.loading = {}
@@ -556,6 +848,14 @@ class Session:
             intro += "按需用 desktop_read_screen 读图和文字，desktop_see 识别控件，desktop_click、desktop_type 和 desktop_hotkey 操作。"
         if "browser" in ids:
             intro += "浏览器用 browser_navigate、browser_snapshot 等。"
+        if self.scheduling:
+            tools, _ = internal_tools(self._current_binding(), self.policy)
+            if tools:
+                intro += (
+                    "\n本轮内部调度工具（"
+                    + "、".join(tool["name"] for tool in tools)
+                    + "）由引擎直接提供，不依赖桌面、浏览器或外部服务。"
+                )
         return (
             intro + "以实际工具清单为准，按用户要求操作并检查结果。"
             "如果客户端没有展示这些工具，可在终端运行 "
@@ -583,15 +883,16 @@ class Session:
             with self.lock:
                 if self.closed or not client.current:
                     return
-                self.catalog.update(
-                    {
-                        alias: (client, name, {**tools[name], "name": alias})
-                        for alias, name in _aliases(client.config, tools, self.owners)
-                    }
-                )
+                client.error = None
+                for alias, name in _aliases(client.config, tools, self.owners):
+                    base = _alias(client.config, name)
+                    if alias != base and base in INTERNAL_ACTIONS:
+                        self.conflicts.setdefault(base, set()).add(client.config["id"])
+                    self.catalog[alias] = (client, name, {**tools[name], "name": alias})
                 self.listed = None
-        except (OSError, ToolError, AttributeError, ValueError, TypeError, KeyError):
+        except (OSError, ToolError, AttributeError, ValueError, TypeError, KeyError) as exc:
             # One missing optional program must not prevent the others from loading.
+            client.error = str(exc) or type(exc).__name__
             client.close()
         finally:
             with self.lock:
@@ -648,8 +949,12 @@ class Session:
                 "serverInfo": INFO,
                 "capabilities": {"tools": {}},
             }
+            if self.policy and self.policy.get("instructions"):
+                result["instructions"] = self.policy["instructions"]
         elif method == "ping":
             result = {}
+        elif method == "liny/diagnostics":
+            result = self.diagnostics()
         elif method in ("tools/list", "tools/call"):
             if method == "tools/list":
                 self._prepare()
@@ -657,12 +962,20 @@ class Session:
                     if self.listed is None:
                         self.listed = [self.catalog[k][2] for k in sorted(self.catalog)]
                     result = {"tools": self.listed.copy()}
+                if self.scheduling:
+                    tools, trimmed = internal_tools(self._current_binding(), self.policy)
+                    with self.lock:
+                        self.trimmed = trimmed
+                    result["tools"] = sorted(
+                        [*result["tools"], *tools], key=lambda tool: tool["name"]
+                    )
             else:
                 name = params.get("name")
+                arguments = params.get("arguments", {})
                 entry = None
-                if isinstance(name, str) and isinstance(
-                    params.get("arguments", {}), dict
-                ):
+                if isinstance(name, str) and isinstance(arguments, dict):
+                    if self.scheduling and name in INTERNAL_ACTIONS:
+                        return {**reply, "result": self._internal_call(name, arguments)}
                     self._prepare(name)
                     with self.lock:
                         entry = self.catalog.get(name)
@@ -676,7 +989,7 @@ class Session:
                     }
                 client, name, _ = entry
                 try:
-                    result = client.call(name, params.get("arguments", {}))
+                    result = client.call(name, arguments)
                 except ToolError as exc:
                     result = {
                         "isError": True,
@@ -685,3 +998,147 @@ class Session:
         else:
             return {**reply, "error": {"code": -32601, "message": "Method not found"}}
         return {**reply, "result": result}
+
+    def _current_binding(self):
+        binding = self.binding
+        if callable(binding):
+            try:
+                binding = binding()
+            except Exception:
+                return {}
+        return dict(binding) if isinstance(binding, dict) else {}
+
+    def _bridge(self):
+        handler = self.internal
+        if handler is not None:
+            handler = getattr(handler, "handle", handler)
+            return handler if callable(handler) else None
+        try:
+            import orchestration
+        except Exception:
+            return None
+        handler = getattr(orchestration, "handle", None)
+        return handler if callable(handler) else None
+
+    def _reply(self, status, call_id, result, error):
+        value = {"status": status, "call_id": call_id, "result": result, "error": error}
+        return {
+            "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],
+            "isError": status in ("error", "cancelled"),
+        }
+
+    def _internal_call(self, name, arguments):
+        binding = self._current_binding()
+        _, trimmed = internal_tools(binding, self.policy)
+        with self.lock:
+            self.trimmed = trimmed
+        if name in trimmed:
+            return self._reply(
+                "error",
+                binding.get("call_id"),
+                None,
+                {"code": "forbidden", "message": trimmed[name]},
+            )
+        leaked = sorted(set(arguments) & IDENTITY_KEYS)
+        if leaked:
+            return self._reply(
+                "error",
+                binding.get("call_id"),
+                None,
+                {
+                    "code": "binding",
+                    "message": "调用身份由引擎绑定，模型只能提供业务参数："
+                    + "、".join(leaked),
+                },
+            )
+        missing = [key for key in ("call_id", "role") if not binding.get(key)]
+        if missing:
+            return self._reply(
+                "error",
+                binding.get("call_id"),
+                None,
+                {"code": "unbound", "message": "本轮未绑定调用身份：" + "、".join(missing)},
+            )
+        bridge = self._bridge()
+        if bridge is None:
+            return self._reply(
+                "error",
+                binding.get("call_id"),
+                None,
+                {"code": "bridge", "message": "内部调度桥未接入，本轮无法调用 " + name},
+            )
+        try:
+            receipt = bridge(name, arguments, binding)
+        except Exception as exc:
+            return self._reply(
+                "error",
+                binding.get("call_id"),
+                None,
+                {"code": "bridge", "message": "内部调度失败：" + str(exc)},
+            )
+        return self._normalize(binding, receipt)
+
+    def _normalize(self, binding, receipt):
+        call_id = binding.get("call_id")
+        if not isinstance(receipt, dict):
+            return self._reply(
+                "error", call_id, None, {"code": "receipt", "message": "内部调度回执格式无效"}
+            )
+        status = receipt.get("status")
+        if status not in RECEIPT_STATUS:
+            return self._reply(
+                "error",
+                call_id,
+                None,
+                {"code": "receipt", "message": f"内部调度回执状态无效：{status!r}"},
+            )
+        if receipt.get("call_id") and call_id and receipt["call_id"] != call_id:
+            return self._reply(
+                "error",
+                call_id,
+                None,
+                {"code": "receipt", "message": "内部调度回执的调用身份与本轮不一致"},
+            )
+        return self._reply(
+            status,
+            receipt.get("call_id") or call_id,
+            receipt.get("result"),
+            receipt.get("error"),
+        )
+
+    def diagnostics(self):
+        binding = self._current_binding()
+        tools, trimmed = internal_tools(binding, self.policy) if self.scheduling else ([], {})
+        bridge = self._bridge()
+        if not self.scheduling:
+            state = "本轮未接入内部调度"
+        elif bridge is None:
+            state = "内部调度桥未接入"
+        elif not (binding.get("call_id") and binding.get("role")):
+            state = "本轮未绑定调用身份"
+        else:
+            state = "内部调度可用"
+        services = []
+        for client in getattr(self, "clients", []):
+            config = client.config if isinstance(client.config, dict) else {}
+            services.append(
+                {
+                    "id": config.get("id"),
+                    "ok": bool(client.current),
+                    "tools": sorted(
+                        alias for alias, entry in self.catalog.items() if entry[0] is client
+                    ),
+                    "error": getattr(client, "error", None),
+                }
+            )
+        return {
+            "internal": {
+                "bridge": bridge is not None,
+                "bound": bool(binding.get("call_id") and binding.get("role")),
+                "message": state,
+                "tools": [tool["name"] for tool in tools],
+                "trimmed": trimmed,
+                "conflicts": {name: sorted(ids) for name, ids in self.conflicts.items()},
+            },
+            "services": services,
+        }

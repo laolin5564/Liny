@@ -275,6 +275,27 @@ class Copies {
     return real;
   }
 
+  async editorPaths(folder) {
+    const paths=[];
+    await walk(folder, rel=>paths.push(rel), null, await listing(folder));
+    return paths.sort();
+  }
+  async editorDocument(folder, rel, update) {
+    const target=await checked(folder,rel);
+    const {bytes,mode}=await readState(target);
+    if (!bytes) throw Error('文件已移走或删除：'+rel);
+    if (!text(bytes)) throw Error('此文件不是 UTF-8 文本。');
+    const current={version:fingerprint(bytes),text:str(bytes)};
+    if (!update) return current;
+    if (current.version!==update.version) return {...current,conflict:true};
+    const value=Buffer.from(update.text,'utf8');
+    await writeFile(target.file,value,mode,async()=>{
+      if (!await matches(await checked(folder,rel),bytes,mode))
+        throw Error('写入期间文件再次变化，请重新比较。');
+    });
+    return {text:update.text,version:fingerprint(value)};
+  }
+
   // The session path is stable for native CLI resume, but its files start from the latest project.
   async start(turn, folder, signal) {
     const work = this.work(turn.sid), stage = this.job(turn.id);

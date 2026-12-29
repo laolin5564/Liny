@@ -94,7 +94,7 @@ class Reply {
     }
     this.tokens(result?.usage)
   }
-  // Claude Code and Grok Build both use the message / tool / result layout.
+  // Claude Code's message / tool / result layout.
   message(frame) {
     if (frame.parent_tool_use_id) return
     this.session(frame.session_id)
@@ -120,6 +120,22 @@ class Reply {
       if (frame.is_error || frame.error || (frame.subtype && frame.subtype !== 'success')) throw diagnostic(frame)
       this.finish(frame)
     } else if (frame.type === 'error') throw diagnostic(frame)
+  }
+  // Grok Build reports text, reasoning and how it ended, but not its tools.
+  // Only new reasoning marks where the next message starts. It is never shown.
+  grok(frame) {
+    if (frame.type === 'thought') this.current = ''
+    else if (frame.type === 'text') {
+      if (typeof frame.data !== 'string' || (!this.current && !frame.data.trim())) return
+      this.current ||= 'message-' + this.blocks.size
+      this.emit(this.current, frame.data)
+    } else if (frame.type === 'end') {
+      this.session(frame.sessionId)
+      const reason = String(frame.stopReason ?? '').toLowerCase().replace(/[^a-z]/g, '')
+      if (reason === 'cancelled') throw new ClientError('Grok 想执行一步需要确认的操作，后台运行时无法确认，本轮已停止。')
+      if (reason && reason !== 'endturn') throw diagnostic(frame.stopReason)
+      this.finish(frame)
+    } else this.message(frame)
   }
   agy(frame) {
     this.session(frame.conversation_id)

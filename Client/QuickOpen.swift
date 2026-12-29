@@ -346,6 +346,12 @@ private struct QuickSource: View {
                 IconAction("doc.on.doc", "复制相对路径", size: 12, length: 26) {
                     if isCurrent() { ws.copy(file.path) }
                 }
+                IconAction("square.and.pencil", "在 Liny 中编辑", size: 13, length: 26) {
+                    verified {
+                        close()
+                        NotificationCenter.default.post(name: .linyOpenEditor, object: url, userInfo: ["line":line ?? 1])
+                    }
+                }
                 IconAction("folder", "在访达中显示", size: 13, length: 26) {
                     verified { ws.reveal(url) }
                 }

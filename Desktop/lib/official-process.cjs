@@ -79,7 +79,7 @@ async function executable(id, signal) {
     '未找到 ' + id + ' 命令。请安装官方 CLI 并重启 Liny。', 'missing')
 }
 
-function environment(cwd, exe) {
+function environment(cwd, exe, home) {
   const out = {}
   for (const [k, v] of Object.entries(process.env)) {
     if (/^(PATH|PWD|ELECTRON_RUN_AS_NODE)$/i.test(k)) continue
@@ -88,6 +88,12 @@ function environment(cwd, exe) {
     if (!/^(CODEX_HOME|CLAUDE_CONFIG_DIR|CLAUDE_CODE_GIT_BASH_PATH|CLAUDE_CODE_USE_POWERSHELL_TOOL|AGY_HOME|GROK_HOME)$/i.test(k) &&
         /^(LINY_|OPENAI_|AZURE_OPENAI_|ANTHROPIC_|CLAUDE_|CLAUDECODE$|CODEX_|XAI_|X_AI_|GROK_|GEMINI_|GOOGLE_|CLOUDSDK_|AGY_|ANTIGRAVITY_|OPENROUTER_|DEEPSEEK_)/i.test(k)) continue
     out[k] = v
+  }
+  if (home !== undefined) {
+    // Parallel accounts share this process, so process.env can't select one.
+    if (typeof home !== 'string' || !path.isAbsolute(home)) throw new ClientError('Codex 账号的配置目录无效。')
+    for (const k of Object.keys(out)) if (/^CODEX_HOME$/i.test(k)) delete out[k]
+    out.CODEX_HOME = home
   }
   out.PATH = [...new Set([path.dirname(exe), ...directories()])].join(path.delimiter)
   out.PWD = cwd
@@ -126,9 +132,9 @@ function stopTree(child) {
 }
 
 function execute(exe, args, options = {}) {
-  const { cwd = os.homedir(), signal, input, timeout, onFrame, interactive } = options
+  const { cwd = os.homedir(), signal, input, timeout, onFrame, interactive, home } = options
   check(signal)
-  const launch = invocation(exe, args, environment(cwd, exe))
+  const launch = invocation(exe, args, environment(cwd, exe, home))
   return new Promise((resolve, reject) => {
     const child = spawn(launch.file, launch.args, {
       cwd, env: launch.env, windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments,
@@ -194,4 +200,4 @@ function execute(exe, args, options = {}) {
   })
 }
 
-module.exports = { ClientError, check, directories, executable, environment, invocation, execute, batch }
+module.exports = { ClientError, check, directories, executable, environment, invocation, execute, batch, stopTree }

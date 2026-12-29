@@ -49,7 +49,11 @@ final class FlowTests: XCTestCase {
         _ = find("list.search")
         let menu = app.descendants(matching: .any)["filter.menu"].firstMatch
         if menu.exists { menu.tap() }
-        row(title).tap()
+        // The toolbar has a separate “全部电脑” button. Match the whole
+        // segmented-control label, including the count when present.
+        let choice = app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch
+        XCTAssertTrue(choice.exists || choice.waitForExistence(timeout: 8), app.debugDescription)
+        choice.tap()
     }
 
     private func pair(liny2: Bool = false) {
@@ -99,6 +103,31 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(issue.waitForNonExistence(timeout: 6))
         XCTAssertFalse(find("pair.connect").isEnabled)
         submitPairingLink(liny2: false)
+    }
+
+    func testComputerDirectoryKeepsBothPairingsAcrossLaunchAndTaskSelection() {
+        pair()
+        find("inbox.computers").tap()
+        find("computers.add").tap()
+        find("pair.manual").tap()
+        submitPairingLink(liny2: true)
+        app.terminate()
+        launch(reset: false)
+        find("inbox.computers").tap()
+        find("computers.filter")
+        func task(_ number: Int) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@",
+                                             "电脑 \(number)", "调整搜索栏间距")).firstMatch
+        }
+        XCTAssertTrue(task(1).waitForExistence(timeout: 8))
+        XCTAssertTrue(task(2).waitForExistence(timeout: 8))
+        task(1).tap()
+        find("file.diff.SearchBar.swift")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        find("inbox.computers").tap()
+        XCTAssertTrue(task(2).waitForExistence(timeout: 8))
+        task(2).tap()
+        find("file.diff.SearchBar.swift")
     }
 
     func testReviewAndReconnect() {
@@ -152,6 +181,7 @@ final class FlowTests: XCTestCase {
         pair()
         find("inbox.compose").tap()
         let prompt = find("newTask.prompt")
+        XCTAssertFalse(app.buttons["newTask.prompts"].exists)
         prompt.tap()
         prompt.typeText("Review SearchBar")
         capture("Compose")
@@ -169,6 +199,7 @@ final class FlowTests: XCTestCase {
         // Manual dispatch still opens the first recipient before any follow-up.
         XCTAssertTrue(app.staticTexts["Codex"].waitForExistence(timeout: 6), app.debugDescription)
         let input = find("reply.prompt")
+        XCTAssertFalse(app.buttons["reply.prompts"].exists)
         input.tap()
         input.typeText("Again")
         let send = find("reply.send")
@@ -432,6 +463,55 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(journal.waitForExistence(timeout: 6), app.debugDescription)
         capture("GoalProgress")
         find("progress.done").tap()
+    }
+
+    func testSkillsAndPromptsFillEditableNewTaskAndReply() {
+        pair(liny2: true)
+        find("inbox.compose").tap()
+        let task = find("newTask.prompt")
+        task.tap()
+        task.typeText("Keep context")
+        find("newTask.prompts").tap()
+        let skill = find("prompts.item./skill:triage")
+        find("prompts.item./review")
+        capture("PromptDirectory")
+        skill.tap()
+        let args = find("prompts.args")
+        args.tap()
+        args.typeText("SearchBar")
+        capture("SkillArguments")
+        let insert = find("prompts.insert")
+        insert.tap()
+        XCTAssertTrue(insert.waitForNonExistence(timeout: 6))
+        XCTAssertEqual(task.value as? String, "Keep context\n\n请排查 SearchBar")
+        task.typeText("!")
+        XCTAssertEqual(task.value as? String, "Keep context\n\n请排查 SearchBar!")
+        capture("SkillDraft")
+        find("newTask.close").tap()
+
+        row("调整搜索栏间距").tap()
+        let reply = find("reply.prompt")
+        reply.tap()
+        reply.typeText("/review SearchBar.swift")
+        find("reply.prompts").tap()
+        find("prompts.item./review").tap()
+        XCTAssertEqual(find("prompts.args").value as? String, "SearchBar.swift")
+        find("prompts.insert").tap()
+        XCTAssertTrue(find("prompts.error").label.contains("模板已更新"))
+        capture("PromptChanged")
+        app.navigationBars["/review"].buttons.element(boundBy: 0).tap()
+        find("prompts.cancel").tap()
+        XCTAssertEqual(reply.value as? String, "/review SearchBar.swift")
+        find("reply.prompts").tap()
+        find("prompts.reload").tap()
+        find("prompts.item./review").tap()
+        find("prompts.insert").tap()
+        XCTAssertTrue(insert.waitForNonExistence(timeout: 6))
+        XCTAssertEqual(reply.value as? String, "请审查 SearchBar.swift")
+        XCTAssertTrue(find("reply.send").isEnabled)
+        capture("ReplyPromptDraft")
+        find("reply.send").tap()
+        containsText("已收到补充说明")
     }
 
     func testReferenceSnapshotAndSourceNavigation() {
@@ -1263,7 +1343,7 @@ extension FlowTests {
         XCTAssertEqual(find("newTask.prompt").value as? String, initial + " again")
         XCTAssertTrue(draftReferenceRemoval.waitForExistence(timeout: 6), app.debugDescription)
         XCTAssertTrue(newTaskSend.isEnabled)
-        bar.buttons.element(boundBy: 0).tap()
+        find("newTask.close").tap()
         XCTAssertTrue(bar.waitForNonExistence(timeout: 6))
         find("project.compose")
         back()

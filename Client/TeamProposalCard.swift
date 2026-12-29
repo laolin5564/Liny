@@ -97,11 +97,17 @@ struct TeamProposalCard: View {
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
                 Image(systemName: "person.2").foregroundStyle(Ink.accent)
-                Text("\(host) 建议 \(proposal.members.count) 位成员协作").fontWeight(.medium)
+                Text(proposal.isPool ? "需求文档和任务清单已写好" : "\(host) 建议 \(proposal.members.count) 位成员协作").fontWeight(.medium)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if sending { Waiting(size: 12) }
             }.font(.system(size: 12.5))
+            if let docs = proposal.docs, !docs.isEmpty {
+                ForEach(docs, id: \.self) { name in
+                    Label(name, systemImage: "doc.text").font(.system(size: 12)).textSelection(.enabled)
+                }
+                note("可以先打开文档修改。开始后按文档拆成任务，以下席位做完一项再领一项。", Ink.muted)
+            }
             ProposalMemberList(members: proposal.members, readOnly: turn.mode == .ask) {
                 ForEach(Array(proposal.members.enumerated()), id: \.element.id) { index, member in
                     chip(index + 1, member)
@@ -109,6 +115,12 @@ struct TeamProposalCard: View {
             }
             if let expandedMember, let member = proposal.members.first(where: { $0.id == expandedMember }) {
                 assignment(member)
+            }
+            let plan = proposal.isPool ? "" : proposal.writePlan(repository: turn.project, readOnly: turn.mode == .ask)
+            if !plan.isEmpty {
+                DisclosureGroup("查看修改范围 · " + (plan.contains("预计重叠") ? "预计重叠" : "部分未声明")) {
+                    note(plan + "\n可在「调整」中修改范围或指定先后，也可按原计划并行。", Ink.amber)
+                }.font(.system(size: 12))
             }
             if !canStart {
                 let someEnabled = proposal.members.contains { ws.isEnabled($0.provider) }
@@ -192,7 +204,7 @@ struct TeamProposalCard: View {
     }
 
     @ViewBuilder private func actions(canStart: Bool) -> some View {
-        Button(editing ? "按原分工开始" : "开始协作") {
+        Button(editing ? "按原分工开始" : proposal.isPool ? "开始开发" : "开始协作") {
             run {
                 try await ws.startProposal(turn)
                 if ws.library.selected == turn.sid { ws.scrollID += 1 }

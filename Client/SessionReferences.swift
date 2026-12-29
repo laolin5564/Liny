@@ -73,7 +73,16 @@ extension Step {
 }
 
 extension Turn {
-    fileprivate var hasReferenceContent: Bool { done && (phase == "done" || referenceAnswer != nil) }
+    fileprivate var hasReferenceContent: Bool { done && (phase == "done" || hasReplyText) }
+    fileprivate var hasReplyText: Bool {
+        blocks.contains { $0.kind == "text" && $0.body.contains { !$0.isWhitespace } }
+    }
+
+    /// A cancelled turn with only a prompt would silently fall back to an earlier answer in a session snapshot.
+    var canBranchConversation: Bool {
+        done && ((phase == "done" && prompt.contains { !$0.isWhitespace }) || hasReplyText)
+    }
+
     fileprivate var referenceAnswer: String? {
         let text = answer.trimmed
         return done && !text.isEmpty ? text : nil
@@ -228,12 +237,14 @@ struct SessionReferenceIndex: Sendable {
 
     /// The sheet captures only value snapshots on the main actor. Traversing completed
     /// turns, reading answer text and building the lookup set belong on the worker.
-    static func prepare(library: Library, turns: [String: [Turn]], current: String?) async -> Self? {
+    static func prepare(
+        library: Library, turns: [String: [Turn]], current: String?, selected: [SessionReference] = []
+    ) async -> Self? {
         guard !Task.isCancelled else { return nil }
         let task = Task.detached(priority: .userInitiated) { () -> SessionReferenceIndex? in
             guard !Task.isCancelled else { return nil }
             let snapshot = SessionReferenceIndex(
-                library: library, turns: turns, current: current, cancelled: { Task.isCancelled })
+                library: library, turns: turns, current: current, selected: selected, cancelled: { Task.isCancelled })
             return Task.isCancelled ? nil : snapshot
         }
         return await withTaskCancellationHandler {
@@ -244,11 +255,19 @@ struct SessionReferenceIndex: Sendable {
     }
 
     /// The whole current conversation is already context. Its individual results can still be cited.
-    init(library: Library, turns: [String: [Turn]], current: String? = nil, cancelled: () -> Bool = { false }) {
+    init(
+        library: Library, turns: [String: [Turn]], current: String? = nil, selected: [SessionReference] = [],
+        cancelled: () -> Bool = { false }
+    ) {
         let labels = Self.projectLabels(library.projects)
         let paths = Dictionary(library.projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
         var names = [String: Int]()
         for item in library.sessions { names[item.pid + "\n" + item.title, default: 0] += 1 }
+        // Index just the selected cutoffs. A separate prefix for every message would be quadratic.
+        var cutoffs = [String: [String: String]]()
+        for ref in selected where ref.source == .session {
+            if let jid = ref.jid { cutoffs[ref.sid, default: [:]][jid] = ref.title }
+        }
 
         var rows = [SessionReferenceCandidate]()
         let sessions = library.sessions.sorted { $0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id }
@@ -266,7 +285,7 @@ struct SessionReferenceIndex: Sendable {
                     SessionReferenceCandidate(
                         reference: SessionReference(
                             sid: item.id, kind: kind.rawValue,
-                            title: kind == .session ? location : location + " · " + source,
+                            title: kind == .session ? (jid == nil ? location : source) : location + " · " + source,
                             jid: jid, itemID: itemID, path: path),
                         kind: kind, projectID: item.pid, project: project, projectPath: paths[item.pid] ?? "",
                         session: session, source: source, detail: singleLine(detail), updated: updated, body: body))
@@ -291,6 +310,11 @@ struct SessionReferenceIndex: Sendable {
                 if cancelled() { break sessionLoop }
                 let time = turn.ended > 0 ? turn.ended : turn.started
                 let question = turn.referenceQuestion
+                if let title = cutoffs[item.id]?[turn.jid], turn.hasReferenceContent {
+                    add(
+                        .session, title, "快照截至「\(question)」", updated: time,
+                        body: [turn.prompt] + turn.blocks.filter { $0.kind == "text" }.map(\.body), jid: turn.jid)
+                }
                 if let answer = turn.referenceAnswer {
                     add(
                         .reply, "\(turn.person) 回答「\(question)」", answer, updated: time,
@@ -372,6 +396,179 @@ struct SessionReferenceIndex: Sendable {
     }
 }
 
+private extension Conversation {
+    /// The first submission takes precedence even when it carries no references.
+    func initialReferences(first: Turn?, pending: @autoclosure () -> Submission?) -> [SessionReference] {
+        if let first { return first.sessionRefs ?? [] }
+        if let pending = pending() { return pending.sessionRefs ?? [] }
+        return draft.sessionRefs ?? []
+    }
+}
+
+/// A read-only, project-local view of the existing branch registrations. A normal
+/// citation alone never creates an edge. No graph or duplicated transcript is saved.
+struct ConversationTree: Sendable {
+    struct Round: Identifiable, Sendable {
+        let sid, id, question: String
+        let number: Int
+        var label: String { "第 \(number) 轮 · " + question }
+    }
+
+    struct Node: Identifiable, Sendable {
+        let id, name, model, status, prompt: String
+        let archived, failed: Bool
+        let count: Int
+        let rounds: [Round]
+        let conclusion: String
+        let answerRound, fileRound, checkRound: Round?
+        let fileStatus: String?
+        let files: [Change]
+        let checks: [CandidateCheck]
+        var parent: Round?
+        var children: [String] = []
+
+        fileprivate func matches(_ terms: [String]) -> Bool {
+            let texts = [name, model, status, prompt, parent?.question ?? "", conclusion, id]
+            return terms.allSatisfy { term in
+                texts.contains { $0.localizedStandardContains(term) }
+                    || files.contains { $0.path.localizedStandardContains(term) }
+                    || checks.contains {
+                        $0.command.localizedStandardContains(term) || $0.checkTitle.localizedStandardContains(term)
+                            || $0.workflowName?.localizedStandardContains(term) == true
+                    }
+            }
+        }
+    }
+
+    struct FileRow: Identifiable, Sendable {
+        let id: Data
+        let path: String
+        var left, right: Change?
+    }
+
+    /// Compare recorded paths and edit counts. Equal counts do not imply identical patches.
+    static func compare(_ left: Node, _ right: Node) -> [FileRow] {
+        var paths = [Data: FileRow]()
+        for file in left.files {
+            let key = Data(file.path.utf8)
+            paths[key] = FileRow(id: key, path: file.path, left: file)
+        }
+        for file in right.files {
+            let key = Data(file.path.utf8)
+            paths[key, default: FileRow(id: key, path: file.path)].right = file
+        }
+        return paths.values.sorted { $0.id.lexicographicallyPrecedes($1.id) }
+    }
+
+    private(set) var nodes = [String: Node]()
+    private(set) var roots = [String]()
+
+    init(projectID: String, library: Library, turns: [String: [Turn]], cancelled: () -> Bool = { false }) {
+        guard !cancelled() else { return }
+        var seen = Set<String>()
+        let sessions = library.sessions.filter { $0.pid == projectID && seen.insert($0.id).inserted }.sorted {
+            $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
+        }
+        let counts = Dictionary(grouping: sessions, by: \.title).mapValues(\.count)
+        var pending = [String: Submission]()
+        for item in library.pending where pending[item.sid] == nil { pending[item.sid] = item }
+        var references = [String: [SessionReference]]()
+        for session in sessions {
+            guard !cancelled() else { return }
+            let id = session.id
+            let history = turns[id] ?? []
+            let request = pending[id]
+            references[id] = session.initialReferences(first: history.first, pending: request)
+            // Match the engine's snapshot order even when equal-time turns arrived out of order.
+            let rows = history.sorted { $0.started == $1.started ? $0.jid < $1.jid : $0.started < $1.started }
+            func round(_ i: Int) -> Round {
+                Round(sid: id, id: rows[i].jid, question: rows[i].referenceQuestion, number: i + 1)
+            }
+            let last = rows.last
+            let answer = rows.lastIndex { $0.done && $0.hasReplyText }
+            let files = rows.lastIndex { !$0.files.isEmpty }
+            let checks = rows.lastIndex { $0.verifications?.isEmpty == false }
+            let title = session.title + (counts[session.title, default: 0] > 1 ? " #\(id.prefix(6))" : "")
+            let agent = last?.person ?? AgentInfo.short(session.options.agent)
+            let model = last.flatMap { $0.liveModel.isEmpty ? $0.model : $0.liveModel } ?? session.options.model
+            let status = request != nil ? "待发送" : last?.title ?? (session.draft.isBlank ? "空对话" : "草稿")
+            nodes[id] = Node(
+                id: id, name: title, model: model.isEmpty ? agent : "\(agent) · \(model)", status: status,
+                prompt: singleLine(request?.prompt ?? last?.prompt ?? session.draft.text),
+                archived: session.archived, failed: last?.failure == true, count: rows.count,
+                rounds: rows.indices.filter { rows[$0].canBranchConversation }.map(round),
+                conclusion: answer.map { clipped(rows[$0].answer.trimmed, 600) } ?? "",
+                answerRound: answer.map(round), fileRound: files.map(round), checkRound: checks.map(round),
+                fileStatus: files.flatMap { rows[$0].merge == "none" ? nil : rows[$0].mergeTitle },
+                files: files.map { rows[$0].files } ?? [], checks: checks.flatMap { rows[$0].verifications } ?? [])
+        }
+        for source in sessions {
+            guard !cancelled() else { return }
+            guard let registrations = source.branchSessionIDs, let parent = nodes[source.id] else { continue }
+            for round in parent.rounds {
+                for child in registrations[round.id] ?? [] where child != parent.id && nodes[child]?.parent == nil {
+                    guard references[child]?.contains(where: {
+                        $0.source == .session && $0.sid == parent.id && $0.jid == round.id
+                    }) == true else { continue }
+                    nodes[child]?.parent = round
+                    nodes[parent.id]?.children.append(child)
+                }
+            }
+        }
+        // Corrupt or hand-edited records can contain cycles. Break one edge per
+        // cycle in this snapshot alone, preserving every reachable conversation.
+        var finished = Set<String>()
+        for session in sessions where !finished.contains(session.id) {
+            var path = Set<String>()
+            var id = session.id
+            while !finished.contains(id), let parent = nodes[id]?.parent {
+                guard path.insert(id).inserted else {
+                    nodes[id]?.parent = nil
+                    nodes[parent.sid]?.children.removeAll { $0 == id }
+                    break
+                }
+                id = parent.sid
+            }
+            finished.formUnion(path)
+        }
+        roots = sessions.compactMap { nodes[$0.id]?.parent == nil ? $0.id : nil }
+    }
+
+    struct Row: Identifiable, Sendable {
+        let id: String
+        let depth: Int
+        /// True for levels with more siblings below. Bound the drawing gutter, never the tree.
+        let guides: [Bool]
+        let matched: Bool
+    }
+
+    func rows(query: String = "", collapsed: Set<String> = []) -> [Row] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        let matches: Set<String> = terms.isEmpty ? [] : Set(nodes.values.filter { $0.matches(terms) }.map(\.id))
+        var visible = Set<String>()
+        for match in matches {
+            var id = match
+            while visible.insert(id).inserted, let parent = nodes[id]?.parent { id = parent.sid }
+        }
+        var stack = roots.reversed().compactMap { id -> Row? in
+            guard terms.isEmpty || visible.contains(id) else { return nil }
+            return Row(id: id, depth: 0, guides: [], matched: matches.contains(id))
+        }
+        var result = [Row]()
+        while let row = stack.popLast() {
+            result.append(row)
+            guard let node = nodes[row.id], !terms.isEmpty || !collapsed.contains(node.id) else { continue }
+            var more = false
+            for child in node.children.reversed() where terms.isEmpty || visible.contains(child) {
+                stack.append(Row(id: child, depth: row.depth + 1, guides: Array(row.guides.suffix(6)) + [more],
+                                 matched: matches.contains(child)))
+                more = true
+            }
+        }
+        return result
+    }
+}
+
 @MainActor extension Workspace {
     /// Changes when a source appears, finishes or is renamed, but not for each streamed token.
     var sessionReferenceRevision: Int {
@@ -390,7 +587,52 @@ struct SessionReferenceIndex: Sendable {
     }
 
     func sessionReferenceIndex() -> SessionReferenceIndex {
-        SessionReferenceIndex(library: library, turns: turns, current: library.selected)
+        SessionReferenceIndex(library: library, turns: turns, current: library.selected, selected: draft.sessionRefs ?? [])
+    }
+
+    /// Start a separate conversation. The engine resolves the anchored snapshot when the user sends the draft.
+    func branchConversation(from turn: Turn) {
+        guard library.selected == turn.sid, let source = conversation(turn.sid) else { return }
+        branchConversation(sid: turn.sid, jid: turn.jid, projectID: source.pid)
+    }
+
+    /// A tree selection can point to an unopened sibling. Revalidate before use
+    /// without activating, unarchiving or marking the source as read.
+    @discardableResult
+    func branchConversation(sid: String, jid: String, projectID: String) -> Bool {
+        guard let index = library.sessions.firstIndex(where: { $0.id == sid && $0.pid == projectID }),
+            let anchor = indexedTurn(jid, in: sid), anchor.canBranchConversation
+        else { return false }
+        let source = library.sessions[index]
+        let reference = SessionReference(
+            sid: source.id, kind: SessionReferenceKind.session.rawValue,
+            title: "快照 · \(source.title) · 截至「\(anchor.referenceQuestion)」", jid: anchor.jid)
+        let child = Conversation(pid: source.pid, options: source.options, draft: Draft(sessionRefs: [reference]))
+        var next = library
+        var branches = source.branchSessionIDs ?? [:]
+        branches[anchor.jid, default: []].append(child.id)
+        next.sessions[index].branchSessionIDs = branches
+        next.sessions.append(child)
+        library = next
+        select(child.id)
+        if save() {
+            let extra = source.imported == nil ? "" : "导入原文需单独引用。"
+            tell("已新建分支。发送时会引用截至这轮的对话快照，使用项目当前文件。" + extra)
+        }
+        return true
+    }
+
+    /// Read only explicit children. Removing the citation before the first send detaches the draft.
+    func conversationBranches(from turn: Turn) -> [Conversation] {
+        guard let source = conversation(turn.sid), let ids = source.branchSessionIDs?[turn.jid] else { return [] }
+        return ids.compactMap { sid in
+            guard let child = conversation(sid), child.pid == source.pid, child.id != source.id else { return nil }
+            let refs = child.initialReferences(first: turns[sid]?.first, pending: library.pending.first { $0.sid == sid })
+            guard refs.contains(where: {
+                $0.source == .session && $0.sid == source.id && $0.jid == turn.jid
+            }) else { return nil }
+            return child
+        }
     }
 
     private func referenceTurn(_ reference: SessionReference) -> Turn? {
@@ -406,20 +648,41 @@ struct SessionReferenceIndex: Sendable {
         case .change:
             guard let path = reference.path else { return false }
             return referenceTurn(reference)?.files.contains { $0.path.utf8.elementsEqual(path.utf8) } == true
+        case .session where reference.jid != nil: return referenceTurn(reference)?.hasReferenceContent == true
         case .session, .reply, .member, .check: return referenceText(reference) != nil
         case nil: return false
         }
     }
 
-    /// Text already in memory. Patches and imported transcripts use `referencePreview`.
-    func referenceText(_ reference: SessionReference) -> String? {
+    /// Opt in to editing excerpts directly, independently of the structured snapshot.
+    /// Keep the link and make the quoted material visible and editable before sending.
+    func draftQuotingBranch(_ reference: SessionReference) -> String? {
+        guard reference.source == .session, reference.jid != nil,
+            draft.sessionRefs?.contains(where: { $0.id == reference.id }) == true,
+            let recent = referenceText(reference, explainSnapshot: false)
+        else { return nil }
+        let block = ("分支摘录 · " + reference.title + "\n\n" + recent)
+            .components(separatedBy: .newlines).map { "> " + $0 }.joined(separator: "\n")
+        let current = draft.text
+        if current.contains(block) { return current }
+        return (current.isEmpty ? "" : current + "\n\n") + block + "\n\n"
+    }
+
+    /// Text already in memory. Patches and imported transcripts use referencePreview.
+    func referenceText(_ reference: SessionReference, explainSnapshot: Bool = true) -> String? {
         guard conversation(reference.sid) != nil else { return nil }
         switch reference.source {
         case .session:
             var rows = turns[reference.sid] ?? []
             if let jid = reference.jid {
-                guard let end = rows.firstIndex(where: { $0.jid == jid }) else { return nil }
-                rows = Array(rows[...end])
+                guard let end = referenceTurn(reference), end.hasReferenceContent else { return nil }
+                // The engine orders by (started, jid). UI arrival order can differ for equal times.
+                rows = rows.filter {
+                    $0.project == end.project && ($0.started < end.started || ($0.started == end.started && $0.jid <= jid))
+                }
+                if rows.last?.jid != jid {
+                    rows.sort { $0.started != $1.started ? $0.started < $1.started : $0.jid < $1.jid }
+                }
             }
             rows = rows.filter(\.hasReferenceContent)
             guard !rows.isEmpty else { return nil }
@@ -428,7 +691,8 @@ struct SessionReferenceIndex: Sendable {
                 return "用户：\n\(question)\n\n\(turn.person)：\n"
                     + (turn.referenceAnswer.map { clipped($0, 2_400) } ?? "（没有文字回答）")
             }.joined(separator: "\n\n")
-            return rows.count > 6 ? "预览最近 6 轮，共 \(rows.count) 轮。\n\n" + recent : recent
+            let cutoff = reference.jid == nil || !explainSnapshot ? "" : "发送时会保存截至这轮的对话摘要和近期问答。文件以项目当前内容为准。\n\n"
+            return cutoff + (rows.count > 6 ? "预览最近 6 轮，共 \(rows.count) 轮。\n\n" : "") + recent
         case .reply:
             guard let turn = referenceTurn(reference), let answer = turn.referenceAnswer else { return nil }
             return clipped(answer, 20_000)

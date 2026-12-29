@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,10 @@ def run(workspace, stage, message, options, emit, cancelled):
             emit(dict(type='assistant',message={'content':[{'type':'text','text':text}]}))
     if case=='stop-signal':
         os.kill(os.getpid(),signal.SIGTERM)
+    if case=='stop-signal-burst':
+        subprocess.run([sys.executable,'-c',
+            'import os,signal,sys\nfor _ in range(3000):\n for s in (signal.SIGTERM,signal.SIGINT): os.kill(int(sys.argv[1]),s)',
+            str(os.getpid())],check=True)
     binary=stage.parent.parent/'fake-cli'
     p=subprocess.Popen([str(binary),str(stage),case],stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -127,7 +132,7 @@ class LocalRunTest(unittest.TestCase):
         self.backend.mkdir()
         # Make an isolated engine with a fake provider in the import path.
         # Running these tests can never resolve the user's actual provider.
-        for name in ("localrun.py", "mergekit.py", "provider_registry.py", "provider_plugins.py", "provider_stream.py"):
+        for name in ("localrun.py", "control_bridge.py", "mergekit.py", "provider_registry.py", "provider_plugins.py", "provider_stream.py"):
             shutil.copy2(Path(lr.__file__).with_name(name), self.backend / name)
         (self.backend / "engine.py").write_text(ENGINE)
         (self.backend / "provider_cli.py").write_text(PROVIDER)
@@ -305,7 +310,9 @@ class LocalRunTest(unittest.TestCase):
         self.assertEqual(child.returncode, 83)
         self.runner = lr.LocalRunner(self.root)
         self.wait_for(lambda: (stage / "cli").exists())
-        state, offset, batch = self.events(stage)
+        with patch.object(lr, "_record", wraps=lr._record) as record:
+            state, offset, batch = self.events(stage)
+            record.assert_called_once_with(stage / ".local")
         self.assertEqual(state, "running")
         self.assertEqual([x["type"] for x in batch], ["system"])
         self.send(stage)
@@ -459,6 +466,17 @@ class LocalRunTest(unittest.TestCase):
                     self.assertEqual(frames[-1]["result"], "请先登录测试智能体。")
                 with self.assertRaises(RuntimeError):
                     self.runner.download(stage.name, stage / "result")
+
+    def test_overlapping_stop_signals_never_hang_the_worker(self):
+        def release():
+            # A hung worker ignores every signal it can handle.
+            if lr._alive(self.stage / ".local"):
+                os.kill(self.calls(self.stage)[0]["pid"], signal.SIGKILL)
+
+        self.addCleanup(release)
+        self.send(self.stage, "stop-signal-burst")
+        self.assertTrue(self.finish(self.stage, "cancelled")[-1]["is_error"])
+        self.assertFalse(lr._alive(self.stage / ".local"))
 
     def test_poll_large_utf8_boundary_and_ask_never_publishes(self):
         self.send(self.stage, "large", mode="ask", provider="agy")

@@ -1105,6 +1105,55 @@ private func identicalDraftText(_ a: String?, _ b: String?) -> Bool {
 }
 
 extension PhoneStore {
+    // A directory and its expansion belong to one presentation of one draft.
+    // Sessions and even device tokens can be reused after navigating or pairing again.
+    struct PromptDraft: Identifiable {
+        let id = UUID()
+        let pid, sid, text: String
+        fileprivate let pairing: UUID
+        fileprivate let revision: UUID?
+        fileprivate let route, navigation: Int
+        fileprivate var editor: PhoneDraftID { sid.isEmpty ? .task(pid) : .reply(sid) }
+    }
+
+    func promptDraft(pid: String, sid: String) -> PromptDraft {
+        let text = sid.isEmpty ? newTaskDrafts[pid]?.prompt : replyDrafts[sid]
+        return PromptDraft(
+            pid: pid, sid: sid, text: text ?? "", pairing: draftSession,
+            revision: draftRevision(sid.isEmpty ? .task(pid) : .reply(sid)),
+            route: routeRevision, navigation: navigationID)
+    }
+
+    func isCurrent(_ draft: PromptDraft) -> Bool {
+        guard paired, !pairing, catalog?.promptTemplates == true, draftSession == draft.pairing,
+            routeRevision == draft.route, navigationID == draft.navigation,
+            draftRevision(draft.editor) == draft.revision else { return false }
+        if draft.sid.isEmpty {
+            return draft.pid == "scratch" || catalog?.projects.contains { $0.id == draft.pid } == true
+        }
+        return currentSessionID == draft.sid && conversation?.session.id == draft.sid
+            && conversation?.session.pid == draft.pid
+    }
+
+    private func promptRequest<T>(_ draft: PromptDraft, _ operation: (String) async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        guard let token, isCurrent(draft) else { throw CancellationError() }
+        let value = try await authenticated(token) { try await operation(token) }
+        try Task.checkCancellation()
+        guard isCurrent(draft) else { throw CancellationError() }
+        return value
+    }
+
+    func prompts(for draft: PromptDraft) async throws -> [PhonePrompt] {
+        try await promptRequest(draft) { try await api.prompts($0, pid: draft.pid, sid: draft.sid) }
+    }
+
+    func expandPrompt(_ item: PhonePrompt, args: String, for draft: PromptDraft) async throws -> String {
+        try await promptRequest(draft) {
+            try await api.expandPrompt($0, pid: draft.pid, sid: draft.sid, item: item, args: args)
+        }
+    }
+
     func draftRevision(_ id: PhoneDraftID) -> UUID? { drafts[id]?.revision }
 
     func awaitingDraftReceipt(_ id: PhoneDraftID) -> Bool {

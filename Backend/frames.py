@@ -109,9 +109,11 @@ def user_frame(turn: dict) -> dict:
             raise ValueError("无法识别的附件类型")
     if refs:
         parts.append({"type": "text", "text": "".join(refs)})
-    parts.append(
-        {"type": "text", "text": turn["prompt"].strip() or "请查看我附上的内容。"}
-    )
+    if turn.get("_orchestrationVersion"):
+        if turn["prompt"]:
+            parts.append({"type": "text", "text": turn["prompt"]})
+    else:
+        parts.append({"type": "text", "text": turn["prompt"].strip() or "请查看我附上的内容。"})
     return {"type": "user", "message": {"role": "user", "content": parts}}
 
 
@@ -369,6 +371,9 @@ def _count(value) -> int:
 def reduce_frame(t: dict, frame: dict, stage: Path | None = None):
     """Mutate a turn to reflect exactly one complete frame, never an event fragment."""
     kind = frame.get("type")
+    if kind == "control_notice":
+        t["controlNotice"] = frame.get("message", "")
+        return
     if kind == "consult" and t.get("provider") == "deepseek":
         answer = frame.get("answer", "")
         put(t, block(

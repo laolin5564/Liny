@@ -227,6 +227,27 @@ private struct EditorTests {
         try require(draft.text == "草稿一", "local edit redo")
         replace("另一段话")
         try require(view.undoManager?.canUndo == false && view.undoManager?.canRedo == false, "draft isolation")
+        // A keyboard fill followed by an accessibility press can share one AppKit event group.
+        // Undo must keep the review text when removing only the quoted history.
+        let command = "/review 文件"
+        let expanded = "检查文件。"
+        let quoted = expanded + "\n\n> 最近的问答"
+        replace(command)
+        let completion = PromptEditor.CompletionTarget()
+        var input = draft.input
+        input.completionTarget = completion
+        view.bind(input)
+        try require(completion.insert(expanded, replacing: command), "fill a template")
+        try require(completion.insert(quoted, replacing: expanded), "append quoted history")
+        try require(!completion.insert("旧草稿", replacing: command), "a stale result must not change the draft")
+        tick()
+        view.undoManager?.undo()
+        try require(draft.text == expanded && view.string == expanded, "undo just the quoted history")
+        view.undoManager?.undo()
+        try require(draft.text == command && view.string == command, "undo the template separately")
+        view.undoManager?.redo()
+        view.undoManager?.redo()
+        try require(draft.text == quoted && view.string == quoted, "redo both insertions")
         replace(String(repeating: "可滚动的多行输入\n", count: 80))
         try require(draft.height == 184 && view.frame.height > 184, "height cap and scrollable content")
         let longText = draft.text

@@ -10,8 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import FakeMini, Probe, engine, init, result, uid
+from test_engine import FakeMini, LegacyProbe as Probe, engine, init, result, uid
 import crew
+import subagents
 
 ALL = ["claude", "codex", "agy", "grok", "deepseek"]
 
@@ -30,20 +31,24 @@ class Runner(FakeMini):
         self.completed = []
         self.waiting = threading.Event()
         self.barrier = None
+        self.on_planner = None
         self.plan = '[{"index":1,"assignment":"检查样例乙"},{"index":0,"assignment":"检查样例甲"}]'
 
     def dispatch(self, jid, sid, base, message, options):
         super().dispatch(jid, sid, base, message, options)
         prompt = text(message)
-        if "现在只制定工作分工" in prompt:
+        role = options.get("request", {}).get("runtime", {}).get("role")
+        if role == "planner" or "现在只制定工作分工" in prompt:
             tag = "planner"
-        elif "你是本轮受邀的子 Agent" in prompt:
+        elif role == "worker" or "你是本轮受邀的子 Agent" in prompt:
             tag = options.get("provider", "claude")
             if self.barrier:
                 self.barrier.wait(6)
         else:
             tag = "host"
         self.jobs[jid]["tag"] = tag
+        if tag == "planner" and self.on_planner:
+            self.on_planner()
         if tag in self.answers:
             self.edits[jid] = self.answers[tag]
         if tag in self.blocked:
@@ -139,7 +144,7 @@ class RosterTests(unittest.TestCase):
     def test_delivery_distinguishes_protocol_messages_from_actual_work(self):
         member = uid()
         outgoing = "LINY_MESSAGE " + json.dumps(dict(to=member, text="检查中"))
-        row = dict(jid=uid(), phase="done", files=[])
+        row = dict(jid=uid(), phase="done", files=[], _legacyProtocol=True)
         for answer, expected in (
             (outgoing, ""), (outgoing + "\n" + outgoing, ""),
             (outgoing + "\n完成检查", outgoing + "\n完成检查"),
@@ -216,6 +221,15 @@ class RosterTests(unittest.TestCase):
             cards[4]["writeScopes"] = []
             cards[1]["writeScopes"] = ["独立"]
 
+    def test_read_only_scopes_do_not_mask_real_parallel_writers(self):
+        cards = [dict(kind="subagent", memberID=uid(), body=task, writeScopes=["src"])
+                 for task in ("只读：核对样例", "实现组件", "更新测试")]
+        crew.refresh_scopes(dict(mode="edit", blocks=cards))
+        self.assertEqual(cards[0]["scopeWarning"], "")
+        for i in (1, 2):
+            self.assertNotIn(cards[0]["memberID"][:8], cards[i]["scopeWarning"])
+            self.assertIn(cards[3 - i]["memberID"][:8], cards[i]["scopeWarning"])
+
     def test_newly_ready_members_keep_roster_priority_and_diamond_order(self):
         members = [dict(memberID=k, dependencies=list(deps)) for k, deps in
                    [("a", "bd"), ("b", "c"), ("c", ""), ("d", "c"), ("e", "")]]
@@ -239,7 +253,7 @@ class DelegationTests(unittest.TestCase):
         self.start()
 
     def start(self):
-        self.engine = Probe(self.root / "store", self.runner)
+        self.engine = getattr(self, "probe_class", Probe)(self.root / "store", self.runner)
         self.addCleanup(self.engine.stop)
         self.engine.configure_agents(dict(enabled=ALL, deepseekKey="offline-fixture"))
 
@@ -298,7 +312,7 @@ class DelegationTests(unittest.TestCase):
         old = dict(state="sent", requestID=uid())
         parent = dict(crewMessages=[old], blocks=[dict(kind="subagent", memberID=target, state="busy")],
                       _children=[dict(jid=uid(), member=dict(memberID=target))])
-        member, child = dict(memberID=sender), dict(jid=uid())
+        member, child = dict(memberID=sender), dict(jid=uid(), _legacyProtocol=True)
         with patch.object(mail, "directives", return_value=[(request, target, "检查编译日志")]), patch.object(
             self.engine, "save", side_effect=[OSError("temporary"), None]
         ) as save:
@@ -784,7 +798,9 @@ class DelegationTests(unittest.TestCase):
             public = self.engine.history[-1]["turn"]
             notice = public["blocks"][0]["scopeWarning"]
             self.assertEqual(notice.count("循环依赖"), 1)
-            self.assertIn("工作范围重叠", notice)
+            # The first member is read-only and the host itself is in ask mode.
+            # Keep the planner failure, but don't report a possible write collision.
+            self.assertNotIn("工作范围重叠", notice)
             self.assertIn("原需求", notice)
             self.assertNotIn("只读评审", notice)
 
@@ -1252,6 +1268,467 @@ class DelegationTests(unittest.TestCase):
         expected = [(c["memberID"], c["body"], c["detail"]) for c in cards]
         self.assertEqual(reports(review["jid"]), expected[:2])
         self.assertEqual(reports(jid), expected)
+
+    def fixed_parent(self, providers=("codex", "agy")):
+        ids, members = [], []
+        for provider in providers:
+            member_id = uid()
+            ids.append(member_id)
+            members.append(subagents._member(dict(provider=provider, memberID=member_id)))
+        parent = dict(
+            jid=uid(),
+            sid=self.sid,
+            mode="edit",
+            blocks=[],
+            prompt="你来分工",
+            _members=members,
+            _children=[subagents.record(member) for member in members],
+            _choose=0,
+            _planner=subagents.record(
+                subagents._member(dict(provider="deepseek", model="planner"))
+            ),
+        )
+        return parent, ids
+
+    def plan_binding(self, call_id=None, role="host"):
+        return dict(
+            project_id="project",
+            session_id=self.sid,
+            task_id="host-task",
+            attempt_id="attempt-1",
+            call_id=call_id or uid(),
+            role=role,
+        )
+
+    def assert_no_assignments(self, parent):
+        for record in parent["_children"]:
+            self.assertFalse(record["member"].get("assignment"))
+            self.assertNotIn("taskID", record["member"])
+
+    def test_fixed_submit_plan_accepts_complete_plan_atomically(self):
+        parent, (a, b) = self.fixed_parent()
+        args = dict(
+            kind="fixed",
+            host="整合代码并验收",
+            tasks=[
+                dict(
+                    id="build",
+                    assignment="实现甲",
+                    agent=a,
+                    scopes=["Backend/a.py"],
+                    after=[],
+                    read_only=False,
+                ),
+                dict(
+                    id="review",
+                    assignment="只读：复核乙",
+                    agent=b,
+                    scopes=["Backend/b.py"],
+                    after=["build"],
+                    read_only=True,
+                ),
+            ],
+        )
+        receipt = subagents.handle(
+            "submit_plan", args, self.plan_binding("plan-1"), parent=parent
+        )
+        self.assertEqual(receipt["status"], "ok")
+        self.assertEqual(receipt["call_id"], "plan-1")
+        self.assertIsNone(receipt["error"])
+        self.assertEqual(receipt["result"]["count"], 2)
+        members = {r["member"]["memberID"]: r["member"] for r in parent["_children"]}
+        self.assertEqual(members[a]["assignment"], "实现甲")
+        self.assertEqual(members[a]["writeScopes"], ["Backend/a.py"])
+        self.assertFalse(members[a]["readOnly"])
+        self.assertEqual(members[a]["taskID"], "build")
+        self.assertEqual(members[a]["dependencies"], [])
+        self.assertEqual(members[b]["assignment"], "只读：复核乙")
+        self.assertTrue(members[b]["readOnly"])
+        self.assertEqual(members[b]["dependencies"], [a])
+        self.assertEqual(members[b]["writeScopes"], ["Backend/b.py"])
+        self.assertEqual(parent["_hostShare"], "整合代码并验收")
+        self.assertEqual(parent["_planChannel"], "structured")
+        self.assertEqual(parent["_fixedPlan"]["tasks"][1]["after"], ["build"])
+
+    def test_fixed_submit_plan_rejects_unknown_seat_duplicate_id_cycle_and_overlap(self):
+        parent, (a, b) = self.fixed_parent()
+        base = dict(
+            kind="fixed",
+            host="整合并验收",
+            tasks=[
+                dict(
+                    id="one",
+                    assignment="实现甲",
+                    agent=a,
+                    scopes=["Backend/a.py"],
+                    after=[],
+                    read_only=False,
+                ),
+                dict(
+                    id="two",
+                    assignment="实现乙",
+                    agent=b,
+                    scopes=["Backend/b.py"],
+                    after=[],
+                    read_only=False,
+                ),
+            ],
+        )
+        unknown = subagents.handle(
+            "submit_plan",
+            dict(base, tasks=[dict(base["tasks"][0], agent=uid())]),
+            self.plan_binding("unknown"),
+            parent=parent,
+        )
+        self.assertEqual(unknown["status"], "error")
+        self.assertIn("未知席位", unknown["error"])
+        self.assert_no_assignments(parent)
+        self.assertNotIn("_fixedPlan", parent)
+        duplicate = subagents.handle(
+            "submit_plan",
+            dict(
+                base,
+                tasks=[base["tasks"][0], dict(base["tasks"][1], id="one")],
+            ),
+            self.plan_binding("duplicate"),
+            parent=parent,
+        )
+        self.assertEqual(duplicate["status"], "error")
+        self.assertIn("任务 ID 重复", duplicate["error"])
+        self.assert_no_assignments(parent)
+        cycle = subagents.handle(
+            "submit_plan",
+            dict(
+                base,
+                tasks=[
+                    dict(base["tasks"][0], after=["two"]),
+                    dict(base["tasks"][1], after=["one"]),
+                ],
+            ),
+            self.plan_binding("cycle"),
+            parent=parent,
+        )
+        self.assertEqual(cycle["status"], "error")
+        self.assertIn("循环", cycle["error"])
+        self.assert_no_assignments(parent)
+        overlap = subagents.handle(
+            "submit_plan",
+            dict(
+                base,
+                tasks=[
+                    dict(base["tasks"][0], scopes=["Backend/a.py"]),
+                    dict(base["tasks"][1], scopes=["Backend"]),
+                ],
+            ),
+            self.plan_binding("overlap"),
+            parent=parent,
+        )
+        self.assertEqual(overlap["status"], "error")
+        self.assertIn("写入范围重叠", overlap["error"])
+        self.assert_no_assignments(parent)
+        self.assertFalse([b for b in parent["blocks"] if b["kind"] == "subagent"])
+
+    def test_fixed_submit_plan_rejects_missing_host_path_escape_and_member_role(self):
+        parent, (a, b) = self.fixed_parent()
+        tasks = [
+            dict(
+                id="one",
+                assignment="实现甲",
+                agent=a,
+                scopes=["Backend/a.py"],
+                after=[],
+                read_only=False,
+            ),
+            dict(
+                id="two",
+                assignment="实现乙",
+                agent=b,
+                scopes=["Backend/b.py"],
+                after=[],
+                read_only=False,
+            ),
+        ]
+        no_host = subagents.handle(
+            "submit_plan",
+            dict(kind="fixed", host="", tasks=tasks),
+            self.plan_binding("no-host"),
+            parent=parent,
+        )
+        self.assertEqual(no_host["status"], "error")
+        self.assertIn("主持人的职责", no_host["error"])
+        self.assert_no_assignments(parent)
+        escape = subagents.handle(
+            "submit_plan",
+            dict(
+                kind="fixed",
+                host="整合",
+                tasks=[dict(tasks[0], scopes=["../secret"]), tasks[1]],
+            ),
+            self.plan_binding("escape"),
+            parent=parent,
+        )
+        self.assertEqual(escape["status"], "error")
+        self.assertIn("相对路径", escape["error"])
+        self.assert_no_assignments(parent)
+        denied, (member_a, member_b) = self.fixed_parent()
+        member_tasks = [
+            dict(tasks[0], agent=member_a),
+            dict(tasks[1], agent=member_b),
+        ]
+        member = subagents.handle(
+            "submit_plan",
+            dict(kind="fixed", host="整合", tasks=member_tasks),
+            self.plan_binding("member", role="member"),
+            parent=denied,
+        )
+        self.assertEqual(member["status"], "error")
+        self.assertIn("主持人", member["error"])
+        self.assert_no_assignments(denied)
+        forbidden = subagents.handle(
+            "submit_plan",
+            dict(kind="fixed", host="整合", tasks=member_tasks),
+            dict(
+                self.plan_binding("worker"),
+                task_id=denied["_children"][0]["jid"],
+            ),
+            parent=denied,
+        )
+        self.assertEqual(forbidden["status"], "error")
+        self.assert_no_assignments(denied)
+        self.assertNotIn("_planChannel", denied)
+        self.assertNotIn("_planReceipts", denied)
+
+    def test_fixed_submit_plan_is_idempotent_and_rejects_changes(self):
+        parent, (a, b) = self.fixed_parent()
+        args = dict(
+            kind="fixed",
+            host="整合并验收",
+            tasks=[
+                dict(
+                    id="one",
+                    assignment="实现甲",
+                    agent=a,
+                    scopes=["Backend/a.py"],
+                    after=[],
+                    read_only=False,
+                ),
+                dict(
+                    id="two",
+                    assignment="实现乙",
+                    agent=b,
+                    scopes=["Backend/b.py"],
+                    after=["one"],
+                    read_only=False,
+                ),
+            ],
+        )
+        first = subagents.handle(
+            "submit_plan", args, self.plan_binding("call-1"), parent=parent
+        )
+        self.assertEqual(first["status"], "ok")
+        again = subagents.handle(
+            "submit_plan", args, self.plan_binding("call-1"), parent=parent
+        )
+        self.assertEqual(again, {**first, "status": "duplicate"})
+        duplicate = subagents.handle(
+            "submit_plan", args, self.plan_binding("call-2"), parent=parent
+        )
+        self.assertEqual(duplicate["status"], "duplicate")
+        self.assertEqual(duplicate["result"], first["result"])
+        self.assertEqual(len(parent["_children"]), 2)
+        conflict = subagents.handle(
+            "submit_plan",
+            dict(args, host="改变职责"),
+            self.plan_binding("call-1"),
+            parent=parent,
+        )
+        self.assertEqual(conflict["status"], "error")
+        changed = subagents.handle(
+            "submit_plan",
+            dict(args, host="改变职责"),
+            self.plan_binding("call-3"),
+            parent=parent,
+        )
+        self.assertEqual(changed["status"], "error")
+        self.assertIn("计划已提交", changed["error"])
+
+    def test_fixed_plan_uses_read_only_flag_instead_of_text_prefix(self):
+        parent, (a, b) = self.fixed_parent()
+        args = dict(
+            kind="fixed",
+            host="整合并验收",
+            tasks=[
+                dict(
+                    id="one",
+                    assignment="只读：实现甲",
+                    agent=a,
+                    scopes=["Backend/a.py"],
+                    after=[],
+                    read_only=False,
+                ),
+                dict(
+                    id="two",
+                    assignment="复核乙",
+                    agent=b,
+                    scopes=["Backend/b.py"],
+                    after=[],
+                    read_only=True,
+                ),
+            ],
+        )
+        receipt = subagents.handle(
+            "submit_plan", args, self.plan_binding("flag"), parent=parent
+        )
+        self.assertEqual(receipt["status"], "ok")
+        members = {r["member"]["memberID"]: r["member"] for r in parent["_children"]}
+        self.assertEqual(subagents._mode(parent, members[a]), "edit")
+        self.assertEqual(subagents._mode(parent, members[b]), "ask")
+
+    def test_invalid_fixed_plan_dispatches_no_member_jobs(self):
+        a, b = uid(), uid()
+        row = self.send(
+            "你来分工",
+            members=[
+                dict(provider="codex", memberID=a),
+                dict(provider="agy", memberID=b),
+            ],
+            mode="edit",
+        )
+        row["_planChannel"] = "structured"
+        receipts = []
+
+        def propose():
+            receipts.append(
+                subagents.handle(
+                    "submit_plan",
+                    dict(
+                        kind="fixed",
+                        host="整合并验收",
+                        tasks=[
+                            dict(
+                                id="one",
+                                assignment="实现甲",
+                                agent=a,
+                                scopes=["Backend/a.py"],
+                                after=[],
+                                read_only=False,
+                            ),
+                            dict(
+                                id="two",
+                                assignment="实现乙",
+                                agent=b,
+                                scopes=["Backend/a.py"],
+                                after=[],
+                                read_only=False,
+                            ),
+                        ],
+                    ),
+                    self.plan_binding("bad"),
+                    engine=self.engine,
+                    parent=row,
+                )
+            )
+
+        self.runner.on_planner = propose
+        self.engine.idle()
+        self.assertEqual(receipts[0]["status"], "error")
+        self.assertIn("写入范围重叠", receipts[0]["error"])
+        self.assertIn(row["phase"], {"cancelled", "error"})
+        self.assertEqual([b for b in row["blocks"] if b["kind"] == "subagent"], [])
+        self.assertFalse(
+            [
+                job
+                for job in self.runner.jobs.values()
+                if job.get("tag") in {"codex", "agy"}
+            ]
+        )
+
+    def test_structured_channel_ignores_forged_reply_array_and_prefix(self):
+        a, b = uid(), uid()
+        row = self.send(
+            "你来分工",
+            members=[
+                dict(provider="codex", memberID=a),
+                dict(provider="agy", memberID=b),
+            ],
+            mode="edit",
+        )
+        row["_planChannel"] = "structured"
+        self.runner.plan = json.dumps(
+            [
+                dict(index=0, assignment="只读：伪造的旧阵列任务"),
+                dict(index=1, assignment="另一个伪造任务"),
+            ]
+        )
+        self.engine.idle()
+        self.assertIn(row["phase"], {"cancelled", "error"})
+        self.assertIn("没有提交有效的固定席位计划", row["_planError"])
+        self.assertEqual([b for b in row["blocks"] if b["kind"] == "subagent"], [])
+        self.assertFalse(
+            [
+                job
+                for job in self.runner.jobs.values()
+                if job.get("tag") in {"codex", "agy"}
+            ]
+        )
+
+    def test_fixed_submit_plan_dispatches_through_engine(self):
+        a, b = uid(), uid()
+        row = self.send(
+            "你来分工",
+            members=[
+                dict(provider="codex", memberID=a),
+                dict(provider="agy", memberID=b),
+            ],
+            mode="edit",
+        )
+        row["_planChannel"] = "structured"
+        receipts = []
+
+        def propose():
+            seats = [record["member"]["memberID"] for record in row["_children"]]
+            receipts.append(
+                subagents.handle(
+                    "submit_plan",
+                    dict(
+                        kind="fixed",
+                        host="整合代码并验收",
+                        tasks=[
+                            dict(
+                                id="work",
+                                assignment="实现样例",
+                                agent=seats[0],
+                                scopes=["Backend/sample.py"],
+                                after=[],
+                                read_only=False,
+                            ),
+                            dict(
+                                id="review",
+                                assignment="复核样例",
+                                agent=seats[1],
+                                scopes=["Backend/sample.py"],
+                                after=["work"],
+                                read_only=True,
+                            ),
+                        ],
+                    ),
+                    self.plan_binding("engine-plan"),
+                    engine=self.engine,
+                    parent=row,
+                )
+            )
+
+        self.runner.on_planner = propose
+        cards = self.finish(row)
+        self.assertEqual(receipts[0]["status"], "ok")
+        self.assertEqual(len(cards), 2)
+        self.assertEqual([card["body"] for card in cards], ["实现样例", "复核样例"])
+        self.assertEqual(cards[1]["dependencies"], [cards[0]["memberID"]])
+        self.assertTrue(cards[1]["readOnly"])
+        self.assertEqual(self.runner.jobs[cards[0]["id"]]["options"]["mode"], "edit")
+        self.assertEqual(self.runner.jobs[cards[1]["id"]]["options"]["mode"], "ask")
+        self.assertIn("整合代码并验收", row["_hostShare"])
+
 
 class MemberCheckpointRecoveryTests(unittest.TestCase):
     setUp = DelegationTests.setUp

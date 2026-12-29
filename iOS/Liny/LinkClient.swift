@@ -198,6 +198,8 @@ protocol PhoneAPI {
     func session(_ token: String, id: String) async throws -> Conversation
     func pollSession(_ token: String, id: String, known: KnownTurns?) async throws -> SessionUpdate
     func sources(_ token: String, id: String) async throws -> Conversation
+    func prompts(_ token: String, pid: String, sid: String) async throws -> [PhonePrompt]
+    func expandPrompt(_ token: String, pid: String, sid: String, item: PhonePrompt, args: String) async throws -> String
     func diff(_ token: String, id: String, path: String) async throws -> String
     func diff(_ token: String, id: String, path: String, sid: String?, pid: String?) async throws -> String
     func patchVersion(_ token: String, id: String, path: String, sid: String, pid: String) async throws -> String
@@ -209,6 +211,14 @@ protocol PhoneAPI {
 }
 
 extension PhoneAPI {
+    func prompts(_ token: String, pid: String, sid: String) async throws -> [PhonePrompt] {
+        throw LinkFailure.invalidReply
+    }
+
+    func expandPrompt(_ token: String, pid: String, sid: String, item: PhonePrompt, args: String) async throws -> String {
+        throw LinkFailure.invalidReply
+    }
+
     func lookup(_ token: String, requestID: String) async throws -> ReceiptLookup {
         throw LinkFailure.invalidReply
     }
@@ -510,6 +520,29 @@ struct LinkClient: PhoneAPI {
         let result: Conversation = try await request(token, Self.path("/sources", id: id), "GET", Empty())
         guard result.session.id == id else { throw LinkFailure.invalidReply }
         return result
+    }
+
+    func prompts(_ token: String, pid: String, sid: String) async throws -> [PhonePrompt] {
+        struct Directory: Decodable { let items: [PhonePrompt] }
+        let result: Directory = try await request(token, "/prompts", "POST", ["pid": pid, "sid": sid])
+        var seen = Set<String>()
+        for item in result.items {
+            guard !item.id.isEmpty, seen.insert(item.id).inserted, !item.version.isEmpty,
+                item.command.hasPrefix("/"), item.command.count > 1
+            else { throw LinkFailure.invalidReply }
+        }
+        return result.items
+    }
+
+    func expandPrompt(_ token: String, pid: String, sid: String, item: PhonePrompt, args: String) async throws -> String {
+        struct Expansion: Decodable { let text: String }
+        let result: Expansion = try await request(token, "/prompt", "POST", [
+            "pid": pid, "sid": sid, "id": item.id, "version": item.version, "args": args,
+        ])
+        guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw LinkFailure.invalidReply
+        }
+        return result.text
     }
 
     func diff(_ token: String, id: String, path: String) async throws -> String {

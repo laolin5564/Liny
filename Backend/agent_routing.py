@@ -449,11 +449,19 @@ def has_intent(text: str) -> bool:
 
 def codex_speed(provider, source):
     """Preserve an explicit standard speed separately from pre-speed snapshots."""
-    if provider != "codex" or "codexFast" not in source:
+    if provider != "codex":
         return {}
+    result = {}
+    account = source.get("codexAccount", "default")
+    if account != "default":
+        if not isinstance(account, str) or not re.fullmatch("[0-9a-f]{32}", account):
+            raise ValueError("请选择有效的 Codex 账号。")
+        result["codexAccount"] = account
+    if "codexFast" not in source:
+        return result
     if not isinstance(source["codexFast"], bool):
         raise ValueError("请检查 ChatGPT 快速模式设置。")
-    return {"codexFast": source["codexFast"]}
+    return {**result, "codexFast": source["codexFast"]}
 
 
 def _member(provider, preset, model="", assignment=""):

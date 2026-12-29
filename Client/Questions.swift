@@ -3,6 +3,8 @@ import Foundation
 struct ModelQuestion: Codable, Equatable, Identifiable {
     var id, question: String
     var options: [String]
+    var delivery: String?
+    var allowFreeText: Bool?
     var answer: String?
     var dismissed: Bool?
     var pending: Bool { answer == nil && dismissed != true }
@@ -23,7 +25,10 @@ struct InboxQuestion: Equatable, Identifiable {
 }
 
 extension Turn {
-    var needsReply: Bool { phase == "done" && questions?.contains(where: \.pending) == true }
+    var pendingQuestions: [ModelQuestion] {
+        (questions ?? []).filter { $0.pending && ($0.delivery == "live" ? phase == "run" : phase == "done") }
+    }
+    var needsReply: Bool { !pendingQuestions.isEmpty }
 
     private var approvalMemberName: String {
         guard let approvalMemberJID,
@@ -44,14 +49,13 @@ extension Turn {
                     kind: "approval", choices: card.choices, acceptsText: false)
             ]
         }
-        guard phase == "done" else { return [] }
-        return (questions ?? []).filter(\.pending).map { question in
+        return pendingQuestions.map { question in
             InboxQuestion(
                 id: question.id, jid: id, sid: sid, pid: pid, title: question.question,
                 detail: prompt.shortened, member: person, project: name, groupID: groupID ?? "",
                 kind: "clarification",
                 choices: question.options.enumerated().map { .init(id: String($0.offset), label: $0.element) },
-                acceptsText: true)
+                acceptsText: question.allowFreeText ?? true)
         }
     }
 }

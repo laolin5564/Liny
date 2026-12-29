@@ -33,7 +33,7 @@ assert not any(k in os.environ for k in (
     "GROK_WS_URL", "OPENROUTER_API_KEY", "CODEX_CHATGPT_BASE_URL",
 ))
 assert os.environ["HTTP_PROXY"] == "http://local.invalid"
-assert os.environ["CODEX_HOME"] == str(home / ".codex")
+assert os.environ["CODEX_HOME"] == config.get("expected_home", str(home / ".codex"))
 print("not-saved: fake account and runtime diagnostics", file=sys.stderr)
 if args == ["--version"]:
     print(exe + " 1.2.3")
@@ -115,7 +115,12 @@ if exe == "codex":
           modelProvider=params["modelProvider"], approvalPolicy=params["approvalPolicy"],
           approvalsReviewer=params["approvalsReviewer"], sandbox=sandbox,
           cwd=params["cwd"], reasoningEffort=None, activePermissionProfile=None)
-    turn = receive("turn/start")
+    turn, material = receive("thread/inject_items", "turn/start"), []
+    if turn["method"] == "thread/inject_items":
+        assert turn["params"]["threadId"] == sid
+        material = turn["params"]["items"]
+        reply(turn)
+        turn = receive("turn/start")
     inputs = turn["params"]["input"]
     assert turn["params"]["threadId"] == sid
     prompt = "\n".join(part["text"] for part in inputs if part["type"] == "text")
@@ -127,7 +132,7 @@ if exe == "codex":
         assert path.stat().st_mode & 0o777 == 0o600
     record = dict(args=args, prompt=prompt, images=[p.read_bytes().hex() for p in paths],
                   workspace=str(Path.cwd()), method=request["method"], thread=params,
-                  turn=turn["params"])
+                  turn=turn["params"], material=material)
     (home / ("seen-" + Path.cwd().name)).write_text(json.dumps(record))
     if config.get("rpc_error"):
         print(json.dumps({"id": turn["id"],
@@ -139,7 +144,11 @@ if exe == "codex":
         params = request["params"]
         assert params["threadId"] == sid and params["expectedTurnId"] == "turn_1"
         assert params["clientUserMessageId"] == mid
-        text, image = params["input"]
+        if i == 2:
+            text, image, mention = params["input"]
+            assert mention == {"type": "mention", "path": "docs/plan.md", "name": "plan.md"}
+        else:
+            text, image = params["input"]
         assert text == {"type": "text", "text": f"补充 {i}", "text_elements": []}
         path = Path(image["path"])
         assert image["type"] == "localImage" and not path.is_relative_to(Path.cwd())
@@ -170,7 +179,7 @@ if exe == "agy":
     prompt = msg["message"]["content"]
     assert "-p" not in args and "--disable-slash-commands" not in args
 assert "private-prompt" in prompt and "private-prompt" not in str(args)
-assert prompt.startswith("role=worker")
+assert prompt.startswith("role=worker") == (not config.get("structured"))
 assert os.getpid() == os.getpgrp()
 images = [Path(args[i+1]).read_bytes().hex() for i,x in enumerate(args) if x == "--image"]
 if "--add-dir" in args:
@@ -181,7 +190,8 @@ if "--add-dir" in args:
         assert image.suffix in (".png", ".jpg") and str(image) in prompt
         assert image.stat().st_mode & 0o777 == 0o600
         images.append(image.read_bytes().hex())
-record = dict(args=args, images=images, prompt=prompt, workspace=str(Path.cwd()))
+record = dict(args=args, images=images, prompt=prompt, workspace=str(Path.cwd()),
+              reply_bytes=os.environ.get("GROK_MAX_MCP_OUTPUT_BYTES"))
 (home / ("seen-" + Path.cwd().name)).write_text(json.dumps(record))
 print("not-saved: unstructured banner")
 sid = args[args.index("--session-id")+1] if "--session-id" in args else config["sid"]
@@ -324,7 +334,23 @@ def agy():
     ]
 
 
-def grok():
+def grok(reason="EndTurn"):
+    """As recorded from Grok 0.2.93, which reports neither its tools nor its usage."""
+    return [
+        dict(type="thought", data="not-saved"),
+        dict(type="text", data="先看"),
+        dict(type="text", data="文件。"),
+        dict(type="thought", data="not-saved"),
+        dict(type="text", data="\n"),
+        dict(type="text", data="Grok "),
+        dict(type="text", data="回复"),
+        dict(type="auto_compact_completed", message="not-saved"),
+        dict(type="end", stopReason=reason, sessionId="SESSION_ID", requestId="not-saved"),
+    ]
+
+
+def grok_messages():
+    """Whole messages with their tools, in case a version reports them."""
     return [
         dict(
             type="system",
@@ -622,6 +648,20 @@ class ProviderTests(unittest.TestCase):
             [77, 6, 14, 3],
         )
 
+    def test_managed_home_reaches_login_and_turn_and_does_not_change_default(self):
+        self.stage = self.home / "Runs" / uuid.uuid4().hex
+        self.stage.mkdir(parents=True)
+        for account in ("a"*32, "b"*32):
+            path = self.home / "CodexAccounts" / account
+            path.mkdir(parents=True)
+            self.config(expected_home=str(path))
+            self.invoke(codexAccount=account)
+            self.assertEqual(self.record()["method"], "thread/start")
+            self.assertEqual(os.environ["CODEX_HOME"], str(self.home / ".codex"))
+        self.config()
+        self.invoke()
+        self.assertEqual(self.record()["method"], "thread/start")
+
     def test_codex_speed_override_is_scoped_to_new_turns(self):
         for fast, tier in ((True, "priority"), (False, "default"), (None, None)):
             for resume in (False, True):
@@ -681,6 +721,71 @@ class ProviderTests(unittest.TestCase):
         self.invoke()
         self.assertLess(time.monotonic() - started, 4)
         self.assertEqual(self.reduced()["blocks"][-1]["body"], "完成 📘")
+
+    def test_versioned_cli_preserves_body_and_discovers_internal_tools(self):
+        original = "  private-prompt 中文\n\n继续  "
+        req = dict(version=1, user=dict(text=original, attachments=[]),
+                   runtime=dict(instructions="仅处理测试", role="host", mode="agent"),
+                   context=[], capabilities=dict(internal_tools=True))
+        identity = dict(project_id="demo", session_id=self.sid, task_id="t", attempt_id="a", role="host")
+        for provider, events in (("codex", codex()), ("agy", agy()), ("grok", grok())):
+            with self.subTest(provider=provider):
+                self.config(events, structured=True)
+                self.invoke(provider, request=req, mode="agent", control_identity=identity)
+                seen = self.record()
+                self.assertEqual(seen["prompt"], original)
+                self.assertNotIn("m.sock", seen["prompt"])
+                if provider == "codex":
+                    self.assertIn("仅处理测试", seen["thread"]["developerInstructions"])
+                    self.assertTrue(any(arg.startswith("mcp_servers.liny=") for arg in seen["args"]))
+                if provider == "grok":
+                    self.assertIn("--rules", seen["args"])
+        # Without this approval the first call to one of these tools ends the run.
+        for mode in ("ask", "edit", "agent"):
+            self.config(grok(), structured=True)
+            self.invoke("grok", request=req, mode=mode, control_identity=identity)
+            args = self.record()["args"]
+            self.assertIn(("--allow", "MCPTool(liny__*)"), list(zip(args, args[1:])))
+
+    def test_long_material_is_not_cut_by_the_cli(self):
+        said = "首页用蓝底"
+        context = [dict(source="conversation_history", kind="history_entry",
+                        data=dict(role="user", text=said + "整理" * 20_000))]
+        req = dict(version=1, user=dict(text="private-prompt", attachments=[]),
+                   runtime=dict(instructions="仅处理测试", role="host", mode="agent"),
+                   context=context, capabilities=dict(internal_tools=True))
+        identity = dict(project_id="demo", session_id=self.sid, task_id="t", attempt_id="a", role="host")
+        for provider, events in (("codex", codex()), ("grok", grok())):
+            self.config(events, structured=True)
+            self.invoke(provider, request=req, mode="agent", control_identity=identity)
+            seen = self.record()
+            self.assertEqual(seen["prompt"], "private-prompt")
+            if provider == "codex":
+                [message] = seen["material"]
+                self.assertEqual(message["role"], "assistant")
+                self.assertIn(context[0]["data"]["text"], message["content"][0]["text"])
+            else:
+                self.assertGreater(
+                    int(seen["reply_bytes"]), len(json.dumps(context, ensure_ascii=False).encode())
+                )
+        # Turns without Liny's own tools keep the CLI's default.
+        self.config(grok())
+        self.invoke("grok", mode="agent")
+        self.assertIsNone(self.record()["reply_bytes"])
+
+    def test_raised_tool_result_limit_follows_the_round_and_stays_bounded(self):
+        protocol = cli._protocol("grok")
+
+        def limit(text):
+            request = dict(context=[dict(source="user", kind="file", data=dict(text=text))])
+            [(name, value)] = cli._reply_limit(protocol, "grok", "", request).items()
+            self.assertEqual(name, "GROK_MAX_MCP_OUTPUT_BYTES")
+            return int(value)
+
+        self.assertEqual(limit("短"), 48_000)
+        self.assertTrue(90_000 < limit("蓝" * 30_000) < 100_000)
+        self.assertEqual(limit("x" * 5_000_000), cli.providers.reply_chars("grok") * 3)
+        self.assertEqual(cli._reply_limit(cli._protocol("agy"), "agy", "", dict(context=[])), {})
 
     def test_codex_only_adds_liny_mcp_in_development_mode(self):
         with (
@@ -791,13 +896,21 @@ class ProviderTests(unittest.TestCase):
                     settings = json.loads(args[args.index("--settings") + 1])
                     self.assertEqual(settings["permissions"]["deny"], ["command(*)"])
                 else:
-                    self.assertEqual(args[args.index("--disallowed-tools") + 1], "Bash")
+                    # Grok ignores its own permission modes. The names are its internal
+                    # ones, and an unknown name keeps it from starting at all.
+                    look = "read_file,list_dir,grep"
+                    self.assertEqual(args[args.index("--tools") + 1], look + ",search_replace")
+                    self.assertEqual(args[args.index("--allow") + 1], "Edit")
+                    self.invoke(name, mode="ask")
+                    args = self.record()["args"]
+                    self.assertEqual(args[args.index("--tools") + 1], look)
+                    self.assertNotIn("--allow", args)
                 self.events.clear()
                 self.invoke(name, mode="agent")
                 args = self.record()["args"]
                 self.assertNotIn("shell_tool", args)
                 self.assertNotIn("--settings", args)
-                self.assertNotIn("--disallowed-tools", args)
+                self.assertNotIn("--tools", args)
 
     def test_codex_steers_persist_in_order_and_only_native_acceptance_confirms(self):
         runner = localrun.LocalRunner(self.home)
@@ -830,6 +943,10 @@ class ProviderTests(unittest.TestCase):
                     ]
                 )
             )
+            if i == 2:
+                message.update(version=1, user=dict(text=f"补充 {i}", attachments=[
+                    dict(kind="image", inline=True), dict(kind="reference", path="docs/plan.md")]))
+                message["message"]["content"].insert(0, dict(type="text", text="项目中的文件或文件夹：docs/plan.md"))
             self.assertTrue(runner.steer(jid, mid, message))
             runner = localrun.LocalRunner(self.home)
             if i < 2:
@@ -919,7 +1036,7 @@ class ProviderTests(unittest.TestCase):
             (turn["steps"], turn["duration"], turn["cachedTokens"]), (2, 2375, 2)
         )
 
-    def test_grok_mock_prompt_file_native_id_resume_and_tools(self):
+    def test_grok_mock_prompt_file_native_id_and_resume(self):
         self.config(grok())
         self.assertEqual(
             [i["id"] for i in cli.probe("grok")["models"]],
@@ -931,8 +1048,8 @@ class ProviderTests(unittest.TestCase):
         self.assertFalse(Path(args[args.index("--prompt-file") + 1]).exists())
         turn = self.reduced()
         self.assertEqual(args[args.index("--session-id") + 1], turn["native"])
-        self.assertEqual([b["body"] for b in turn["blocks"]], ["ls", "Grok 回复"])
-        self.assertEqual(turn["blocks"][0]["detail"], "ok")
+        # New reasoning starts a new message. The reasoning itself is never shown.
+        self.assertEqual([b["body"] for b in turn["blocks"]], ["先看文件。", "Grok 回复"])
         self.events.clear()
         self.config(grok(), sid=turn["native"])
         self.invoke("grok", native=turn["native"], resume=True)
@@ -959,9 +1076,13 @@ class ProviderTests(unittest.TestCase):
                 ],
                 0,
             ),
+            ("grok", grok()[:-1], 0),
+            ("grok", grok("MaxTokens"), 0),
+            ("grok", grok()[:-1] + [dict(type="error", message="not-saved")], 1),
+            ("grok", [grok()[0], grok()[-1]], 0),
             (
                 "grok",
-                grok()[:-1] + [dict(type="result", is_error=True, result="not-saved")],
+                grok_messages()[:-1] + [dict(type="result", is_error=True, result="not-saved")],
                 0,
             ),
         ]
@@ -976,11 +1097,23 @@ class ProviderTests(unittest.TestCase):
                 )
                 self.assertNotIn("result", [x["type"] for x in self.events])
 
+    def test_grok_that_needs_an_approval_says_so_instead_of_passing_off_half_a_reply(self):
+        for reason in ("Cancelled", "cancelled"):
+            self.events.clear()
+            self.config(grok(reason))
+            with self.assertRaisesRegex(cli.PublicError, "需要确认的操作"):
+                self.invoke("grok")
+            self.assertNotIn("result", [x["type"] for x in self.events])
+
     def test_resume_rejects_unavailable_or_mismatched_native(self):
         for native in ("", "--last", str(uuid.uuid4())):
             with self.assertRaises(cli.PublicError):
                 self.invoke(native=native, resume=True)
         self.assertEqual(self.events, [])
+        self.config([*grok()[:-1], dict(grok()[-1], sessionId=str(uuid.uuid4()))])
+        with self.assertRaisesRegex(cli.PublicError, "会话编号"):
+            self.invoke("grok", native=self.sid, resume=True)
+        self.assertNotIn("result", [x["type"] for x in self.events])
 
     def test_cancel_before_spawn(self):
         self.invoke(stop=lambda: True)
@@ -1166,7 +1299,7 @@ class ProviderStreamTests(unittest.TestCase):
     def test_grok_early_result_and_replayed_use_do_not_leave_a_busy_tool(self):
         events = []
         stream = cli.Stream("grok", "", "", events.append, prefix="next-")
-        _, call, result, _, _ = grok()
+        _, call, result, _, _ = grok_messages()
         for frame in (result, call, call, result):
             stream.line(json.dumps(frame))
         self.assertEqual([e["type"] for e in events], ["assistant", "user"])

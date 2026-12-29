@@ -59,7 +59,8 @@
   window.miniRequest = async (path, options = {}) => {
     // An intercepted Fetch can still be waiting for the old network's
     // blocking read after WebView has suspended or switched networks.
-    const signal = options.method === "POST" ? null : options.signal;
+    const lookup = path === "/prompts" || path === "/prompt";
+    const signal = options.method === "POST" && !lookup ? null : options.signal;
     if (signal?.aborted) throw Error("读取已取消。");
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
       b => b.toString(16).padStart(2, "0")).join("");

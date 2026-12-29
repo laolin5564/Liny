@@ -156,7 +156,7 @@ def run(workspace, stage, message, options, emit, cancelled, *, profile):
     import provider_registry as providers
     from custom_api_http import Steered, events
     from custom_api_wire import payload, reply
-    from deepseek import Chat, _user
+    from deepseek import Chat, _user, control_options, initial_messages
     from deepseek_context import History, history_budget
     from deepseek_tools import Tools
 
@@ -183,11 +183,10 @@ def run(workspace, stage, message, options, emit, cancelled, *, profile):
         user = _user(message)
     except (TypeError, ValueError, KeyError, PublicError):
         raise PublicError("当前模型不支持该附件。") from None
-    messages = history.quote(history_budget(budget, user))
+    messages = initial_messages(history, history_budget(budget, user), user, options)
     history.messages.clear()
-    messages.append(user)
     tools_context = (
-        Tools(workspace, stage, mode, cancelled, budget=budget, history=history, provider=provider)
+        Tools(workspace, stage, mode, cancelled, budget=budget, history=history, provider=provider, **control_options(options))
         if profile["tools"] else contextlib.nullcontext()
     )
     try:
@@ -216,7 +215,7 @@ def run(workspace, stage, message, options, emit, cancelled, *, profile):
                     break
                 elif text := answer["content"]:
                     chat.followups.append({"role": "assistant", "content": text})
-                    messages.append({"role": "user", "content": "引导前助手已输出的内容：\n" + text})
+                    messages.append({"role": "assistant", "content": text})
             if cancelled():
                 return
         row = {"previous": previous, "user": user, "answer": answer["content"]}

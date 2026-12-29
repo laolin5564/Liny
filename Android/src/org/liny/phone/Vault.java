@@ -6,6 +6,9 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import org.json.JSONObject;
+import org.json.JSONArray;
+import java.util.Map;
+import java.util.TreeSet;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -19,13 +22,24 @@ import javax.crypto.spec.GCMParameterSpec;
 /** Encrypted private storage. Address migration keeps pending work tied to the same device token. */
 final class Vault {
     private static final String KEY = "org.liny.phone.v1";
-    final PairingState pairing = PairingState.current();
+    final PairingState pairing;
+    final String host;
+    // Existing installations retain their exact keys, including the draft,
+    // cancelled IDs and image references. New profiles add disjoint keys.
+    private static final String ORIGINAL = "first";
+    private static String field(String name, String id) {
+        return ORIGINAL.equals(id) ? name : name + "." + id;
+    }
     final File imageFolder;
     private final SharedPreferences prefs, cancelled;
 
     Vault(Context context) {
         imageFolder = new File(context.getNoBackupFilesDir(), "draft-images");
         prefs = context.getSharedPreferences("liny", Context.MODE_PRIVATE);
+        pairing = PairingState.current();
+        synchronized (pairing) {
+            host = prefs.getString("selected", ORIGINAL);
+        }
         // A small cancellation can still fit when rewriting all work cannot.
         cancelled = context.getSharedPreferences("liny-cancelled", Context.MODE_PRIVATE);
     }
@@ -69,51 +83,106 @@ final class Vault {
         return box.doFinal(bytes, 12, bytes.length - 12);
     }
 
-    PhoneLink link() throws Exception {
-        String raw = open(prefs, "link", "link");
+    PhoneLink link() throws Exception { return link(host); }
+
+    PhoneLink link(String id) throws Exception {
+        if (!pairing.isCurrent() || !valid(id)) return null;
+        String raw = open(prefs, field("link", id), field("link", id));
         if (raw == null) return null;
         JSONObject json = new JSONObject(raw);
         return new PhoneLink(json.getString("origin"), json.getString("token"));
     }
 
-    // Called under the pairing monitor. Android updates SharedPreferences in
-    // memory even if the disk write fails. Keep the previous identity active
-    // on failure, including its cancellation slot and persisted work.
+    static boolean valid(String id) {
+        return id != null && (ORIGINAL.equals(id) || id.matches("[a-f0-9-]{36}"));
+    }
+
+    private TreeSet<String> hostIDs() {
+        TreeSet<String> ids = new TreeSet<>();
+        for (String key : prefs.getAll().keySet()) {
+            if ("link".equals(key)) ids.add(ORIGINAL);
+            else if (key.startsWith("link.") && valid(key.substring(5))) ids.add(key.substring(5));
+        }
+        return ids;
+    }
+
+    String list() throws Exception {
+        JSONArray rows = new JSONArray();
+        for (String id : hostIDs()) {
+            try {
+                PhoneLink device = link(id);
+                if (device == null) continue;
+                String alias = open(prefs, field("alias", id), field("alias", id));
+                rows.put(new JSONObject().put("id", id).put("active", id.equals(host))
+                    .put("address", device.origin).put("alias", alias == null ? "" : alias)
+                    .put("number", prefs.getString(field("number", id), "1")));
+            } catch (Exception ignored) { /* A damaged key must not hide the other computers. */ }
+        }
+        return rows.toString();
+    }
+
+    boolean rename(String id, String name) throws Exception {
+        if (!valid(id) || link(id) == null) return false;
+        String key = field("alias", id);
+        return write(prefs, key, key, name.trim());
+    }
+
+    // SharedPreferences changes in memory even on a failed disk commit. All
+    // values in this file are strings. Restore the directory and work together.
     private boolean commitConnection(SharedPreferences.Editor edit) {
-        String oldLink = prefs.getString("link", null);
-        String oldWork = prefs.getString("work", null);
-        String oldSlot = prefs.getString("cancelledSlot", null);
+        Map<String, ?> previous = prefs.getAll();
         if (edit.commit()) return true;
-        prefs.edit().putString("link", oldLink).putString("work", oldWork).putString("cancelledSlot", oldSlot).commit();
+        SharedPreferences.Editor undo = prefs.edit().clear();
+        for (Map.Entry<String, ?> entry : previous.entrySet())
+            undo.putString(entry.getKey(), (String) entry.getValue());
+        undo.commit();
         return false;
     }
 
-    boolean save(long attempt, PhoneLink link, boolean keepWork) throws Exception {
-        String json = new JSONObject().put("origin", link.origin).put("token", link.token).toString();
-        String connection = seal("link", json);
-        if (keepWork) {
-            return pairing.migrate(attempt, pending -> {
-                // Create a fresh editor on every preparation. A completed write
-                // during encryption means we must leave the work field intact.
-                SharedPreferences.Editor edit = prefs.edit().putString("link", connection);
-                if (pending != null) edit.putString("work", pending.isEmpty() ? null : seal("work:" + link.token, pending));
-                return () -> commitConnection(edit);
-            });
-        }
-        // Rotate the cancellation slot atomically with the new pairing. Even
-        // interruption before the second file is cleared cannot revive old IDs.
-        String slot = UUID.randomUUID().toString();
-        return pairing.save(attempt, () -> {
-            SharedPreferences.Editor edit = prefs.edit().putString("link", connection).putString("cancelledSlot", slot).remove("work");
-            if (!commitConnection(edit)) return false;
-            cancelled.edit().clear().commit();
-            ImageStore.clear(imageFolder);
-            return true;
+    // Retire all previous renderers and persist the last IME edit to its
+    // original slot under DraftWriter's disk -> writer -> pairing barrier.
+    private boolean activate(long attempt, String id, String connection) throws Exception {
+        return pairing.migrate(attempt, pending -> {
+            SharedPreferences.Editor edit = prefs.edit().putString("selected", id);
+            if (pending != null) {
+                PhoneLink original = link();
+                if (original == null) throw new IllegalStateException("无法保存原电脑的草稿。");
+                edit.putString(field("work", host), pending.isEmpty() ? null : seal("work:" + original.token, pending));
+            }
+            if (connection != null) {
+                edit.putString(field("link", id), connection);
+                if (!ORIGINAL.equals(id) && !prefs.contains(field("link", id))) {
+                    int number = Integer.parseInt(prefs.getString("lastNumber", "1")) + 1;
+                    edit.putString("lastNumber", Integer.toString(number));
+                    edit.putString(field("number", id), Integer.toString(number));
+                }
+            }
+            return () -> commitConnection(edit);
         });
     }
 
+    boolean select(String id) throws Exception {
+        return link(id) != null && activate(pairing.begin(), id, null);
+    }
+
+    boolean save(long attempt, PhoneLink link, boolean keepWork) throws Exception {
+        String id = host;
+        if (!keepWork) {
+            if (prefs.contains(field("link", host))) id = UUID.randomUUID().toString();
+            // Repeated scans of the same pairing must not fork its drafts.
+            for (String saved : hostIDs()) {
+                try {
+                    PhoneLink previous = link(saved);
+                    if (previous != null && previous.token.equals(link.token)) { id = saved; break; }
+                } catch (Exception ignored) {}
+            }
+        }
+        String json = new JSONObject().put("origin", link.origin).put("token", link.token).toString();
+        return activate(attempt, id, seal(field("link", id), json));
+    }
+
     String readWork(PhoneLink link) {
-        try { return open(prefs, "work", "work:" + link.token); }
+        try { return open(prefs, field("work", host), "work:" + link.token); }
         catch (Exception inaccessible) { return null; }
     }
 
@@ -123,7 +192,7 @@ final class Vault {
 
     // Existing installations have neither the slot nor the separate file.
     // null means no cancellations, "" means the caller needs to retry the read.
-    private String cancelledSlot() { return prefs.getString("cancelledSlot", "ids"); }
+    private String cancelledSlot() { return ORIGINAL.equals(host) ? prefs.getString("cancelledSlot", "ids") : host; }
 
     String readCancelled(PhoneLink link) {
         if (!pairing.isCurrent()) return "";
@@ -139,7 +208,7 @@ final class Vault {
     }
 
     private boolean writeWork(PhoneLink link, String work) {
-        return write(prefs, "work", "work:" + link.token, work);
+        return write(prefs, field("work", host), "work:" + link.token, work);
     }
 
     private boolean write(SharedPreferences store, String field, String label, String value) {
@@ -156,9 +225,19 @@ final class Vault {
     // original identity before another bridge can save its next draft.
     boolean clear() {
         return pairing.clear(() -> {
-            if (!commitConnection(prefs.edit().clear())) return false;
-            cancelled.edit().clear().commit();
-            ImageStore.clear(imageFolder);
+            String slot = cancelledSlot();
+            ImageStore images = null;
+            try { if (link() != null) images = new ImageStore(this, link()); }
+            catch (Exception ignored) {}
+            TreeSet<String> remaining = hostIDs();
+            remaining.remove(host);
+            SharedPreferences.Editor edit = prefs.edit().remove(field("link", host))
+                .remove(field("work", host)).remove(field("alias", host)).remove(field("number", host))
+                .putString("selected", remaining.isEmpty() ? ORIGINAL : remaining.first());
+            if (ORIGINAL.equals(host)) edit.remove("cancelledSlot");
+            if (!commitConnection(edit)) return false;
+            cancelled.edit().remove(slot).commit();
+            if (images != null) images.clearPairing();
             return true;
         });
     }

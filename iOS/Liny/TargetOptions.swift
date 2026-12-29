@@ -44,8 +44,7 @@ extension Target {
         result.memberID = memberID
         result.followUpJID = followUpJID
         if let dependencies, !dependencies.isEmpty { result.dependencies = dependencies }
-        let scopes = (writeScopes ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let scopes = trimmedScopes
         if !scopes.isEmpty { result.writeScopes = scopes }
         return result
     }
@@ -311,6 +310,12 @@ struct ModelSettings: View {
     }
 
     var body: some View {
+        if let accounts = provider?.accounts, target.botID.isEmpty, target.followUpJID == nil {
+            Picker("账号", selection: Binding(get: { target.codexAccount ?? provider?.defaultAccount ?? "default" },
+                                          set: { target.codexAccount = $0 })) {
+                ForEach(accounts) { account in Text(account.title).tag(account.id) }
+            }.accessibilityIdentifier("codexAccount." + identifier)
+        }
         modelPicker.accessibilityIdentifier("model." + identifier)
         effortPicker
         if provider?.offersFast(for: target) == true {

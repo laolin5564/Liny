@@ -87,12 +87,14 @@ public final class MainActivity extends PhoneActivity {
         super.onSaveInstanceState(state);
     }
 
-    private void pair() {
+    private void pair() { pair(false); }
+
+    private void pair(boolean addHost) {
         if (editing || isFinishing() || isDestroyed()) return;
         editing = true;
         cancelBacks();
         if (client != null) client.deactivate();
-        startActivityForResult(new Intent(this, PairActivity.class), PAIR);
+        startActivityForResult(new Intent(this, PairActivity.class).putExtra("addHost", addHost), PAIR);
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -351,11 +353,11 @@ public final class MainActivity extends PhoneActivity {
         final String method, path, json;
         final AtomicBoolean claimed = new AtomicBoolean();
         final PhoneLink.Read read;
-        Request(String method, String path, String json) {
+        Request(String method, String path, String json, boolean reading) {
             this.method = method;
             this.path = path;
             this.json = json;
-            read = "GET".equals(method) ? new PhoneLink.Read() : null;
+            read = reading ? new PhoneLink.Read() : null;
         }
     }
 
@@ -386,10 +388,11 @@ public final class MainActivity extends PhoneActivity {
             if (!connected()) { disconnected(); return false; }
             if (!id.matches("[a-f0-9]{32}")) return false;
             String route = path.split("\\?", 2)[0];
-            boolean read = "GET".equals(method) && route.matches("/(state|session|diff|sources|receipt)");
+            boolean read = PhoneLink.promptRead(method, path) || "GET".equals(method) && (route.matches("/(state|session|diff|sources|receipt)")
+                || path.startsWith("/computer/") && Vault.valid(path.substring(10)));
             boolean write = "POST".equals(method) && path.matches("/(send|send-images|work|compose|answer|action|revoke)");
             if (!read && !write) return false;
-            return staged.putIfAbsent(id, new Request(method, path, body)) == null;
+            return staged.putIfAbsent(id, new Request(method, path, body, read)) == null;
         }
         private synchronized void deactivate() {
             active = false;
@@ -448,6 +451,32 @@ public final class MainActivity extends PhoneActivity {
             if (!connected() || !ImageStore.valid(id)) return false;
             runOnUiThread(() -> { if (client == this && connected()) imageInput.pick(id); });
             return true;
+        }
+        @JavascriptInterface public String computers() {
+            try { if (connected()) return vault.list(); }
+            catch (Exception unavailable) {}
+            return "[]";
+        }
+        @JavascriptInterface public boolean renameComputer(String id, String name) {
+            try { return connected() && vault.rename(id, name); }
+            catch (Exception unavailable) { return false; }
+        }
+        @JavascriptInterface public void addComputer() {
+            runOnUiThread(() -> { if (resumed && client == this && connected()) pair(true); });
+        }
+        @JavascriptInterface public boolean selectComputer(String id, String sid) {
+            try {
+                if (!connected()) return false;
+                PhoneLink selected = vault.link(id);
+                if (selected == null || !vault.select(id)) return false;
+                runOnUiThread(() -> {
+                    if (client != this || isFinishing() || isDestroyed()) return;
+                    sessionOwner = ownerFor(selected);
+                    session = sid == null ? "" : sid;
+                    open();
+                });
+                return true;
+            } catch (Exception unavailable) { return false; }
         }
         @JavascriptInterface public void settings() {
             runOnUiThread(() -> { if (resumed && client == this && connected()) pair(); });
@@ -573,6 +602,16 @@ public final class MainActivity extends PhoneActivity {
             if (req == null || !req.claimed.compareAndSet(false, true)) return error(503, "连接已更新。");
             try {
                 if (!connected()) return error(503, "连接已更新。");
+                // Other computers expose only their catalog. Fetching a
+                // conversation could mark it read. Writes always go through
+                // a freshly selected client and its own encrypted outbox.
+                if (req.path.startsWith("/computer/") && "GET".equals(req.method)) {
+                    PhoneLink device = vault.link(req.path.substring(10));
+                    if (device == null) return error(404, "电脑已移除。");
+                    JSONObject catalog = device.request("GET", "/state", new JSONObject(), req.read);
+                    if (!connected() || staged.get(id) != req) return error(503, "连接已更新。");
+                    return json(200, catalog.toString());
+                }
                 JSONObject body = new JSONObject(req.json);
                 photos.prepare(req.path, body);
                 if (!connected() || staged.get(id) != req) return error(503, "连接已更新。");

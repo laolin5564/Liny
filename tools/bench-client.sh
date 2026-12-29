@@ -42,6 +42,9 @@ build_variant() (
   core=(Client/{Workspace,Connection,Models,ConversationTitle,ImagePayload,InboxIndex,Handoff,Agents,Routine,RoutineRunner,ReviewNotes,PhoneLink,TeamPresets,TeamFlow,WebAnnotations,UsageSummary,Discovery,HistoryImport,QuotaModels,ToolProfiles,BoardIndex,ProjectMemory,Questions,AgentCapabilities,SessionReferences,PhoneWire}.swift)
   # Older session snapshots can predate the model-source feature.
   if [[ -f Client/ModelSources.swift ]]; then core+=(Client/ModelSources.swift); fi
+  if [[ -f Client/ProjectWorkflows.swift ]]; then
+    core+=(Client/{QuickActions,PromptTemplates,ProjectWorkflows}.swift)
+  fi
   if (( desktop )); then
     flags+=(-D LINY_BENCH_ROUND_FIND)
     core=()

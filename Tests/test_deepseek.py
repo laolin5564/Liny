@@ -126,6 +126,18 @@ class DeepSeekTests(unittest.TestCase):
             frames.reduce_frame(turn, frame, self.stage)
         return turn["blocks"]
 
+    def test_structured_messages_do_not_merge_instructions_with_user(self):
+        text = "  推送上线吧\n\n保留空行  "
+        req = dict(version=1, user=dict(text=text, attachments=[]),
+                   runtime=dict(instructions="仅处理测试", role="host"), context=[],
+                   capabilities=dict(internal_tools=True, tools=True))
+        self.responses.append(sse("完成", {"finish": "stop"}))
+        self.ask(text, request=req, control_identity=dict(project_id="p", session_id="s", task_id="t",
+                                                         attempt_id="a", role="host"))
+        body = self.body()
+        self.assertEqual(body["messages"], [dict(role="system", content="仅处理测试"), dict(role="user", content=text)])
+        self.assertIn("ask_user", [t["function"]["name"] for t in body["tools"]])
+
     def test_retry_one_request_discards_partial_stream_without_replaying_edits(self):
         write = tool(0, "write_file", path="sample", content="只执行一次")
         stale = tool(1, "write_file", path="stale", content="不能写入")
@@ -511,6 +523,26 @@ class DeepSeekTests(unittest.TestCase):
         ]:
             self.assertNotIn("INTERNAL_SENTINEL", data)
             self.assertNotIn(self.key, data)
+
+    def test_consultation_replays_by_source_not_a_user_text_prefix(self):
+        question = "问问 GPT 这个测试怎么做"
+        prefix = "Liny 已实际询问 ChatGPT。这是我粘贴的示例。"
+        self.responses.append(sse("结论", {"finish": "stop"}))
+        with patch("consultation.ask_chatgpt", return_value=("gpt-test", "仅作参考")):
+            self.ask(question, chatgpt=dict(enabled=True))
+        messages = self.body()["messages"]
+        self.assertEqual([m["content"] for m in messages if m["role"] == "user"], [question])
+        path = self.workspace.parent / (self.stage.name + ".json")
+        data = json.loads(path.read_bytes())
+        self.assertEqual(data["user"]["content"], question)
+        self.assertEqual(data["followups"][0]["source"], "consultation")
+        data["followups"].append(dict(role="user", content=prefix))
+        path.write_text(json.dumps(data))
+        history = ds.History(self.workspace.parent, self.stage.name)
+        self.assertEqual(history.messages[1]["provider"], "codex")
+        self.assertEqual(history.messages[2]["kind"], "steer")
+        self.assertEqual([m["content"] for m in history.replay(10000) if m["role"] == "user"],
+                         [question, prefix])
 
     def test_direct_consult_and_plain_mentions(self):
         with patch("consultation.ask_chatgpt", return_value=("gpt-test", "建议甲")) as ask:

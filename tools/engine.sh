@@ -22,5 +22,7 @@ fi
   --paths "$repo/Backend" --add-data "$repo/Backend/remote/control.pl:remote" \
   --add-data "$repo/Backend/remote/worker.pl:remote" --add-data "$repo/Backend/remote/discover.pl:remote" \
   --add-data "$repo/Backend/remote/history.pl:remote" \
+  --add-data "$repo/docs/Swarm.md:docs" --add-data "$repo/docs/TeamWorkflow.md:docs" \
+  --add-data "$repo/docs/Multi-Model-Orchestration.md:docs" \
   --distpath "$dest/bin" --workpath "$dest/cache" --specpath "$dest/cache" \
   "$repo/Backend/engine.py"

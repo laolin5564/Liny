@@ -431,6 +431,17 @@ private struct TaskForm: View {
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
+                if catalog.promptTemplates == true {
+                    PhonePromptButton(pid: draft.pid, sid: "", focused: $writing) { text, selection in
+                        var updated = draft
+                        updated.prompt = text
+                        updated.selection = selection
+                        draft = updated
+                    }
+                    .disabled(composing || submitting || retry != nil)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
                 if !store.newTaskDrafts.isEmpty { draftMenu }
             }
             ToolbarItem(placement: .confirmationAction) {

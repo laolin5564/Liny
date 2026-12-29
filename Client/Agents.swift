@@ -375,13 +375,18 @@ final class DraftRoutingCache {
             bridge.post(["op": "providers", "provider": id])
         }
     }
+    func accountInfo(_ o: Options) -> AgentInfo {
+        if let id = o.accountID, isEnabled("codex"), let account = profileInfo[id] { return account }
+        return info(o.agent)
+    }
+
     func modelName(_ o: Options) -> String {
         if o.agent == "claude" { return catalog.title(o.model) }
         if isEnabled(o.agent), let profile = source(o.agent) {
             let id = o.model.isEmpty ? profile.models.first ?? "" : o.model
             return profile.modelTitles?[id] ?? (id.isEmpty ? "默认模型" : id)
         }
-        let agent = info(o.agent)
+        let agent = accountInfo(o)
         if o.model.isEmpty {
             return agent.models.first { $0.id == agent.defaultModel }?.title ?? "默认模型"
         }
@@ -391,14 +396,14 @@ final class DraftRoutingCache {
         let capabilities = AgentCapabilities.lookup(o.agent)
         if !capabilities.local { return capabilities.levels(catalog.levels(for: o.model)) }
         if capabilities.efforts.isEmpty { return [""] }
-        let choice = info(o.agent)
+        let choice = accountInfo(o)
         let row = choice.models.first { $0.id == (o.model.isEmpty ? choice.defaultModel : o.model) }
         return capabilities.levels(row?.efforts ?? [])
     }
     func effort(for o: Options) -> String { levels(o).contains(o.effort) ? o.effort : "" }
     func offersCodexFast(_ o: Options) -> Bool {
         guard o.agent == "codex", isEnabled("codex") else { return false }
-        let agent = info("codex")
+        let agent = accountInfo(o)
         let id = o.model.isEmpty ? agent.defaultModel : o.model
         return agent.models.first { $0.id == id }?.supportsFast != false
     }
@@ -433,6 +438,7 @@ final class DraftRoutingCache {
         fresh.codexAccess = previous?.codexAccess ?? library.defaults.codexAccess
         // Switching providers preserves speed only within this conversation.
         fresh.codexFast = previous?.codexFast
+        fresh.codexAccount = previous == nil ? library.defaultCodexAccount : previous?.codexAccount
         fresh.botID = nil
         return fresh
     }
@@ -517,11 +523,12 @@ final class DraftRoutingCache {
             AgentMember(
                 provider: choice.agent, model: requestModel(choice), effort: effort(for: choice),
                 assignment: assignment.trimmed, codexAccess: choice.agent == "codex" ? access : nil,
-                codexFast: codexSpeed(for: choice))
+                codexFast: codexSpeed(for: choice), codexAccount: choice.accountID)
         }
         let catalog = Dictionary(uniqueKeysWithValues: enabledIDs.map { ($0, memberModels($0).map(\.id)) })
         if !collaborators.isEmpty {
             request.members = try collaborators.map { row in
+                try validateAccount(row.options)
                 let choice = row.options
                 guard isEnabled(choice.agent) else { throw DispatchFailure(disabledMessage(choice.agent)) }
                 guard row.followUpJID != nil || choice.model.isEmpty || catalog[choice.agent]?.contains(choice.model) == true else {
@@ -549,6 +556,7 @@ final class DraftRoutingCache {
         hasher.combine(options.mode)
         hasher.combine(enabledIDs)
         hasher.combine(draftRouting.resolve(draft.text).revision)
+        for item in draft.attachments { hasher.combine(item.name) }
         for member in draftMembers {
             hasher.combine(member.options.agent)
             hasher.combine(!Draft(text: member.assignment).hasContent)
@@ -561,7 +569,7 @@ final class DraftRoutingCache {
     /// visible while the next one is on its way, so the strip does not blink while typing.
     var visibleRoute: RouteHint? {
         guard let hint = routeHint, hint.sid == library.selected, isEnabled(options.agent),
-            draftRouting.resolve(draft.text).hasText
+            draftRouting.resolve(draft.text).hasText || (hint.preview.swarm == true && !draft.attachments.isEmpty)
         else { return nil }
         if !draftMembers.isEmpty { return hint.preview.planning ? hint : nil }
         return hint.preview.isEmpty ? nil : hint
@@ -580,7 +588,8 @@ final class DraftRoutingCache {
 
     func requestRoute() {
         let text = draftRouting.resolve(draft.text).trimmed
-        guard ready, !text.isEmpty, text.count <= 20000, isEnabled(options.agent),
+        // Two documents can start a round without any wording.
+        guard ready, !text.isEmpty || draft.attachments.count > 1, text.count <= 20000, isEnabled(options.agent),
             options.botID == nil || bot(options) != nil
         else {
             routeHint = nil
@@ -600,7 +609,7 @@ final class DraftRoutingCache {
         bridge.post(
             RouteRequest(
                 ticket: ticket, sid: probe.sid, prompt: text, provider: options.agent, model: probe.model,
-                mode: options.mode, members: probe.members ?? [], agentPresets: probe.agentPresets ?? [],
+                mode: options.mode, attachments: draft.attachments, members: probe.members ?? [], agentPresets: probe.agentPresets ?? [],
                 modelCatalog: probe.modelCatalog ?? [:]))
     }
 
@@ -620,6 +629,7 @@ final class DraftRoutingCache {
             choice.model = row.model.isEmpty || memberModels(row.provider).contains { $0.id == row.model }
                 ? row.model : ""
             if !row.effort.isEmpty { choice.effort = row.effort }
+            if row.provider == "codex" { choice.codexAccount = row.codexAccount }
             return DraftMember(
                 id: row.memberID ?? Identity.new(), options: choice, assignment: row.assignment,
                 dependencies: row.dependencies?.filter(ids.contains), writeScopes: row.writeScopes,
@@ -629,12 +639,12 @@ final class DraftRoutingCache {
     }
 
     /// Start exactly what the host suggested. The engine queues the round, so a retry cannot start it twice.
-    func startProposal(_ t: Turn) async throws {
+    func startProposal(_ t: Turn, scopePlan: [ProposalScope]? = nil) async throws {
         guard let proposal = t.actionableProposal else { throw DispatchFailure("这份分工建议已处理或暂不可用。") }
         if let stopped = proposal.members.first(where: { !isEnabled($0.provider) }) {
             throw DispatchFailure("\(AgentInfo.short(stopped.provider)) 已停用。请在「模型与智能体」中启用，或点「调整」换一位成员。")
         }
-        try await control(WorkControl(op: "teamProposal", jid: t.jid, action: "start"))
+        try await control(WorkControl(op: "teamProposal", jid: t.jid, action: "start", scopePlan: scopePlan))
     }
 
     func dismissProposal(_ t: Turn, reopen: Bool = false) async throws {
@@ -650,13 +660,19 @@ final class DraftRoutingCache {
         var copy = draft
         copy.members = rows.map { row in
             DraftMember(
-                id: row.memberID, options: preset(row.provider, previous: options), assignment: row.assignment,
+                id: row.memberID, options: preset(row.provider, previous: options), assignment: proposal.isPool ? "" : row.assignment,
                 dependencies: row.dependencies?.filter { id in rows.contains { $0.memberID == id } },
                 writeScopes: row.writeScopes)
         }
         if copy.text.trimmed.isEmpty { copy.text = proposal.prompt }
         copy.solo = nil
         copy.proposalJID = t.jid
+        for name in proposal.docs ?? [] {
+            let path = URL(fileURLWithPath: t.project).appendingPathComponent(name).path
+            guard !copy.attachments.contains(where: { $0.path == path }) else { continue }
+            copy.attachments.append(
+                Attachment(id: Identity.new(), kind: "reference", name: (name as NSString).lastPathComponent, path: path))
+        }
         draft = copy
         focusID += 1
         if rows.count < proposal.members.count { tell("已停用的成员没有放入，可在「协作」里补上其他成员。") }
@@ -751,24 +767,27 @@ final class DraftRoutingCache {
         let consultant = o.agent == "deepseek" && isEnabled("codex") ? preset("codex") : nil
         let citations = project.id.isEmpty ? [] : memoryReferences(project: project, query: content.text)
         return Submission(
-            sid: sid, project: project.path, prompt: content.text.trimmed, mode: o.mode, model: requestModel(o),
+            sid: sid, project: project.path, prompt: content.text, mode: o.mode, model: requestModel(o),
             effort: effort(for: o), auto: o.auto, attachments: content.attachments,
             provider: o.agent, botID: bot?.id, botName: bot?.name, groupID: group,
             instruction: instruction.isEmpty ? nil : instruction,
             assignment: assignment.trimmed.isEmpty ? nil : assignment.trimmed,
             importSource: library.sessions.first(where: { $0.id == sid })?.imported?.source,
             codexAccess: o.agent == "codex" ? (o.codexAccess ?? library.defaults.codexAccess ?? .full) : nil,
-            codexFast: codexSpeed(for: o),
+            codexFast: codexSpeed(for: o), codexAccount: o.accountID,
             consultModel: consultant?.model, consultEffort: consultant.map { effort(for: $0) },
             memoryRefs: citations.isEmpty ? nil : citations,
             goalCommand: content.goalCommand, sessionRefs: content.sessionRefs?.uniqueSources.map { source in
                 var ref = source
                 ref.excerpt = nil
                 return ref
-            })
+            },
+            projectWorkflows: group == nil && o.mode != .ask && content.goalCommand == nil
+                ? self.project(project.id)?.workflowSnapshot() : nil)
     }
 
     func validate(_ content: Draft, for selection: Options, project: Project) throws {
+        try validateAccount(selection)
         let profile = AgentCapabilities.lookup(selection.agent)
         guard profile.modes.contains(selection.mode.rawValue) else {
             throw DispatchFailure("当前智能体不支持这个工作模式。")
@@ -1032,4 +1051,70 @@ private struct AgentConfiguration: Encodable {
     let deletedSessions: Set<String>?
     let claudeTarget, legacyClaudeTarget: String?
     let customProviders: [ModelConnection]
+}
+
+extension Options {
+    var accountID: String? { agent == "codex" && codexAccount != "default" ? codexAccount : nil }
+}
+
+extension Workspace {
+    var activeProfiles: [CodexProfile] {
+        [CodexProfile(id: "default", title: "系统账号")] + (library.codexProfiles ?? []).filter { $0.disabled != true }
+    }
+
+    func accountTitle(_ id: String?) -> String {
+        guard let id, id != "default" else { return "系统账号" }
+        return library.codexProfiles?.first { $0.id == id }?.title ?? "原账号"
+    }
+
+    func validateAccount(_ choice: Options) throws {
+        if let id = choice.accountID, !activeProfiles.contains(where: { $0.id == id }) {
+            throw DispatchFailure("原 Codex 账号已停用，请在账号中心启用或另选账号。")
+        }
+    }
+
+    func refreshProfile(_ id: String) {
+        guard id != "default", isEnabled("codex"), activeProfiles.contains(where: { $0.id == id }) else { return }
+        profileStatus[id] = "正在检查…"
+        bridge.post(["op": "codexProfile", "ticket": id])
+    }
+
+    func makeDefault(_ id: String) {
+        guard activeProfiles.contains(where: { $0.id == id }) else { return }
+        library.defaultCodexAccount = id == "default" ? nil : id
+        if library.defaults.botID == nil { library.defaults.codexAccount = library.defaultCodexAccount }
+        save()
+    }
+
+    func toggleProfile(_ id: String) {
+        guard let index = library.codexProfiles?.firstIndex(where: { $0.id == id }) else { return }
+        let disable = library.codexProfiles?[index].disabled != true
+        library.codexProfiles?[index].disabled = disable
+        if disable && library.defaultCodexAccount == id { makeDefault("default") }
+        if !disable { refreshProfile(id) }
+        save()
+    }
+
+    func addProfile(_ name: String, existing: URL? = nil) throws {
+        let title = name.trimmed
+        guard !title.isEmpty, title != "系统账号", library.codexProfiles?.contains(where: { $0.title == title }) != true
+        else { throw DispatchFailure("请为账号填写不同的名称。") }
+        let row = CodexProfile(title: title)
+        let manager = FileManager.default
+        let folder = row.directory
+        if let existing {
+            let resolved = existing.resolvingSymlinksInPath().standardizedFileURL.path
+            let system = ProcessInfo.processInfo.environment["CODEX_HOME"] ?? manager.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
+            guard resolved != URL(fileURLWithPath: system).resolvingSymlinksInPath().standardizedFileURL.path,
+                library.codexProfiles?.contains(where: { $0.directory.resolvingSymlinksInPath().standardizedFileURL.path == resolved }) != true
+            else { throw DispatchFailure("这个配置目录已绑定到其他账号。") }
+            try manager.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try manager.createSymbolicLink(atPath: folder.path, withDestinationPath: resolved)
+        } else {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        library.codexProfiles = (library.codexProfiles ?? []) + [row]
+        save()
+        refreshProfile(row.id)
+    }
 }

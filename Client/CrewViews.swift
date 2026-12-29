@@ -5,13 +5,6 @@ private func scopes(_ text: String) -> [String] {
         .map(\.trimmed).filter { !$0.isEmpty }
 }
 
-// Match crew.refresh_scopes for relative paths, without rewriting the draft.
-private func scopeKey(_ path: String) -> String {
-    let parts = path.trimmed.split(separator: "/").filter { $0 != "." }
-    let key = parts.joined(separator: "/").folding(options: .caseInsensitive, locale: nil)
-    return key.isEmpty ? "/" : "/" + key + "/"
-}
-
 private struct Predecessor: Identifiable {
     let id, title: String
 }
@@ -58,26 +51,18 @@ struct DraftMemberPlan: View {
             return Predecessor(id: other.id, title: name + " · " + String(suffix.prefix(28)))
         }
     }
-    private func conflicts(with paths: [String]) -> String {
-        guard !paths.isEmpty else { return "" }
-        let keys = paths.map(scopeKey)
-        let current = member
-        let names = ws.draftMembers.enumerated().compactMap { number, other -> String? in
-            guard other.id != current.id, current.dependencies?.contains(other.id) != true,
-                other.dependencies?.contains(current.id) != true
-            else { return nil }
-            for scope in other.writeScopes ?? [] {
-                let key = scopeKey(scope)
-                if keys.contains(where: { $0.hasPrefix(key) || key.hasPrefix($0) }) { return "成员 \(number + 1)" }
-            }
-            return nil
-        }
-        return names.joined(separator: "、")
+    private func conflicts() -> String {
+        let repo = ws.current?.pid ?? ""
+        let writers = ws.draftMembers.enumerated().map { $1.writer($0, repository: repo) }
+        let id = member.id
+        let matches = PlannedWriter.intersections(writers, readOnly: ws.options.mode == .ask)
+        let ids = Set(matches.filter { $0.first == id || $0.second == id }.flatMap { [$0.first, $0.second] })
+        return writers.filter { $0.id != id && ids.contains($0.id) }.map(\.name).joined(separator: "、")
     }
 
     var body: some View {
         let paths = member.writeScopes ?? []
-        let overlap = conflicts(with: paths)
+        let overlap = conflicts()
         // Keep the exact separators while typing. Only commit changed paths, never write on appearance.
         let scopeText = Binding<String>(
             get: { input ?? paths.joined(separator: "，") },
@@ -151,6 +136,19 @@ struct CrewCardActions: View {
     let step: Step
     let expanded: Bool
     @State private var visible = false
+    @State private var reassigning = false
+
+    private func reassign() {
+        guard !reassigning else { return }
+        reassigning = true
+        var request = WorkControl(op: "crew", jid: turn.id, action: "reassign")
+        request.memberID = step.memberID
+        Task { @MainActor in
+            do { try await ws.control(request) } catch { ws.tell(error.localizedDescription) }
+            reassigning = false
+        }
+    }
+
     private var merging: String {
         switch step.mergeState {
         case "pending": return "待汇入"
@@ -163,6 +161,12 @@ struct CrewCardActions: View {
         }
     }
     private var warning: Bool { ["conflict", "error", "blocked"].contains(step.mergeState ?? "") }
+    private var sharedFiles: [String] {
+        guard let changed = step.changedPaths, !changed.isEmpty else { return [] }
+        let other = Set(turn.blocks.filter { $0.kind == "subagent" && $0.id != step.id }
+            .flatMap { $0.changedPaths ?? [] }.map { $0.lowercased() })
+        return changed.filter { other.contains($0.lowercased()) }
+    }
     private var canFollowUp: Bool {
         guard turn.done else { return false }
         if step.state == "ok" { return step.detail.contains { !$0.isWhitespace } }
@@ -181,7 +185,18 @@ struct CrewCardActions: View {
                         .foregroundStyle(warning ? Ink.amber : Ink.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let attempts = step.attempts, attempts > 1 {
+                    Text("第 \(attempts) 次领取").fixedSize().help(step.lastFailure ?? "")
+                }
                 Spacer(minLength: 0)
+                if turn.swarm == true, step.state == "busy", !step.isUnclaimed, !step.isWaitingForMember,
+                    turn.teamwork == "members", !turn.done
+                {
+                    Button("换人", action: reassign).buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
+                        .disabled(reassigning)
+                        .help("停止这次执行，把任务放回任务池，由其他空闲成员重新完成。")
+                        .accessibilityIdentifier("crewReassign-" + step.id)
+                }
                 if step.memberID != nil && step.state == "busy" && turn.teamwork == "members" && !turn.done {
                     Button("发消息") { visible = true }.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                         .accessibilityIdentifier("crewMessage-" + step.id)
@@ -204,7 +219,12 @@ struct CrewCardActions: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let note = step.scopeWarning, !note.isEmpty {
-                Text(verbatim: note).foregroundStyle(Ink.amber).textSelection(.enabled)
+                Text(verbatim: note.replacingOccurrences(of: "工作范围重叠，", with: "预计重叠，"))
+                    .foregroundStyle(Ink.amber).textSelection(.enabled)
+            }
+            let shared = sharedFiles
+            if !shared.isEmpty {
+                Text("实际重叠 · " + shared.joined(separator: "、")).textSelection(.enabled)
             }
             if expanded {
                 if let paths = step.writeScopes, !paths.isEmpty {
@@ -325,7 +345,7 @@ private struct CrewCompose: View {
         acknowledged = false
         let host = Options(mode: turn.mode, model: turn.model, effort: turn.effort, auto: turn.auto,
             provider: turn.agent, botID: turn.botID, codexAccess: turn.codexAccess,
-            codexFast: turn.codexFast)
+            codexFast: turn.codexFast, codexAccount: turn.codexAccount)
         var choice = ws.preset(provider, previous: host)
         choice.model = target?.name ?? model
         let message = text.trimmed
@@ -351,7 +371,7 @@ private struct CrewCompose: View {
             request.member = AgentMember(
                 provider: provider, model: ws.requestModel(choice), effort: ws.effort(for: choice),
                 assignment: message, codexAccess: provider == "codex" ? host.codexAccess : nil,
-                codexFast: ws.codexSpeed(for: choice), memberID: previous?.member?.memberID ?? Identity.new(),
+                codexFast: ws.codexSpeed(for: choice), codexAccount: choice.accountID, memberID: previous?.member?.memberID ?? Identity.new(),
                 dependencies: dependencies, writeScopes: scopes(path))
         }
         // A lost receipt can be retried with the same payload and a fresh local ticket.

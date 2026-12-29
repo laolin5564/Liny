@@ -626,6 +626,42 @@ private enum TranscriptTests {
             window.displayIfNeeded()
         }
 
+        // A tall answer between a short history and the end marker used to
+        // recycle both ends as the lazy stack corrected its height estimate.
+        let shortID = Identity.new()
+        var finished = sample(2, sid: shortID, running: false)
+        for i in 0..<3 {
+            var entry = sample(i, sid: shortID, running: i == 2)
+            entry.blocks = [entry.blocks[0]]
+            if i == 2 {
+                var reply = entry.blocks[0]
+                reply.body = String(repeating: reply.body + "\n\n", count: 8)
+                finished.jid = entry.jid
+                finished.blocks = [reply]
+                finished.questions = [ModelQuestion(id: "choice", question: "如何继续？", options: ["继续", "暂停"])]
+            }
+            ws.receive(Event(kind: "turn", turn: entry))
+        }
+        ws.library.selected = shortID
+        try await settle(500)
+        ws.receive(Event(kind: "turn", turn: finished))
+        try await settle(650)
+        up(1100)
+        try await settle()
+        guard let shortScroll = currentScroll(), let document = shortScroll.documentView else {
+            throw Failure(message: "Missing short transcript")
+        }
+        let origin = shortScroll.contentView.bounds.minY
+        let measuredHeight = document.bounds.height
+        try check(origin > 0 && origin + shortScroll.bounds.height < measuredHeight - 100, "Read mid-table")
+        try check(views(document).compactMap { $0 as? NSTextView }.contains { $0.string.contains("合成记录 0") },
+                  "Short history keeps its first reply mounted while reading a tall answer")
+        try await settle()
+        try check(abs(document.bounds.height - measuredHeight) < 1 &&
+                  abs(shortScroll.contentView.bounds.minY - origin) < 1, "Table and question layout converges")
+        ws.library.selected = sid
+        try await settle(800)
+
         // AppKit may publish the accessibility children one cycle after the first layout.
         for _ in 0..<10 {
             if textFrame(tail) != nil { break }
@@ -1935,6 +1971,61 @@ private extension TranscriptTests {
         try check(copy(editor)?.utf8.elementsEqual(proof.utf8) == true, "Copy command missed restored body selection")
         editor.setSelectedRange(NSRange(location: 0, length: 2))
         try check(copy(editor) == "中文", "An active draft selection must take priority")
+
+        // Use an isolated project and the real composer. A slash completion changes
+        // the current draft with an undoable editor operation and never submits it.
+        let directory = Identity.root.appendingPathComponent(".liny/prompts")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("review.md")
+        try "---\ndescription: 检查指定范围的改动\nargument-hint: [范围]\n---\n请检查 $1 的改动。"
+            .write(to: file, atomically: true, encoding: .utf8)
+        try "核对 $1 的测试。".write(to: directory.appendingPathComponent("review-tests.md"),
+                                        atomically: true, encoding: .utf8)
+        let command = "/review \"文件 A\""
+        let before = ws.library.pending
+        func press(_ code: UInt16, _ key: String) {
+            editor.keyDown(with: NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: key,
+                charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)!)
+        }
+        ws.draft.text = command
+        try await settle(350)
+        try check(window.firstResponder === editor && editor.string == command, "Menu did not preserve focus")
+        if let folder = ProcessInfo.processInfo.environment["LINY_TEST_SCREENSHOTS"],
+           let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+            host.cacheDisplay(in: host.bounds, to: image)
+            try image.representation(using: .png, properties: [:])?.write(
+                to: URL(fileURLWithPath: folder).appendingPathComponent("mac-prompts.png"))
+        }
+        press(125, "\u{f701}")
+        press(48, "\t")
+        try await settle(300)
+        try check(ws.draft.text == "核对 文件 A 的测试。" && editor.string == ws.draft.text,
+                  "Arrow and Tab must fill the selected template")
+        editor.undoManager?.undo()
+        try await settle(300)
+        try check(editor.string == command && ws.draft.text == command, "Undo restores the original slash command")
+        try "新版 $1".write(to: file, atomically: true, encoding: .utf8)
+        press(48, "\t")
+        try await settle(300)
+        try check(ws.draft.text == "新版 文件 A" && editor.string == ws.draft.text,
+                  "Filling must read the current template (\(editor.selectedRange()), \(editor.string.debugDescription))")
+        ws.draft.text = command
+        try await settle(300)
+        try FileManager.default.removeItem(at: file)
+        press(48, "\t")
+        try await settle(220)
+        try check(editor.string == command && ws.draft.text == command && ws.library.pending == before,
+                  "Missing template must leave draft intact and never send")
+        ws.draft.text = "/review-tests 本轮"
+        try await settle(160)
+        press(48, "\t")
+        ws.select(other)
+        try await settle(250)
+        try check(ws.draft.text == "另一份草稿" && ws.conversation(sid)?.draft.text == "/review-tests 本轮",
+                  "Switching tabs must discard a pending completion")
     }
 }
 

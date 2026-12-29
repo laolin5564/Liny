@@ -26,14 +26,18 @@ import context_journal
 import deepseek
 import discovery
 import frames
+import execution
 import goals
 import history_store
+import late_members
 import localrun
 import macbook_exec
 import mcp_client
 import mcp_hub
 import mcp_tunnel
+import model_fallback
 import project_memory
+import project_workflows
 import provider_cli
 import provider_registry as providers
 import questions
@@ -136,6 +140,10 @@ def new_turn(msg, root):
             raise ValueError("请检查 ChatGPT 咨询模型的思考强度。")
         consultant = {"_consultModel": target, "_consultEffort": strength}
     route = team_flow.routing(msg)
+    if "revisionOf" in msg:
+        route["revisionOf"] = validate_id(msg["revisionOf"])
+        if "revisionCheck" in msg:
+            route["revisionCheck"] = validate_id(msg["revisionCheck"])
     t = {
         **route,
         **({"_customAPI": True} if adapter.custom else {}),
@@ -146,7 +154,9 @@ def new_turn(msg, root):
         "jid": jid,
         "sid": sid,
         "project": str(project),
-        "prompt": prompt.strip(),
+        "prompt": prompt,
+        "_orchestrationVersion": 1,
+        "_planChannel": "structured",
         "provider": provider,
         **({"codexAccess": access} if provider == "codex" else {}),
         **agent_routing.codex_speed(provider, msg),
@@ -159,7 +169,7 @@ def new_turn(msg, root):
         "model": model,
         "effort": effort,
         "mode": mode,
-        "auto": False if route.get("teamFlow") == "competition" else bool(msg.get("auto", True)),
+        "auto": False if route.get("teamFlow") == "competition" or "revisionOf" in route else bool(msg.get("auto", True)),
         "attachments": attachments,
         "started": time.time(),
         "accepted": 0,
@@ -190,8 +200,10 @@ def new_turn(msg, root):
         "_initialized": False,
         "_result": False,
         "_batches": {},
+        **model_fallback.configure(msg, project),
     }
     goals.initial(msg, t, root)
+    project_workflows.capture(msg, t)
     return t
 
 
@@ -206,6 +218,8 @@ class Engine:
         self.profiles = {}
         self.endpoints = {}
         self.runners = localrun.LocalRunner(self.root)
+        if hasattr(self.runners, "bind_control"):
+            self.runners.bind_control(self.handle_control)
         # Legacy CLI clients have no configuration handshake. The app configures before restore.
         self.enabled = frozenset(p for p in providers.ids() if p != "deepseek")
         self.deepseek_key = ""
@@ -314,6 +328,9 @@ class Engine:
         if t["provider"] == "deepseek" and not self.deepseek_key:
             raise ValueError(deepseek.MISSING_KEY)
 
+    def handle_control(self, action, args, binding):
+        return execution.handle(self, action, args, binding)
+
     def route(self, t):
         name = t.get("provider", "claude")
         if t.get("_customAPI") or providers.get(name).local:
@@ -322,6 +339,17 @@ class Engine:
         if target != self.claude_target:
             return self._factory.for_target(target)
         return self.transport
+
+    def probe_codex_account(self, account):
+        try:
+            with provider_cli.codex_profile(self.root, account):
+                info = provider_cli.probe("codex")
+                event = dict(kind="codexProfile", ticket=account, providerInfo=info)
+                if info["available"]:
+                    event["quota"] = quota.read("codex", self.transport)
+                self.publish(event)
+        except (OSError, provider_cli.PublicError):
+            self.publish(dict(kind="codexProfile", ticket=account, message="无法使用此账号目录。"))
 
     def probe(self, provider):
         lock = self.probing.get(provider)
@@ -462,7 +490,9 @@ class Engine:
     def push(self, t):
         if t["sid"] in self.deleted_sessions:
             return
-        t["recoverable"] = t["phase"] == "error" and t["_step"] in {"merge", "receive"}
+        t["recoverable"] = t["phase"] == "error" and (
+            t["_step"] in {"merge", "receive"} or model_fallback.recoverable(t)
+        )
         row = {k: v for k, v in t.items() if not k.startswith("_")}
         if (member := answer_queue.approval_member(t)) and any(
             block["kind"] == "subagent" and block["id"] == member for block in row.get("blocks", ())
@@ -498,6 +528,9 @@ class Engine:
             if phase:
                 if t["phase"] == "waiting" and phase != "waiting":
                     self.team_changed.notify_all()  # Finished reading the source stages.
+                if phase in END | {"receive", "stopping"} and t.get("_askCalls"):
+                    cancel = answer_queue.cancel_turn if phase in {"cancelled", "stopping", "error"} else answer_queue.cancel_live
+                    cancel(self, t, reason="本轮执行已结束。")
                 t["phase"] = phase
                 goals.terminal(t, phase, kw.get("error", ""))
                 if phase != "run":
@@ -618,6 +651,8 @@ class Engine:
             if parent and parent["sid"] == t["sid"] and self.can_promote(t):
                 self.remove_promoted(t)
                 continue
+            if "_orchestrationVersion" not in t:
+                t["_legacyProtocol"] = True
             self._register(t)
             self.checks.restore(t)
             goals.refresh_completed(t)
@@ -640,6 +675,7 @@ class Engine:
         self.restored = True
         for sid in list(self.deleted_sessions):
             self.delete_session(sid)
+        late_members.restore(self)
         answer_queue.restore(self)
         team_proposal.restore(self)
         goals.restore(self)
@@ -656,6 +692,7 @@ class Engine:
             self._replay_journals(sessions)
         for sid in queues:
             self.kick(sid)
+        late_members.resume(self, new_turn)
 
     def enqueue(self, msg, *, replying_to=None, continuing=None):
         if validate_id(msg.get("sid")) in self.deleted_sessions:
@@ -674,6 +711,12 @@ class Engine:
         self.bind_sources(t)
         if replying_to:
             t["questionSource"] = replying_to["jid"]
+            if replying_to.get("revisionOf"):
+                # An answer continues the exact private tree just produced,
+                # including when the chosen check differed from the group script.
+                t["revisionOf"] = replying_to["jid"]
+                if replying_to.get("_revisionCommand"):
+                    t["_revisionCommand"] = replying_to["_revisionCommand"]
         if continuing:
             goals.inherit(t, continuing)
         source = continuing or replying_to
@@ -706,6 +749,8 @@ class Engine:
             if sid in self.deleted_sessions:
                 raise ValueError("对话已删除。")
             team_proposal.validate_link(self, t)
+            if "revisionOf" in t:
+                competition.revision_source(t, self.turns)
             if any(v["project"] != t["project"] for v in self._session_rows(sid)):
                 raise ValueError("原会话所属的项目路径已改变，请在新目录开启新对话。")
             if t.get("teamInputs"):
@@ -751,7 +796,7 @@ class Engine:
                 raise ValueError("当前任务已无法接收引导，请检查本轮进度。")
             if not self.can_promote(request) or any(
                 (request.get(k) or "") != (parent.get(k) or "")
-                for k in ("sid", "project", "provider", "botID", "model")
+                for k in ("sid", "project", "provider", "botID", "model", "codexAccount")
             ):
                 raise ValueError("只能引导同一对话中正在执行的智能体和模型。")
             promoted = mid in self.turns
@@ -790,10 +835,21 @@ class Engine:
                 return
             try:
                 user = frames.user_frame({
+                    "_orchestrationVersion": t.get("_orchestrationVersion"),
                     "prompt": item["body"], "attachments": item["attachments"],
                     "project": t["project"], "_base": self.stage(t) / "base",
                 })
-                if note := project_memory.context(item):
+                if t.get("_orchestrationVersion"):
+                    if t.get("provider") != "claude":
+                        steer = dict(item, project=t["project"])
+                        user["context"] = project_memory.context_items(item) + execution.attachment_context(steer)
+                        if item.get("crewMessage"):
+                            user["context"].append(dict(source=item["source"], kind="crew_message", data=item["crewMessage"]))
+                            user["message"]["content"] = []
+                        user["version"] = 1
+                        user["user"] = dict(text="" if item.get("crewMessage") else item["body"],
+                                            attachments=execution.user_attachments(steer))
+                elif note := project_memory.context(item):
                     user["message"]["content"].insert(0, {"type": "text", "text": note})
                 accepted = runner.steer(t["jid"], item["id"], user)
                 error = "当前任务已结束，未能送达引导。"
@@ -810,7 +866,7 @@ class Engine:
 
     def kick(self, sid):
         with self.stateLock:
-            if sid not in self.active and self.queues.get(sid):
+            if sid not in self.active and late_members.next_turn(self.queues.get(sid)):
                 self.active.add(sid)
                 self.background(self.run_queue, sid)
 
@@ -818,9 +874,10 @@ class Engine:
         try:
             while not self.close.is_set():
                 with self.stateLock:
-                    if not self.queues[sid]:
+                    # A detached member still at work must not hold up newer messages.
+                    t = late_members.next_turn(self.queues[sid])
+                    if t is None:
                         return
-                    t = self.queues[sid][0]
                 try:
                     self.run(t)
                 except Exception as exc:  # noqa: BLE001 - isolate failures to this turn
@@ -981,7 +1038,12 @@ class Engine:
             raise ValueError("上一位成员没有交付可用结果，接力未继续。")
         if not any(map(team_brief.has_result, rows)):
             raise ValueError("成员均未交付可用结果，未调用汇总模型。")
-        brief = team_brief.build_brief(flow, rows, self.runs)
+        if t.get("_orchestrationVersion"):
+            brief = team_brief.build_task_brief(flow, rows, self.runs, delegation=t["prompt"],
+                                               attachments=t["attachments"], assignment=t.get("assignment", ""),
+                                               skip_inherited_images=bool(t.get("questionSource")))
+        else:
+            brief = team_brief.build_brief(flow, rows, self.runs)
         # Persist the exact handoff before upload. A reconnect can reuse it
         # without reading a newer attempt, reapplying a diff or appending twice.
         attachments = team_flow.attachments_for(t, rows)
@@ -1006,9 +1068,17 @@ class Engine:
         ):
             self.require_enabled(t)
         with contextlib.ExitStack() as stack:
-            tunnel = None
-            if t["provider"] == "claude" and providers.supports_mcp(t["provider"], t["mode"]):
-                configs, commands = mcp_hub.settings(self.root, "claude")
+            tunnel = hub = None
+            # Scheduling tools work in every mode, without desktop or browser access.
+            internal = (
+                t["provider"] == "claude"
+                and t.get("_orchestrationVersion") == 1
+                and getattr(self.route(t), "internal_bridge", False) is True
+                and (t.get("_control", False) or not t.get("_attempted"))
+            )
+            shared = t["provider"] == "claude" and providers.supports_mcp(t["provider"], t["mode"])
+            if internal or shared:
+                configs, commands = mcp_hub.settings(self.root, "claude") if shared else ([], False)
                 # A restored turn must never acquire tools absent on first dispatch.
                 if t.get("_attempted"):
                     commands = commands and t.get("_macbookCommands", False)
@@ -1017,15 +1087,23 @@ class Engine:
                     executor = macbook_exec.Executor(self.route(t), t, self.stage(t))
                     builtin = (executor, macbook_exec.tool_for(t))
                     t["_macbookCommands"] = True
-                if (configs or builtin) and (t.get("_mcp") or not t.get("_attempted")):
-                    hub = stack.enter_context(mcp_hub.Session(configs, builtin=builtin))
+                if t.get("_attempted") and not t.get("_mcp"):
+                    configs, builtin = [], None
+                if configs or builtin or internal:
+                    control = dict(
+                        internal=self.handle_control,
+                        binding=lambda: dict(execution.identity(t), call_id=uuid.uuid4().hex),
+                        policy=dict(mode=t["mode"], capabilities=execution.capabilities(t),
+                                    reply_chars=providers.reply_chars(t["provider"], t["model"])),
+                    ) if internal else {}
+                    hub = stack.enter_context(mcp_hub.Session(configs, builtin=builtin, **control))
                     tunnel = mcp_tunnel.Tunnel(self.route(t), t["jid"], hub.path)
                     stack.callback(tunnel.close)
                     if builtin:
                         with self.stateLock:
                             self.macbook[t["jid"]] = executor
                         stack.callback(self.close_macbook, t["jid"])
-            self._run(t, tunnel)
+            self._run(t, tunnel, hub)
 
     def close_macbook(self, jid):
         with self.stateLock:
@@ -1049,6 +1127,8 @@ class Engine:
             if v["phase"] not in END:
                 continue
             same = v.get("provider", "claude") == t["provider"]
+            if same and t["provider"] == "codex":
+                same = v.get("codexAccount") == t.get("codexAccount")
             if same and t["provider"] == "claude":
                 same = v.get("_claudeTarget", self.legacy_claude_target) == t.get("_claudeTarget", self.claude_target)
             if same and t.get("_customAPI"):
@@ -1093,7 +1173,7 @@ class Engine:
             context=history_store.conversation_context(t, prior, include_own=True),
         )
 
-    def _run(self, t, tunnel):
+    def _run(self, t, tunnel, hub=None):
         jid = t["jid"]
         stage = self.stage(t)
         wait = 1.0
@@ -1129,14 +1209,16 @@ class Engine:
                     base = stage / "base"
                     if base.exists():
                         shutil.rmtree(base)
-                    if t.get("teamFlow") == "competition":
+                    if t.get("revisionOf"):
+                        info = competition.prepare_revision(self, t, base)
+                    elif t.get("teamFlow") == "competition":
                         info = self.checks.capture(t, base)
                     else:
                         info = changes.capture(Path(t["project"]), base)
                     ancestor = self.turns.get(t.get("questionSource"))
                     if t.get("goal"):
                         goals.prepare(self, t, base, info)
-                    elif ancestor and ancestor.get("files") and (
+                    elif not t.get("revisionOf") and ancestor and ancestor.get("files") and (
                         ancestor.get("merge") == "preview" or t.get("teamFlow") == "competition"
                     ):
                         # Continue editing the unpublished candidate, preserving its base
@@ -1152,6 +1234,14 @@ class Engine:
                             if ancestor.get("branch") != info["branch"]:
                                 info = dict(info, branch=ancestor["branch"])
                                 atomic_json(stage / "capture.json", dict(info, root=t["project"]))
+                    if t.get("groupID") and t.get("teamFlow") != "competition" and t["mode"] != "ask":
+                        # A team result can be returned after compact() has retired the transient
+                        # trees. Keep an independent basis, including unchanged unsaved-to-Git files.
+                        saved = stage / "revision-base"
+                        if saved.is_dir():
+                            shutil.rmtree(saved)
+                        origin = stage / "original"
+                        competition._copy_tree(origin if origin.is_dir() else base, saved)
                     resume, native, missing = self.continuation(t, local)
                     if members:
                         original = stage / "original"
@@ -1177,7 +1267,7 @@ class Engine:
                         # Include uncommitted files, not just the Git branch.
                         **({"teamSnapshot": team_flow.snapshot_id(
                             stage / "original" if (stage / "original").is_dir() else base
-                        )} if t.get("teamFlow") else {}),
+                        )} if t.get("groupID") else {}),
                     )
                 elif step == "delegate":
                     if not subagents.run(self, t, new_turn):
@@ -1196,7 +1286,8 @@ class Engine:
                         options["steer"] = True
                     if tunnel:
                         tunnel.ensure()
-                        t["_mcp"] = options["mcp"] = True
+                        if hub is None or hub.configs or hub.catalog:
+                            t["_mcp"] = options["mcp"] = True
                     if local:
                         options.update(
                             provider=t["provider"], native=t.get("_nativeResume", "")
@@ -1213,70 +1304,89 @@ class Engine:
                                 else self.chatgpt_options(t)
                             )
                     reference_base = stage / ("original" if t.get("_children") else "base")
-                    user = frames.user_frame({**t, "_base": reference_base, "prompt": answer_queue.model_prompt(t, self.turns)})
-                    for note in (
-                        team_proposal.guidance(self, t), questions.guidance(t), goals.context(self, t),
-                        project_memory.context(t), session_refs.context(t),
+                    if "_orchestrationVersion" in t and (
+                        type(t["_orchestrationVersion"]) is not int or t["_orchestrationVersion"] != 1
                     ):
-                        if note:
-                            user["message"]["content"].insert(0, {"type": "text", "text": note})
-                    if t.get("teamFlow") == "competition":
-                        user["message"]["content"].insert(0, {
-                            "type": "text",
-                            "text": "这是一次方案竞赛。请在本次独立副本中完成改动，保留项目原目录不变。"
-                                    "交付后 Liny 会在单独的副本上验收，由用户选择合并。",
-                        })
-                    context = history_store.context(self.root, t)
-                    if t.get("_contextTurns"):
-                        with self.stateLock:
-                            prior = [self.turns.get(key) for key in t["_contextTurns"]]
-                        context += history_store.conversation_context(t, prior, include_own=True)
-                    context += subagents.summary(t)
-                    if context:
-                        user["message"]["content"].insert(
-                            0, {"type": "text", "text": context}
-                        )
-                    if t.get("_teamBrief"):
-                        user["message"]["content"].insert(
-                            0, {"type": "text", "text": t["_teamBrief"]}
-                        )
-                    if t.get("_instruction"):
-                        user["message"]["content"].insert(
-                            0, {"type": "text", "text": t["_instruction"] + "\n\n"}
-                        )
-                    if t.get("provider") == "codex":
-                        role = {
-                            "ask": "本轮以解答问题为主，项目副本不会合并。",
-                            "edit": "本轮以编辑文件为主。",
-                            "agent": "",
-                        }[t["mode"]]
-                        user["message"]["content"].insert(
-                            0,
-                            {
+                        raise ValueError("此任务的调度协议版本不受支持。")
+                    if t.get("_orchestrationVersion") == 1:
+                        if not t.get("_attempted"):
+                            t["_attemptID"] = uuid.uuid4().hex
+                            if t.get("_activeAttempt"):
+                                answer_queue.advance_attempt(self, t, t["_attemptID"])
+                        user = execution.prepare(self, t, reference_base, options)
+                        if hub is not None and hub.scheduling:
+                            # The roster may have changed since this session opened.
+                            hub.policy["capabilities"] = options["request"]["capabilities"]
+                            tools, _ = mcp_hub.internal_tools(execution.identity(t), hub.policy)
+                            options["internal_tools"] = [tool["name"] for tool in tools]
+                            t["_control"] = True
+                    else:
+                        # Resume a pre-v1 checkpoint using its original runner contract.
+                        user = frames.user_frame({**t, "_base": reference_base, "prompt": answer_queue.model_prompt(t, self.turns)})
+                        for note in (
+                            team_proposal.guidance(self, t), questions.guidance(t), goals.context(self, t),
+                            project_memory.context(t), session_refs.context(t),
+                            model_fallback.guidance(t),
+                        ):
+                            if note:
+                                user["message"]["content"].insert(0, {"type": "text", "text": note})
+                        if t.get("teamFlow") == "competition":
+                            user["message"]["content"].insert(0, {
                                 "type": "text",
-                                "text": "当前目录是 Liny 的本轮项目副本，项目内的改动在这里进行，"
-                                "由 Liny 处理合并。"
-                                + ("" if t.get("_parent") or t.get("teamFlow") == "competition"
-                                   else "项目原目录为 " + t["project"] + "。")
-                                + role
-                                + "请用中文回答，除非另有要求。",
-                            },
-                        )
-                    elif local:
-                        role = {
-                            "ask": "只阅读并回答，不要修改项目。",
-                            "edit": "只用文件编辑工具改动项目，不运行终端命令。",
-                            "agent": "可修改项目和执行本轮所需命令。",
-                        }[t["mode"]]
-                        user["message"]["content"].insert(
-                            0,
-                            {
-                                "type": "text",
-                                "text": "当前目录是 Liny 的本轮独立副本。项目文件仅在该目录内处理，每次请以当前文件为准。"
-                                + role
-                                + "请用中文回答，除非另有要求。",
-                            },
-                        )
+                                "text": "这是一次方案竞赛。请在本次独立副本中完成改动，保留项目原目录不变。"
+                                        "交付后 Liny 会在单独的副本上验收，由用户选择合并。",
+                            })
+                        context = history_store.context(self.root, t)
+                        if t.get("_contextTurns"):
+                            with self.stateLock:
+                                prior = [self.turns.get(key) for key in t["_contextTurns"]]
+                            context += history_store.conversation_context(t, prior, include_own=True)
+                        context += subagents.summary(t)
+                        if context:
+                            user["message"]["content"].insert(
+                                0, {"type": "text", "text": context}
+                            )
+                        if t.get("_teamBrief"):
+                            user["message"]["content"].insert(
+                                0, {"type": "text", "text": t["_teamBrief"]}
+                            )
+                        if t.get("_instruction"):
+                            user["message"]["content"].insert(
+                                0, {"type": "text", "text": t["_instruction"] + "\n\n"}
+                            )
+                        if t.get("provider") == "codex":
+                            role = {
+                                "ask": "本轮以解答问题为主，项目副本不会合并。",
+                                "edit": "本轮以编辑文件为主。",
+                                "agent": "",
+                            }[t["mode"]]
+                            user["message"]["content"].insert(
+                                0,
+                                {
+                                    "type": "text",
+                                    "text": "当前目录是 Liny 的本轮项目副本，项目内的改动在这里进行，"
+                                    "由 Liny 处理合并。"
+                                    + ("" if t.get("_parent") or t.get("teamFlow") == "competition"
+                                       else "项目原目录为 " + t["project"] + "。")
+                                    + role
+                                    + "请用中文回答，除非另有要求。",
+                                },
+                            )
+                        elif local:
+                            role = {
+                                "ask": "只阅读并回答，不要修改项目。",
+                                "edit": "只用文件编辑工具改动项目，不运行终端命令。",
+                                "agent": "可修改项目和执行本轮所需命令。",
+                            }[t["mode"]]
+                            user["message"]["content"].insert(
+                                0,
+                                {
+                                    "type": "text",
+                                    "text": "当前目录是 Liny 的本轮独立副本。项目文件仅在该目录内处理，每次请以当前文件为准。"
+                                    + role
+                                    + "请用中文回答，除非另有要求。",
+                                },
+                            )
                     with self.stateLock:
                         if self.close.is_set() or (stage / "stop").exists():
                             continue
@@ -1300,6 +1410,9 @@ class Engine:
                             if t.get("provider") == "codex" and frame.get("type") == "codexApproval":
                                 t["codexApproval"] = frame.get("card")
                             else:
+                                if frame.get("type") == "question_closed" and frame.get("call_id"):
+                                    answer_queue.cancel_live(self, t, call_id=frame["call_id"])
+                                    continue
                                 frames.reduce_frame(t, frame, stage)
                         if not running:
                             t["_inputClosed"] = True
@@ -1328,6 +1441,10 @@ class Engine:
                     else:
                         if status == "cancelled" or (stage / "stop").exists():
                             self.update(t, "cancelled", ended=time.time(), error="")
+                        elif model_fallback.on_failure(self, t, status, local=local, stage=stage):
+                            if t["phase"] == "error":
+                                return
+                            continue
                         elif self.interrupted_preview(t):
                             self.discard_transient(t)
                             return
@@ -1361,17 +1478,20 @@ class Engine:
                     if t.get("goal"):
                         goals.run(self, t)
                         return
-                    if t.get("teamFlow") == "competition" and not (
+                    if (t.get("teamFlow") == "competition" or t.get("_revisionCommand")) and not (
                         t.get("questions") and not t["files"]
                     ):
-                        self.checks.start(t, t["verificationCommand"], automatic=True)
-                    elif t["files"] and t["auto"]:
-                        try:
-                            workflow.apply_changes(
-                                stage, t, lambda: self.save(t, False)
-                            )
-                        except Exception as err:  # noqa: BLE001 - keep the upstream result available for manual retry
-                            t["mergeError"] = str(err)
+                        self.checks.start(t, t.get("_revisionCommand") or t["verificationCommand"], automatic=True)
+                    elif t["files"]:
+                        if t.get("_projectWorkflows") and not project_workflows.run(self, t):
+                            return
+                        if t["auto"]:
+                            try:
+                                workflow.apply_changes(
+                                    stage, t, lambda: self.save(t, False)
+                                )
+                            except Exception as err:  # noqa: BLE001 - keep the result available for manual retry
+                                t["mergeError"] = str(err)
                     self.complete(t)
                     return
                 elif step == "verify":
@@ -1414,6 +1534,7 @@ class Engine:
             self.stage_task(t["sid"], subagents.cleanup, self, t)
 
     def complete(self, t):
+        model_fallback.completed(self, t)
         team_proposal.capture(self, t)
         answer_queue.capture(t)
         team_proposal.prepare_autostart(t)
@@ -1459,6 +1580,15 @@ class Engine:
                     self.local.discard(t["jid"])
                     self.team_changed.notify_all()
                 self.publish({"kind": "local", "jid": t["jid"], "action": ""})
+
+    def open_editor_copy(self, t, path):
+        try:
+            if not any(item["path"] == path for item in t["files"]):
+                raise ValueError("请选择此轮变更中的文件。")
+            result = changes.editor_copy(self.stage(t), self.root / "CandidateEdits" / t["jid"], path)
+            self.publish(dict(kind="editorCopy", ticket=t["sid"], jid=t["jid"], path=str(result)))
+        except (ValueError, OSError, RuntimeError, KeyError) as exc:
+            self.publish(dict(kind="editorCopy", ticket=t["sid"], message=str(exc)))
 
     def get_diff(self, t, path):
         try:
@@ -1646,6 +1776,9 @@ class Engine:
             for source in discovery.SOURCES:
                 if source in self.enabled:
                     self.background(self.discover, source)
+        elif op == "codexProfile":
+            account = validate_id(msg.get("ticket"))
+            self.background(self.probe_codex_account, account)
         elif op == "providers":
             for key in providers.local_ids():
                 if key in self.enabled and msg.get("provider", key) == key:
@@ -1693,7 +1826,7 @@ class Engine:
                     if not self.can_stop(t):
                         return
                     queue = self.queues[t["sid"]]
-                    if t in queue[1:]:
+                    if t in queue[1:] and not t.get("lateFrom"):
                         queue.pop(queue.index(t, 1))
                         self.update(t, "cancelled", error="", ended=time.time())
                         if t.get("teamFlow"):
@@ -1713,18 +1846,25 @@ class Engine:
                         if t["_step"] == "upload" and t.get("_attempted"):
                             self.background(self.route(t).cancel, jid)
             elif op == "verify":
-                self.checks.start(t, msg.get("command", t.get("verificationCommand")))
+                self.checks.start(
+                    t, msg.get("command", t.get("verificationCommand")),
+                    workflow=project_workflows.manual(msg),
+                )
             elif op == "cancelCheck":
                 self.checks.cancel(t, msg.get("checkID"))
             elif op in {"apply", "undo"}:
                 self.merge_async(t, op == "undo")
+            elif op == "editorCopy":
+                self.stage_task(t["sid"], self.open_editor_copy, t, msg["path"])
             elif op == "diff":
                 self.stage_task(t["sid"], self.get_diff, t, msg["path"])
             elif (
                 op == "recover"
                 and t["phase"] == "error"
-                and t["_step"] in {"receive", "merge"}
+                and (t["_step"] in {"receive", "merge"} or model_fallback.recoverable(t))
             ):
+                if model_fallback.recoverable(t):
+                    model_fallback.recover(self, t, msg)
                 with self.stateLock:
                     if t.get("goal"):
                         goals.status(t, "active", "继续收取本轮成果，再执行验收。")

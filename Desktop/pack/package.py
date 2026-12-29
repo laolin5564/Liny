@@ -2,6 +2,7 @@
 """Package the same offline Electron payload for Ubuntu/Debian and Windows."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -56,6 +57,30 @@ def runtime(osname, arch):
     return archive
 
 
+def install_terminal(app, osname, arch):
+    """Use the target's pinned N-API build, never the packaging host's binary."""
+    name = f"@lydell/node-pty-{osname}-{arch}"
+    lock = json.loads((DESKTOP / "package-lock.json").read_text())
+    dependency = lock["packages"]["node_modules/" + name]
+    archive = CACHE / Path(dependency["resolved"]).name
+    if not archive.exists():
+        with tempfile.TemporaryDirectory(dir=CACHE) as directory:
+            part = Path(directory) / "pty.tgz"
+            urllib.request.urlretrieve(dependency["resolved"], part)
+            if "sha512-" + base64.b64encode(hashlib.sha512(part.read_bytes()).digest()).decode() != dependency["integrity"]:
+                raise ValueError(f"终端运行时校验失败 {name}")
+            os.replace(part, archive)
+    if "sha512-" + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode() != dependency["integrity"]:
+        raise ValueError(f"终端运行时校验失败 {name}")
+    with tempfile.TemporaryDirectory(dir=app) as directory:
+        with tarfile.open(archive) as package:
+            package.extractall(directory, filter="data")
+        dest = app / "node_modules" / name
+        shutil.move(Path(directory) / "package", dest)
+        for helper in dest.rglob("spawn-helper"):
+            helper.chmod(0o755)
+
+
 def prepare(osname, arch):
     archive = runtime(osname, arch)
     work = BUILD / f"{osname}-{arch}"
@@ -72,6 +97,7 @@ def prepare(osname, arch):
         raise ValueError("运行时版本与清单不符。")
     (dest / "resources/default_app.asar").unlink()
     shutil.copytree(APP, dest / "resources/app", ignore=shutil.ignore_patterns(".DS_Store", "._*"))
+    install_terminal(dest / "resources/app", osname, arch)
     if osname == "linux":
         (dest / "electron").rename(dest / "liny")
     else:

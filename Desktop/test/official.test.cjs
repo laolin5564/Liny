@@ -70,7 +70,8 @@ function fixture() {
       if (scenario === 'native') return console.log('Commands:\n  models  Show models\nFlags:\n  --tools <list>\n  -p, --single <prompt>')
       console.log('Commands:\n  models  Show models\n  login  Log in')
       if (!['unknown', 'signedOut'].includes(scenario)) console.log('  auth  Auth\n  usage  Usage')
-      return console.log('Flags:\n  --prompt-file <file>\n  --permission-mode <mode>\n  --disallowed-tools <list>\n  --session-id <id>\n  --no-subagents')
+      return console.log('Flags:\n  --prompt-file <file>\n  --permission-mode <mode>\n  --session-id <id>\n  --no-subagents' +
+        (scenario === 'noTools' ? '' : '\n  --tools <list>\n  --allow <rule>'))
     }
     if (command === 'auth --help') return console.log('Commands:\n  status  Read auth')
     if (command === 'auth status') return send({ authenticated: true, authMethod: scenario === 'key' ? 'apiKey' : 'oauth' })
@@ -91,6 +92,20 @@ function fixture() {
       for (const text_delta of ['你', '好']) send({ event: 'step_update', step_update: {
         step_type: 'agent_response', text_delta, step_index: 2, conversation_id: sid } })
       return send({ event: 'result', result: { status: 'SUCCESS', response: '你好', usage, conversation_id: sid } })
+    }
+    if (id === 'grok' && scenario !== 'messages') {
+      // As recorded from Grok 0.2.93, which reports neither its tools nor its usage.
+      send({ type: 'thought', data: secret })
+      send({ type: 'text', data: '\n' })
+      for (const data of ['你', '好']) send({ type: 'text', data })
+      if (scenario === 'steps') {
+        send({ type: 'thought', data: secret })
+        send({ type: 'text', data: '再见' })
+      }
+      if (scenario === 'failed') { send({ type: 'error', message: secret }); process.exitCode = 1; return }
+      if (scenario === 'truncated') return
+      const stopReason = { cancelled: 'Cancelled', tokens: 'MaxTokens' }[scenario] || 'EndTurn'
+      return send({ type: 'end', stopReason, sessionId: sid, requestId: secret })
     }
     send({ type: 'system', subtype: 'init', session_id: sid, user: secret })
     send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'answer' } } })
@@ -301,9 +316,10 @@ for (const [provider, plan, model] of [['claude', 'Max', 'claude-opus-4-5'], ['c
         onText: t => chunks.push(t), onStep: t => steps.push(t) })
       assert.deepEqual(chunks, ['你', '好'])
       assert.equal(result.text, chunks.join(''))
-      assert.ok(steps.length >= 2)
+      assert.ok(steps.length >= (provider === 'grok' ? 1 : 2))
       assert.doesNotMatch(JSON.stringify([result, steps]), /PRIVATE_FIXTURE/)
-      assert.deepEqual(result.usage, { inputTokens: 8, outputTokens: 2, cachedTokens: 3, writeTokens: 0 })
+      assert.deepEqual(result.usage, provider === 'grok' ? { inputTokens: 0, outputTokens: 0, cachedTokens: 0, writeTokens: 0 } :
+        { inputTokens: 8, outputTokens: 2, cachedTokens: 3, writeTokens: 0 })
       assert.ok(result.native)
       const items = transcript()
       const request = items.filter(t => t.prompt).at(-1)
@@ -333,7 +349,13 @@ for (const [provider, plan, model] of [['claude', 'Max', 'claude-opus-4-5'], ['c
           assert.deepEqual(items.find(x => x.settings).settings.permissions.deny, ['command(*)'])
           assert.equal(fs.existsSync(val('--settings')), false)
         }
-        if (provider === 'grok') assert.equal(fs.existsSync(val('--prompt-file')), false)
+        if (provider === 'grok') {
+          assert.equal(fs.existsSync(val('--prompt-file')), false)
+          const look = 'read_file,list_dir,grep'
+          assert.equal(args.includes('--tools') && val('--tools'),
+            { ask: look, edit: look + ',search_replace', agent: false }[mode])
+          assert.equal(args.includes('--allow') && val('--allow'), mode === 'edit' && 'Edit')
+        }
       }
       native = result.native
     }
@@ -471,6 +493,32 @@ test('current Grok executable can use literal -p while .cmd never receives a use
     assert.equal((await action).text, '你好')
     assert.equal(transcript().find(row => row.prompt).prompt, prompt)
   }
+})
+
+test('Grok keeps messages apart and still reads the older layout', async () => {
+  process.env.FIXTURE_CASE = 'steps'
+  assert.equal((await run({ provider: 'grok', prompt, cwd })).text, '你好\n\n再见')
+  process.env.FIXTURE_CASE = 'messages'
+  const result = await run({ provider: 'grok', prompt, cwd })
+  assert.equal(result.text, '你好')
+  assert.equal(result.usage.inputTokens, 8)
+})
+
+test('Grok that stopped early, or cannot be kept from running commands, has no reply', async () => {
+  for (const [scenario, message] of [['cancelled', /需要确认的操作/], ['tokens', /未完成/], ['failed', /未完成/],
+    ['truncated', /未完成/], ['mismatch', /其他会话/]]) {
+    process.env.FIXTURE_CASE = scenario
+    await assert.rejects(run({ provider: 'grok', prompt, cwd }), e => {
+      assert.match(e.message, message, scenario)
+      assert.doesNotMatch(String(e), /PRIVATE_FIXTURE/)
+      return true
+    })
+  }
+  process.env.FIXTURE_CASE = 'noTools'
+  const asked = transcript().filter(row => row.prompt).length
+  for (const mode of ['ask', 'edit']) await assert.rejects(run({ provider: 'grok', prompt, cwd, mode }), /工具范围/)
+  assert.equal(transcript().filter(row => row.prompt).length, asked)
+  assert.equal((await run({ provider: 'grok', prompt, cwd, mode: 'agent' })).text, '你好')
 })
 
 test('partial response, mismatched session and command errors are never a completed turn', async () => {

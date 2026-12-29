@@ -13,6 +13,9 @@ case "$style" in
   *) echo '请选择 community、release 或 debug。' >&2; exit 2 ;;
 esac
 cache="${MINICODE_BUILD_CACHE:-$repo/.build}"
+# Without the address this release could never receive the next one. Fail before the long build.
+updates=""
+if [[ "$style" == release ]]; then updates="$(python3 -B tools/update.py address)"; fi
 mkdir -p "$target" "$cache"
 target="$(cd "$target" && pwd)"
 cache="$(cd "$cache" && pwd)"
@@ -48,12 +51,15 @@ fi
 app="$tmp/$name.app"
 mkdir -p "$app/Contents"/{MacOS,Resources,Helpers}
 cp -X LICENSE "$app/Contents/Resources/LICENSE"
+cp -X Resources/Terminal/xterm* "$app/Contents/Resources/"
+cp -RX Resources/PromptDefaults "$app/Contents/Resources/"
 cp -X Resources/Info.plist "$app/Contents/Info.plist"
 if [[ "$style" == "debug" ]]; then
   /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier cn.laolin.minicode.qa' \
     -c "Set :CFBundleName $name" -c "Set :CFBundleDisplayName $name" \
     -c "Set :CFBundleExecutable $name" "$app/Contents/Info.plist"
 fi
+if [[ -n "$updates" ]]; then plutil -insert LinyUpdateURL -string "$updates" "$app/Contents/Info.plist"; fi
 plutil -lint "$app/Contents/Info.plist"
 if [[ ! -f "$cache/AppIcon.icns" || tools/icon.swift -nt "$cache/AppIcon.icns" ]]; then
   swift tools/icon.swift "$cache/AppIcon.iconset"
@@ -66,7 +72,7 @@ if [[ "$style" != community ]]; then
     if [[ -f "$image" ]]; then cp -X "$image" "$app/Contents/Resources/"; fi
   done
 fi
-if [[ ! -x "$cache/bin/MiniEngine" || -n "$(find Backend -type f \( -name "*.py" -o -name "*.pl" \) -newer "$cache/bin/MiniEngine" -print -quit)" || tools/engine.sh -nt "$cache/bin/MiniEngine" ]]; then
+if [[ ! -x "$cache/bin/MiniEngine" || -n "$(find Backend docs/{Swarm,TeamWorkflow,Multi-Model-Orchestration}.md -type f \( -name "*.py" -o -name "*.pl" -o -name "*.md" \) -newer "$cache/bin/MiniEngine" -print -quit)" || tools/engine.sh -nt "$cache/bin/MiniEngine" ]]; then
   ./tools/engine.sh "$cache" "${MINICODE_BUILD_PYTHON:-}"
 fi
 cp -X "$cache/bin/MiniEngine" "$app/Contents/Helpers/MiniEngine"
@@ -114,3 +120,4 @@ if [[ "$style" == release ]]; then
   cp "$tmp/build-inputs.sha256" "$tmp/full.log" "$target/"
 fi
 echo "Built $target/$name.app"
+if [[ -n "$updates" ]]; then echo "归档后用 tools/update.py publish 发布到更新服务器，步骤见 docs/Update.md。"; fi

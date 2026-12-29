@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import control_bridge
 import fcntl
 import json
 import os
@@ -31,6 +32,8 @@ _CANCELLED = "本轮已停止。"
 # The CLI adapter has already reduced private/raw events to display blocks.
 # Keep the journal scoped to the subset consumed by frames.reduce_frame.
 _FIELDS = {
+    "question_closed": ("type", "call_id"),
+    "control_notice": ("type", "message"),
     "consult": ("type", "id", "question", "model", "answer", "state"),
     "codexApproval": ("type", "card"),
     "steer_ack": ("type", "id", "accepted"),
@@ -394,12 +397,166 @@ class LocalRunner:
         self.deepseek_key = ""
         self.profiles: dict[str, dict] = {}
         self.runs = Path(root).resolve() / "Runs"
+        self.control_handler = None
+        self.control_defaults: dict[str, str] = {}
+        self._control_bridges: dict[str, tuple] = {}
+        self._control_guard = threading.Lock()
 
     def _stage(self, jid):
         stage = self.runs / _id(jid)
         if self.runs.is_symlink() or stage.is_symlink():
             raise ValueError("任务目录已被替换。")
         return stage
+
+    def bind_control(self, handler, *, project_id=None, role=None) -> None:
+        """Register the engine dispatcher behind every local control bridge."""
+        self.control_handler = handler
+        if project_id is not None:
+            self.control_defaults["project_id"] = str(project_id)
+        if role is not None:
+            self.control_defaults["role"] = str(role)
+
+    def _control_dispatch(self, action, args, binding):
+        handler = self.control_handler
+        if not callable(handler):
+            raise control_bridge.ControlError(control_bridge.ERR_NO_HANDLER + "。")
+        return handler(action, args, binding)
+
+    def _control_identity(self, jid, sid, options, work):
+        directory = work / "control"
+        identity = control_bridge.read_identity(directory)
+        if identity is not None:
+            return identity
+        options = options if isinstance(options, dict) else {}
+        private = options.get("control_identity")
+        private = private if isinstance(private, dict) else {}
+        project_id = (
+            private.get("project_id")
+            or self.control_defaults.get("project_id")
+            or self.root_name()
+        )
+        attempt_id = private.get("attempt_id") or os.urandom(16).hex()
+        role = private.get("role") or self.control_defaults.get("role") or "worker"
+        base = {
+            "project_id": str(project_id),
+            "session_id": str(sid),
+            "task_id": str(jid),
+            "attempt_id": str(attempt_id),
+            "role": str(role),
+        }
+        return control_bridge.create_identity(directory, base)
+
+    def root_name(self):
+        return Path(self.runs).parent.name or "local"
+
+    def _start_control(self, jid, work, identity):
+        directory = work / "control"
+        service = control_bridge.ControlService(
+            directory,
+            self._control_dispatch,
+            attempt_token=identity["token"],
+        )
+        server = control_bridge.BridgeServer(directory, service, identity).start()
+        service.set_connection(server.connection)
+        with self._control_guard:
+            self._control_bridges[jid] = (service, server)
+
+    def _open_bridge(self, jid, sid, options, work):
+        identity = self._control_identity(jid, sid, options, work)
+        with self._control_guard:
+            pair = self._control_bridges.get(jid)
+            if pair is not None and pair[1].running:
+                return
+            if pair is not None:
+                self._control_bridges.pop(jid, None)
+                pair[1].stop()
+        self._start_control(jid, work, identity)
+
+    def _ensure_bridge(self, jid, work, state):
+        # poll owns the job gate. Read the state once so a worker's atomic
+        # replacement cannot unlink the record between open and fstat.
+        if state not in _ACTIVE:
+            self._close_bridge(jid)
+            return
+        identity = control_bridge.read_identity(work / "control")
+        if identity is None:
+            self._close_bridge(jid)
+            return
+        with self._control_guard:
+            pair = self._control_bridges.get(jid)
+            if pair is not None and pair[1].running:
+                return
+            if pair is not None:
+                self._control_bridges.pop(jid, None)
+                pair[1].stop()
+        self._start_control(jid, work, identity)
+
+    def _close_bridge(self, jid):
+        with self._control_guard:
+            pair = self._control_bridges.pop(jid, None)
+        if pair is not None:
+            pair[1].stop()
+
+    def _cancel_bridge(self, jid, reason=None):
+        with self._control_guard:
+            pair = self._control_bridges.get(jid)
+        if pair is None:
+            return
+        with contextlib.suppress(control_bridge.ControlError):
+            pair[0].cancel_pending(reason=reason)
+
+    def _service_for_binding(self, binding):
+        base = control_bridge.validate_binding(binding)
+        jid = base["task_id"]
+        try:
+            stage = self._stage(jid)
+        except ValueError as exc:
+            raise control_bridge.ControlError("任务标识无效。") from exc
+        if not stage.exists():
+            raise control_bridge.ControlError("任务不存在或已清理。")
+        work = stage / ".local"
+        identity = control_bridge.read_identity(work / "control")
+        if identity is None:
+            raise control_bridge.ControlError("任务不存在或已清理。")
+        for field in ("project_id", "session_id", "task_id", "attempt_id"):
+            if base[field] != identity[field]:
+                raise control_bridge.ControlError("身份绑定与任务不一致。")
+        with self._control_guard:
+            pair = self._control_bridges.get(jid)
+        if pair is not None:
+            return pair[0]
+        return control_bridge.ControlService(
+            work / "control",
+            self._control_dispatch,
+            attempt_token=identity["token"],
+        )
+
+    def handle(self, action, args, binding, *, wait=None):
+        """Shared control entry for the API/remote tunnel and local tools."""
+        cid = ""
+        if isinstance(binding, dict) and isinstance(binding.get("call_id"), str):
+            cid = binding["call_id"]
+        try:
+            service = self._service_for_binding(binding)
+        except control_bridge.ControlError as exc:
+            return control_bridge.error_receipt(cid, str(exc))
+        return service.handle(action, args, binding, wait=wait)
+
+    def complete(self, call_id, result=None, *, binding, status="ok", error=None):
+        try:
+            service = self._service_for_binding(binding)
+        except control_bridge.ControlError as exc:
+            return control_bridge.error_receipt(call_id, str(exc))
+        return service.complete(
+            call_id, binding, status=status, result=result, error=error
+        )
+
+    def wait_for(self, call_id, binding, timeout=None):
+        try:
+            service = self._service_for_binding(binding)
+        except control_bridge.ControlError as exc:
+            return control_bridge.error_receipt(call_id, str(exc))
+        return service.wait(call_id, binding, timeout=timeout)
 
     def dispatch(
         self, jid: str, sid: str, base: Path, message: dict, options: dict, *, profile=None
@@ -436,8 +593,10 @@ class LocalRunner:
                     (work / "steer-open").touch(mode=0o600)
                 _save(work / "request", {"message": message, "options": options})
                 _save(stage / ".local.json", rec)
+                self._open_bridge(jid, sid, options, work)
                 _spawn(work, payload)
-            except (OSError, ValueError, RuntimeError, TypeError):
+            except (OSError, ValueError, RuntimeError, TypeError, control_bridge.ControlError):
+                self._close_bridge(jid)
                 _finish(
                     work,
                     rec,
@@ -450,10 +609,12 @@ class LocalRunner:
         if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             raise ValueError("任务读取位置无效。")
         if not stage.exists():
+            self._close_bridge(jid)
             return "missing", offset, []
         with _gate(stage) as work:
             rec = _record(work)
             state = rec["state"]
+            self._ensure_bridge(jid, work, state)
             if state == "missing" or rec.get("clean"):
                 return state, offset, []
             final = rec.get("result")
@@ -532,7 +693,10 @@ class LocalRunner:
                 return False
             provider = record["provider"]
             content = message.get("message", {}).get("content")
-            if not isinstance(content, list) or not any(
+            if not isinstance(content, list) or not (
+                message.get("version") == 1 and message.get("context")
+                and (provider == "deepseek" or providers.get(provider).custom)
+            ) and not any(
                 part.get("type") == "image" or str(part.get("text") or "").strip()
                 for part in content
             ):
@@ -546,7 +710,11 @@ class LocalRunner:
                     prompt, images = provider_cli._contents(message, provider, folder)
                 except provider_cli.PublicError:
                     return False
-                payload = {"prompt": prompt, "images": [str(p) for p in images]}
+                payload = {"images": [str(p) for p in images]}
+                if message.get("version") == 1:
+                    payload.update(version=1, user=message["user"])
+                else:
+                    payload["prompt"] = prompt
             if _stopped(work) or not (work / "steer-open").is_file():
                 return False
             _save(work / f"steer-{len(requests)}-{mid}", payload)
@@ -565,6 +733,7 @@ class LocalRunner:
                 # Only the original worker owns the live CLI process group.
                 if not (work / "cancel").is_file(follow_symlinks=False):
                     _save(work / "cancel", True)
+                self._cancel_bridge(jid, _CANCELLED)
             else:
                 return state
             return "cancelled"
@@ -597,7 +766,9 @@ class LocalRunner:
     def cleanup(self, jid: str) -> None:
         stage = self._stage(jid)
         if not stage.exists():
+            self._close_bridge(jid)
             return
+        self._close_bridge(jid)
         with _gate(stage) as work:
             rec = _record(work)
             state = rec["state"]
@@ -617,6 +788,22 @@ class LocalRunner:
             _save(stage / ".local.json", {"state": state, "clean": True})
             if work.exists():
                 shutil.rmtree(work)
+
+    def reopen(self, jid: str) -> bool:
+        """Release a finished job so a fallback model can dispatch in the same stage."""
+        stage = self._stage(jid)
+        if not stage.exists():
+            self._close_bridge(jid)
+            return False
+        self._close_bridge(jid)
+        with _gate(stage) as work:
+            rec = _record(work)
+            if rec["state"] in _ACTIVE or rec["state"] == "starting":
+                return False
+            _save(stage / ".local.json", {"state": "missing", "clean": True})
+            if work.exists():
+                shutil.rmtree(work)
+            return True
 
 
 class _Stopped(Exception):
@@ -728,13 +915,20 @@ def _execute(stage, work, rec, cancelled):
 
 
 def _run_worker(stage, work, rec):
-    stopped = threading.Event()
+    stopped = False
+
+    def stop(*_):
+        # Only assign here. A second signal can interrupt this handler, and
+        # Event.set() would then wait forever for the lock its own thread holds.
+        nonlocal stopped
+        stopped = True
+
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, lambda *_: stopped.set())
+            signal.signal(sig, stop)
 
     def cancelled():
-        return stopped.is_set() or _stopped(work)
+        return stopped or _stopped(work)
 
     try:
         state, result = _execute(stage, work, rec, cancelled)
@@ -779,4 +973,5 @@ def worker(stage: Path) -> int:
             tmp = _directory(work / "tmp")
             os.environ.update(TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
             tempfile.tempdir = None
+            control_bridge.export_environment(work / "control")
         return _run_worker(stage, work, rec)

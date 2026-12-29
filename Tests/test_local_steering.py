@@ -46,7 +46,8 @@ def result(answer):
         emit(event="result", result=dict(status="SUCCESS", conversation_id=native,
                                          response=answer))
     else:
-        emit(type="result", subtype="success", session_id=native, result=answer)
+        emit(type="text", data=answer)
+        emit(type="end", stopReason="EndTurn", sessionId=native)
 
 def interrupted(*_):
     # A CLI may try to finish while its replacement is starting.
@@ -78,8 +79,6 @@ if step == "wrong":
 signal.signal(signal.SIGTERM, interrupted)
 if agy:
     emit(event="init", conversation_id=native, init=dict(model=model))
-else:
-    emit(type="system", subtype="init", session_id=native, model=model)
 if step == "abort":
     sys.exit(1)
 if agy:
@@ -91,11 +90,23 @@ if agy:
         step_index=1, step_type="tool", state="DONE", conversation_id=native,
         tool_name="write_file", tool_info=dict(parameters=dict(Path=progress.name),
                                                 output=step)))
+elif step == "wrong":
+    # Grok names its session only at the end. Any text before that is progress.
+    emit(type="end", stopReason="EndTurn", sessionId=native)
+    sys.exit(0)
 else:
-    emit(type="tool_use", id="write", name="write", input=dict(path=progress.name))
-    emit(type="tool_result", tool_use_id="write", content=step)
-if step in ("first", "change"):
-    time.sleep(30)
+    emit(type="thought", data="private-diagnostics")
+    emit(type="text", data=f"[{step}]")
+if step == "silent":
+    # Grok does not report a command. All one sees is that nothing is printed.
+    time.sleep(1.2)
+    progress.write_text(progress.read_text() + "/settled")
+if step in ("first", "change", "silent"):
+    until = time.monotonic() + 30
+    while time.monotonic() < until:
+        if not agy:
+            emit(type="text", data=".")
+        time.sleep(0.05)
     result("obsolete response")
 else:
     result("final response")
@@ -112,8 +123,20 @@ def message(step):
     }
 
 
+def arrived(batch, step):
+    """Whether the worker showed this step. Grok reports text only, not its tools."""
+    said = "".join(
+        f["event"]["delta"]["text"] for f in batch
+        if f["type"] == "stream_event" and f["event"]["type"] == "content_block_delta"
+    )
+    return f"[{step}]" in said or any(
+        f["type"] == "user" and f["message"]["content"][0].get("content") == step
+        for f in batch
+    )
+
+
 class LocalSteeringTests(unittest.TestCase):
-    def start(self, provider):
+    def start(self, provider, step="first"):
         home = Path(
             self.enterContext(TemporaryDirectory(prefix="本机 引导 "))
         ).resolve()
@@ -133,11 +156,11 @@ class LocalSteeringTests(unittest.TestCase):
                 self.jid,
                 uuid4().hex,
                 base,
-                message("first"),
+                message(step),
                 dict(provider=provider, mode="edit", steer=True),
             )
         self.addCleanup(self.close_job, self.runner, self.jid)
-        self.wait_step("first")
+        self.wait_step(step)
         return home
 
     def close_job(self, runner, jid):
@@ -167,11 +190,7 @@ class LocalSteeringTests(unittest.TestCase):
                 self.assertNotIn("synthetic-", str(batch))
                 self.assertNotIn("private-diagnostics", str(batch))
                 return batch
-            if any(
-                f["type"] == "user"
-                and f["message"]["content"][0].get("content") == step
-                for f in batch
-            ):
+            if arrived(batch, step):
                 self.assertNotIn("result", [f["type"] for f in batch])
                 return batch
             self.assertLess(time.monotonic(), until, (step, batch[-3:]))
@@ -208,7 +227,7 @@ class LocalSteeringTests(unittest.TestCase):
                     if block["type"] in {"tool_use", "tool_result"}
                 ]
                 ids = [b["id"] for b in tools if b["type"] == "tool_use"]
-                self.assertEqual(len(set(ids)), 3)
+                self.assertEqual(len(set(ids)), 3 if provider == "agy" else 0)
                 self.assertEqual(
                     [b["tool_use_id"] for b in tools if b["type"] == "tool_result"],
                     ids,
@@ -236,6 +255,16 @@ class LocalSteeringTests(unittest.TestCase):
                     "base/first/change/finish",
                 )
                 self.assertEqual((self.stage / "base/progress.txt").read_text(), "base")
+
+    def test_silent_command_settles_before_grok_is_redirected(self):
+        self.start("grok", "silent")
+        time.sleep(0.4)
+        self.assertTrue(self.runner.steer(self.jid, uuid4().hex, message("finish")))
+        self.wait_step("ok")
+        self.assertEqual(
+            [(c["step"], c["before"]) for c in self.calls()],
+            [("silent", "base"), ("finish", "base/silent/settled")],
+        )
 
     def test_consecutive_inputs_survive_one_or_two_resumes(self):
         for provider in ("agy", "grok"):

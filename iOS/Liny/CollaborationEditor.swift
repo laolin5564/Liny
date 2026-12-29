@@ -208,6 +208,9 @@ struct CollaborationEditor: View {
                     }
                 }
                 let names = catalog.compositionLabels(rows)
+                if catalog.supportsLiny2 {
+                    ScopeWarnings(rows: $rows, names: names)
+                }
                 ForEach(rows) { target in
                     let id = target.id
                     let member = $rows.member(target)
@@ -384,5 +387,141 @@ struct CrewOptions: View {
                 if on { values.append(id) }
                 target.dependencies = values.isEmpty ? nil : values
             })
+    }
+}
+
+private struct ScopeWarnings: View {
+    @Binding var rows: [Target]
+    let names: [String]
+
+    var body: some View {
+        let overlaps = Target.writeOverlaps(rows)
+        if !overlaps.isEmpty {
+            Section("预计修改范围重叠") {
+                ForEach(overlaps, id: \.firstAndSecond) { pair in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("\(pair.first + 1) · \(names[pair.first]) 与 \(pair.second + 1) · \(names[pair.second])",
+                              systemImage: "square.on.square").font(.subheadline.bold())
+                        Text(pair.paths.joined(separator: "\n")).font(.footnote.monospaced()).textSelection(.enabled)
+                        Button("让成员 \(pair.second + 1) 等待成员 \(pair.first + 1)") {
+                            guard rows.indices.contains(pair.second), let id = rows[pair.first].memberID else { return }
+                            rows[pair.second].dependencies = (rows[pair.second].dependencies ?? []) + [id]
+                        }.buttonStyle(.bordered)
+                    }
+                }
+                Text("可调整修改范围、设置前置成员，也可以保持并行。实际改动及合并冲突以执行结果为准。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private extension Target.Overlap {
+    var firstAndSecond: [Int] { [first, second] }
+}
+
+struct ProposalControl: View {
+    let proposal: PhoneTeamProposal
+    let jid, sid: String
+    @EnvironmentObject private var store: PhoneStore
+    @State private var working = false
+    @State private var submitted = false
+    @State private var feedback = ""
+    @State private var editing = false
+    @State private var adjusted: [Target]?
+
+    var body: some View {
+        let rows = adjusted ?? proposal.targets
+        VStack(alignment: .leading, spacing: 9) {
+            Label("建议 \(proposal.members.count) 位成员协作", systemImage: "person.2").font(.headline)
+            if let rows, adjusted != nil {
+                ForEach(rows.indices, id: \.self) { i in
+                    let dependencies = (rows[i].dependencies ?? []).compactMap { Int($0) }.map { String($0 + 1) }
+                    let scopes = rows[i].assigned.writeScopes?.joined(separator: "、") ?? "未指定范围"
+                    Text("\(i + 1) · \(name(rows[i])) · \(scopes)" +
+                         (dependencies.isEmpty ? "" : " · 等待成员 " + dependencies.joined(separator: "、")))
+                }
+                if !Target.writeOverlaps(rows).isEmpty {
+                    Label("调整后仍有预计重叠，可继续并行。", systemImage: "square.on.square")
+                }
+            } else if let summary = proposal.writePlan, !summary.isEmpty {
+                Text(summary).textSelection(.enabled)
+            }
+            if proposal.members.contains(where: { $0.enabled == false }) {
+                Text("有成员已停用，请在电脑上调整这份分工。")
+            } else {
+                HStack {
+                    if rows != nil {
+                        Button("调整范围与顺序") { editing = true }
+                    }
+                    Button(submitted ? "已受理" : working ? "正在提交…" : "开始协作") { start() }
+                        .buttonStyle(.borderedProminent).accessibilityIdentifier("proposal.start")
+                }.disabled(working || submitted)
+            }
+            if !feedback.isEmpty { Text(feedback).foregroundStyle(.secondary) }
+        }
+        .font(.subheadline)
+        .padding().background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .onChange(of: proposal) { _, _ in
+            editing = false
+            adjusted = nil
+        }
+        .sheet(isPresented: $editing) {
+            if let rows {
+                ProposalEditor(rows: rows, names: rows.map(name)) { adjusted = $0 }
+            }
+        }
+    }
+
+    private func name(_ target: Target) -> String { store.catalog?.name(target) ?? target.provider }
+
+    private func start() {
+        guard store.currentSessionID == sid, store.conversation?.turns.first(where: { $0.id == jid })?.teamProposal == proposal
+        else {
+            feedback = "分工已更新，请查看最新建议。"
+            return
+        }
+        working = true
+        feedback = ""
+        let plan = adjusted.map(PhoneTeamProposal.plan)
+        Task {
+            defer { working = false }
+            do {
+                try await store.act(id: jid) { .startTeam(requestID: $0, scopePlan: plan) }
+                submitted = true
+            } catch { feedback = error.localizedDescription }
+        }
+    }
+}
+
+private struct ProposalEditor: View {
+    @State var rows: [Target]
+    let names: [String]
+    let apply: ([Target]) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let problem = Target.crewProblem(rows)
+        NavigationStack {
+            Form {
+                ScopeWarnings(rows: $rows, names: names)
+                ForEach(rows.indices, id: \.self) { i in
+                    Section("\(i + 1) · \(names[i])") {
+                        let peers = rows.indices.filter { $0 != i }.map {
+                            CrewPeer(id: String($0), name: "\($0 + 1) · \(names[$0])")
+                        }
+                        CrewOptions(target: $rows[i], peers: peers, identifier: "proposal.\(i)")
+                    }
+                }
+                if let problem { Text(problem).foregroundStyle(.red) }
+            }
+            .navigationTitle("调整范围与顺序")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { apply(rows); dismiss() }.disabled(problem != nil)
+                }
+            }
+        }
     }
 }

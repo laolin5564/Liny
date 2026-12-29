@@ -131,6 +131,12 @@ enum ShortcutCatalog {
                 keywords: ["queue", "cmd+enter", "command+return", "排队", "队列"]
             ),
             ShortcutItem(
+                id: "composer.templates", category: .composer,
+                title: "填入提示词或技能",
+                detail: "在草稿开头输入 /，用 ↑↓ 选择，Tab 填入，Esc 收起。回车仍发送原文",
+                keys: ["/"], keywords: ["prompt", "skill", "slash", "斜杠", "模板", "提示词", "技能"]
+            ),
+            ShortcutItem(
                 id: "composer.reference", category: .composer,
                 title: "引用历史内容",
                 detail: "在输入框开头或空白后输入 @，引用会话、回答、成员答复、变更或验收",

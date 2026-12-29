@@ -4,7 +4,32 @@ import Foundation
 /// No engine, real project, Keychain, or network. Validate the durable Swift outbox and phone contract.
 @main @MainActor
 private enum TeamFlowTests {
+    static func writePlanAndExecution() {
+        func writer(_ id: String, _ path: String, _ repository: String = "A",
+                    _ assignment: String = "", _ dependencies: [String] = []) -> PlannedWriter {
+            PlannedWriter(id: id, repository: repository, name: id, assignment: assignment,
+                          scopes: path.isEmpty ? [] : [path], dependencies: dependencies)
+        }
+        let a = writer("a", "Src/"), b = writer("b", "./src//test.swift")
+        let rows = [a, b, writer("c", "src", "B"), writer("d", "src", "A", "【只读】检查"),
+                    writer("e", "srcs"), writer("f", "")]
+        precondition(PlannedWriter.intersections(rows) == [.init(first: "a", second: "b", path: "./src//test.swift")])
+        precondition(PlannedWriter.summary(rows, readOnly: false).contains("未声明范围 · f"))
+        precondition(PlannedWriter.intersections(rows, flow: .competition).isEmpty)
+        precondition(PlannedWriter.intersections(rows, readOnly: true).isEmpty)
+        let ordered = [writer("z", "src", "A", "", ["y"]), writer("y", "", "A", "只读", ["a"]), a]
+        precondition(PlannedWriter.intersections(ordered).isEmpty)
+        func member(_ id: String, _ sid: String, _ waiting: Bool) -> GroupMember {
+            GroupMember(id: id, sid: sid, name: sid, agent: "codex", status: "", waiting: waiting, issue: "")
+        }
+        let stages = ExecutionNode.plan([member("new", "A", true), member("b", "B", false)]) {
+            $0 == "A" ? ["old", "new"] : ["b"]
+        }
+        precondition(stages.map(\.attempt) == [2, 1] && stages.map(\.stage) == [1, 1])
+    }
+
     static func main() async throws {
+        writePlanAndExecution()
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("Liny-team-\(UUID())")
         let project = root.appendingPathComponent("Sample")
@@ -371,6 +396,16 @@ private enum TeamFlowTests {
         ws.receive(Event(kind: "turn", turn: failed))
         ws.receive(Event(kind: "turn", turn: original))
         precondition(ws.groupMembers(selection).map(\.id) == jobs.map(\.id))
+        func graph() -> [ExecutionNode] {
+            ExecutionNode.plan(ws.groupMembers(selection)) { ws.groupJobIDs(group, in: $0) }
+        }
+        let nodes = graph()
+        precondition(nodes.map(\.stage) == [1, 1, 2])
+        precondition(nodes[0].affectedBy.isEmpty && nodes[1].affectedBy.isEmpty)
+        precondition(nodes[2].affectedBy == [nodes[0].title])
+        precondition(nodes[2].inputs == [nodes[0].title, nodes[1].title])
+        let report = ExecutionNode.report(nodes)
+        precondition(report.contains("阶段 2") && report.contains("受影响") && !report.contains("保留本轮要求"))
         precondition(original.teamNotice?.contains("1") == true)
         precondition(ws.teamRetryLabel(failed) != nil && ws.teamRetryLabel(original) == nil)
         let count = ws.library.pending.count
@@ -390,6 +425,8 @@ private enum TeamFlowTests {
         ws.receive(Event(kind: "turn", turn: failed))
         precondition(ws.groupMembers(selection).map(\.id) == [attempt.id, success.id, original.id])
         precondition(ws.teamRetryLabel(failed) == nil && ws.teamRetryLabel(original) == "重新汇总")
+        let after = graph()
+        precondition(after[0].attempt == 2 && after[2].previousInputs == [after[0].title])
         ws.retryTeam(original)
         let updated = ws.library.pending.last!
         precondition(updated.sid == original.sid && updated.id != original.id)

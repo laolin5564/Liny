@@ -127,9 +127,15 @@ final class PhoneLink {
         return request(method, path, body, null);
     }
 
+    // Both lookups use POST to carry the project, session and optional raw arguments.
+    static boolean promptRead(String method, String path) {
+        return "POST".equals(method) && ("/prompts".equals(path) || "/prompt".equals(path));
+    }
+
     JSONObject request(String method, String path, JSONObject body, Read read) throws Exception {
-        JSONObject reply = call(new Address(origin), token, method, path, body, "GET".equals(method) ? read : null);
-        if ("POST".equals(method)) checkReceipt(path, body, reply);
+        boolean reading = "GET".equals(method) || promptRead(method, path);
+        JSONObject reply = call(new Address(origin), token, method, path, body, reading ? read : null);
+        if (!reading && "POST".equals(method)) checkReceipt(path, body, reply);
         return reply;
     }
 

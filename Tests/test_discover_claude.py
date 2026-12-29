@@ -98,7 +98,7 @@ class ClaudeDiscovery(unittest.TestCase):
             user("系统附加内容", isMeta=True),
             user(
                 [
-                    {"type": "text", "text": "你是机器人"},
+                    {"type": "text", "text": "你是机器人", "source": "instructions"},
                     {"type": "image", "source": {"data": "图片"}},
                     {"type": "text", "text": "使用哪一组？后续请隐藏"},
                 ],
@@ -120,9 +120,20 @@ class ClaudeDiscovery(unittest.TestCase):
         self.write({"type": "summary", "summary": "摘要。\n不要收录"})
         rows = self.scan()
         self.assertCountEqual(
-            [row["title"] for row in rows], ["使用哪一组？", "摘要。"] + [""] * 7
+            [row["title"] for row in rows], ["使用哪一组？", "摘要。", "当前目录是任务副本", "role=worker 测试"] + [""] * 5
         )
         self.assertEqual(sum(bool(row["paths"]) for row in rows), 1)
+
+    def test_first_real_segment_and_pure_attachment_title(self):
+        self.write(
+            user("自动推进", origin="internal_continuation"),
+            user("本轮分工", source="assignment"),
+            user([{"type": "text", "text": "私有", "source": "session_ref"},
+                  {"type": "text", "text": "你是怎么理解的？", "source": "user"},
+                  {"type": "text", "text": "后面的补充"}]),
+        )
+        self.write(user([{"type": "image", "source": {"type": "base64", "data": "SECRET"}}]))
+        self.assertCountEqual([row["title"] for row in self.scan()], ["你是怎么理解的？", "图片附件"])
 
     def test_invalid_files_and_duplicated_ids(self):
         first = self.write(user("旧名称"))

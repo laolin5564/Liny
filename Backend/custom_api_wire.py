@@ -35,6 +35,9 @@ def _messages(rows, gemini):
     for row in rows:
         role = row["role"]
         if role == "assistant":
+            if "_native" not in row:
+                messages.append({"role": "model" if gemini else role, field: list(_input(row["content"], gemini))})
+                continue
             calls = {call["id"]: call for call in row["tool_calls"]}
             messages.append({"role": "model" if gemini else role, field: row["_native"]})
             continue
@@ -75,14 +78,20 @@ def payload(profile, model, messages, tools):
         if tools:
             body["tools"] = tools
         return "/chat/completions", body
+    system = "\n".join(row["content"] for row in messages if row["role"] == "system")
+    messages = [row for row in messages if row["role"] != "system"]
     if profile["protocol"] == "anthropic":
         body = dict(model=model, messages=_messages(messages, False), max_tokens=profile["maxTokens"], stream=stream)
+        if system:
+            body["system"] = system
         if tools:
             body["tools"] = _declarations(tools, "input_schema")
         return "/messages", body
     method = "streamGenerateContent?alt=sse" if stream else "generateContent"
     path = "/models/" + quote(model.removeprefix("models/"), safe="/") + ":" + method
     body = {"contents": _messages(messages, True)}
+    if system:
+        body["systemInstruction"] = {"parts": [{"text": system}]}
     if tools:
         body["tools"] = [{"functionDeclarations": _declarations(tools, "parametersJsonSchema")}]
     return path, body

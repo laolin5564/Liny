@@ -378,6 +378,265 @@ class DesktopBridgeTests(unittest.TestCase):
                 peer, child, fresh, {"content": [{"type": "text", "text": "新回执"}]}
             )
 
+    def test_non_agent_internal_tools_work_without_desktop_and_block_desktop_calls(self):
+        for mode, expected_tools in (
+            ("ask", "Read,Glob,Grep"),
+            ("edit", "Read,Glob,Grep,Edit,Write"),
+        ):
+            with self.subTest(mode=mode):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                self.jid = self.job.name
+                self.sockdir = Path("/tmp") / ("liny-" + self.jid)
+                self.socket = self.sockdir / "mcp.sock"
+                self.addCleanup(self.remove_socket)
+                (self.job / "base").mkdir(parents=True)
+                (self.job / "message").write_text(
+                    '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"查进度"}]}}\n'
+                )
+                (self.job / "options").write_text(
+                    json.dumps(
+                        {
+                            "protocol": 1,
+                            "mode": mode,
+                            "sid": self.sid,
+                            "tools": {
+                                "desktop": False,
+                                "internal": ["ask_user", "liny_get_context"],
+                            },
+                            "runtime": {
+                                "role": "host",
+                                "instructions": "使用内部工具查询资料。",
+                            },
+                        }
+                    )
+                )
+                listener = self.listen()
+                blocked_call = {
+                    "jsonrpc": "2.0",
+                    "id": "blk",
+                    "method": "tools/call",
+                    "params": {"name": "desktop_click", "arguments": {"x": 1}},
+                }
+                allowed_call = {
+                    "jsonrpc": "2.0",
+                    "id": "ok1",
+                    "method": "tools/call",
+                    "params": {"name": "ask_user", "arguments": {"questions": []}},
+                }
+                (self.home / "request").write_bytes(
+                    (json.dumps(blocked_call) + "\n" + json.dumps(allowed_call) + "\n").encode()
+                )
+                hub_reply = {
+                    "jsonrpc": "2.0",
+                    "id": "ok1",
+                    "result": {"content": [{"type": "text", "text": '{"status":"waiting"}'}]},
+                }
+                received = []
+
+                def broker():
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.settimeout(4)
+                        data = b""
+                        while not data.endswith(b"\n"):
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                        received.append(json.loads(data))
+                        conn.sendall((json.dumps(hub_reply) + "\n").encode())
+                        while conn.recv(4096):
+                            pass
+
+                with ThreadPoolExecutor(1) as pool:
+                    fut = pool.submit(broker)
+                    worker = self.run_perl(WORKER, self.job, check=False)
+                    fut.result(timeout=5)
+                self.assertEqual(worker.returncode, 0, worker.stderr)
+                self.assertEqual((self.job / "status").read_text().strip(), "ok")
+                # Only the whitelisted internal tool reached the hub socket; desktop_click was blocked.
+                self.assertEqual(received, [allowed_call])
+                replies = [
+                    json.loads(line)
+                    for line in (self.home / "response").read_bytes().splitlines()
+                ]
+                self.assertEqual(len(replies), 2)
+                self.assertEqual(replies[0]["id"], "blk")
+                self.assertEqual(replies[0]["error"]["code"], -32601)
+                self.assertEqual(replies[1], hub_reply)
+                args = json.loads((self.home / "args").read_text())
+                self.assertEqual(args[args.index("--tools") + 1], expected_tools)
+                allowed = args[args.index("--allowedTools") + 1].split(",")
+                self.assertEqual(
+                    allowed,
+                    expected_tools.split(",") + ["mcp__liny__ask_user", "mcp__liny__liny_get_context"],
+                )
+                self.assertNotIn("mcp__liny__*", allowed)
+                sys_prompt = args[args.index("--append-system-prompt") + 1]
+                self.assertIn("使用内部工具查询资料。", sys_prompt)
+                self.assertNotIn("desktop actions", sys_prompt)
+                self.assertNotIn("macbook_exec", sys_prompt)
+                # control.pl live_check stays inactive in non-agent internal-only mode.
+                self.assertEqual(
+                    self.run_perl(str(REMOTE / "control.pl"), "live_check", self.jid, self.sid).stdout,
+                    b"inactive\n",
+                )
+                self.assertEqual(self.control("mcp_cleanup").stdout, b"removed\n")
+
+    def test_internal_mcp_missing_socket_and_invalid_tool_rejected(self):
+        (self.job / "options").write_text(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "mode": "ask",
+                    "sid": self.sid,
+                    "tools": {"internal": ["ask_user"]},
+                }
+            )
+        )
+        (self.job / "message").write_text(
+            '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"q"}]}}\n'
+        )
+        self.assertNotEqual(self.run_perl(WORKER, self.job, check=False).returncode, 0)
+        self.assertEqual((self.job / "status").read_text().strip(), "mcp_unavailable")
+        self.assertFalse((self.home / "args").exists())
+
+        # Invalid tool name in options is rejected by both worker and bridge.
+        (self.job / "status").unlink()
+        (self.job / "started").rmdir()
+        (self.job / "options").write_text(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "mode": "ask",
+                    "sid": self.sid,
+                    "tools": {"internal": ["desktop_click"]},
+                }
+            )
+        )
+        self.listen()
+        self.assertNotEqual(self.run_perl(WORKER, self.job, check=False).returncode, 0)
+        self.assertEqual((self.job / "status").read_text().strip(), "invalid_input")
+        (self.job / "status").unlink()
+        self.assertNotEqual(
+            self.run_perl(WORKER, "--mcp", self.jid, check=False).returncode, 0
+        )
+
+
+    def test_agent_mode_internal_only_vs_coexisting_desktop(self):
+        (self.job / "message").write_text(
+            '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"q"}]}}\n'
+        )
+        def accept_and_close(sock):
+            conn, _ = sock.accept()
+            with conn:
+                while conn.recv(4096):
+                    pass
+
+        # 1) Agent mode with internal tools ONLY (desktop disabled)
+        (self.job / "options").write_text(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "mode": "agent",
+                    "sid": self.sid,
+                    "tools": {"desktop": False, "internal": ["submit_plan", "send_message"]},
+                }
+            )
+        )
+        listener = self.listen()
+        (self.home / "request").write_bytes(b"")
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(accept_and_close, listener)
+            worker = self.run_perl(WORKER, self.job, check=False)
+            fut.result(timeout=5)
+        listener.close()
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        args = json.loads((self.home / "args").read_text())
+        self.assertIn("Bash", args[args.index("--tools") + 1])
+        allowed = args[args.index("--allowedTools") + 1].split(",")
+        self.assertNotIn("mcp__liny__*", allowed)
+        self.assertIn("mcp__liny__submit_plan", allowed)
+        self.assertIn("mcp__liny__send_message", allowed)
+        sys_prompt = args[args.index("--append-system-prompt") + 1]
+        self.assertNotIn("desktop actions", sys_prompt)
+
+        # 2) Agent mode with BOTH desktop and internal tools coexisting
+        (self.job / "result").rename(self.job / "base")
+        (self.job / "started").rmdir()
+        (self.job / "status").unlink()
+        (self.job / "stream").unlink()
+        self.assertEqual(self.control("mcp_cleanup").stdout, b"removed\n")
+        (self.job / "options").write_text(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "mode": "agent",
+                    "sid": self.sid,
+                    "mcp": True,
+                    "tools": {"desktop": True, "internal": ["ask_user"]},
+                }
+            )
+        )
+        listener = self.listen()
+        with ThreadPoolExecutor(1) as pool:
+            fut = pool.submit(accept_and_close, listener)
+            worker = self.run_perl(WORKER, self.job, check=False)
+            fut.result(timeout=5)
+        listener.close()
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        args = json.loads((self.home / "args").read_text())
+        self.assertIn("mcp__liny__*", args[args.index("--allowedTools") + 1].split(","))
+        self.assertIn("desktop actions", args[args.index("--append-system-prompt") + 1])
+
+    def test_internal_only_bridge_reconnect_non_replay_and_cancel(self):
+        (self.job / "options").write_text(
+            json.dumps(
+                {
+                    "protocol": 1,
+                    "mode": "ask",
+                    "sid": self.sid,
+                    "tools": {"desktop": False, "internal": ["ask_user"]},
+                }
+            )
+        )
+        # Missing socket fails fast with mcp_unavailable before CLI.
+        self.assertNotEqual(self.run_perl(WORKER, self.job, check=False).returncode, 0)
+        self.assertEqual((self.job / "status").read_text().strip(), "mcp_unavailable")
+        self.assertFalse((self.home / "args").exists())
+        (self.job / "started").rmdir()
+        (self.job / "status").unlink()
+
+        first = self.listen()
+        child = self.start_bridge()
+        call = {
+            "jsonrpc": "2.0",
+            "id": "q1",
+            "method": "tools/call",
+            "params": {"name": "ask_user", "arguments": {"questions": []}},
+        }
+        with first.accept()[0] as peer:
+            child.stdin.write((json.dumps(call) + "\n").encode())
+            self.assertEqual(self.frame(peer), call)
+        first.close()
+        lost = self.frame(child.stdout)
+        self.assertEqual(lost["id"], "q1")
+        self.assertIn("结果未知", lost["error"]["message"])
+        self.assertEqual(self.control("mcp_cleanup").stdout, b"removed\n")
+        second = self.listen()
+        # Next call arrives without replaying q1; then cancellation exits bridge cleanly.
+        call2 = {
+            "jsonrpc": "2.0",
+            "id": "q2",
+            "method": "tools/call",
+            "params": {"name": "ask_user", "arguments": {"questions": [{"id": "a"}]}},
+        }
+        with second.accept()[0] as peer:
+            child.stdin.write((json.dumps(call2) + "\n").encode())
+            self.respond(peer, child, call2, {"content": [{"type": "text", "text": "ok"}]})
+            (self.job / "status").write_text("cancelled\n")
+            self.assertEqual(child.wait(timeout=4), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

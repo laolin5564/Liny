@@ -65,6 +65,8 @@ struct CompetitionView: View {
     init(group: GroupSelection, members: [GroupMember]) {
         self.group = group
         self.members = members
+        let saved = UserDefaults.standard.string(forKey: "Liny.Candidate." + group.groupID)
+        _selected = State(initialValue: members.first { $0.sid == saved }?.sid)
         let latest = Set(members.compactMap { $0.turn?.verifications?.last?.command })
         let initial = members.compactMap(\.verificationCommand).first ?? ""
         _command = State(initialValue: latest.count == 1 ? latest.first ?? initial : initial)
@@ -131,6 +133,9 @@ struct CompetitionView: View {
             }
             Spacer(minLength: 0)
         }.padding(20)
+            .onChange(of: selected) { _, sid in
+                UserDefaults.standard.set(sid, forKey: "Liny.Candidate." + group.groupID)
+            }
             .frame(width: width, height: height)
             .background(Ink.canvas).tint(Ink.accent)
     }
@@ -166,10 +171,11 @@ struct CompetitionView: View {
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             if let turn = member.turn {
-                if let retry = ws.teamRetryLabel(turn) {
-                    Button(retry) { ws.retryTeam(turn, in: group) }.buttonStyle(SoftStyle())
+                if ws.teamRetryLabel(turn) != nil {
+                    Button("从头重做") { ws.retryTeam(turn, in: group) }.buttonStyle(SoftStyle())
                         .help("用最初的项目版本和验收命令重新调用该模型")
                 }
+                RevisionButton(turn: turn)
                 CheckAction(turn: turn, command: command)
             } else if let pending = member.pending, pending.rejection != nil {
                 Button("重试发送") { ws.retryTeamSubmission(pending, in: group) }.buttonStyle(SoftStyle())
@@ -337,6 +343,7 @@ struct VerificationButton: View {
                         HStack {
                             Text("验收交付副本").font(.headline)
                             Spacer()
+                            WorkflowCheckMenu(turn: turn)
                             CheckAction(turn: turn, command: command)
                         }
                         CheckCommandField(command: $command, project: turn.project)
@@ -366,8 +373,8 @@ private struct CheckAction: View {
             Button("停止验收") { ws.sendCheckRequests([stop]) }.buttonStyle(SoftStyle())
                 .accessibilityIdentifier("competition.stopCheck")
         } else if turn.canVerify {
-            let request = turn.verifyRequest(command: command)
-            Button(turn.verifications?.isEmpty == false ? "重新验收" : "开始验收") {
+            let request = turn.verifyRequest(command: command, repeating: turn.verifications?.last)
+            Button(turn.verifications?.isEmpty == false ? "仅重测" : "开始验收") {
                 if let request { ws.sendCheckRequests([request]) }
             }.buttonStyle(SoftStyle()).disabled(request == nil).opacity(request == nil ? 0.5 : 1)
                 .help("在这一份交付副本上运行上方的验收命令")
@@ -390,7 +397,7 @@ private struct CheckTime: View {
     }
 }
 
-private struct CheckHistory: View {
+struct CheckHistory: View {
     @EnvironmentObject private var ws: Workspace
     let turn: Turn
     var showAnswer = false
@@ -412,7 +419,8 @@ private struct CheckHistory: View {
                             Divider()
                             ForEach(checks.reversed()) { record in
                                 let date = Date(timeIntervalSince1970: record.started)
-                                Button(date.formatted(date: .abbreviated, time: .standard) + " · " + record.checkTitle)
+                                Button([date.formatted(date: .abbreviated, time: .standard), record.workflowName, record.checkTitle]
+                                    .compactMap { $0 }.joined(separator: " · "))
                                 {
                                     historicalID = record.id
                                 }
@@ -424,6 +432,7 @@ private struct CheckHistory: View {
                     CheckTime(check: check)
                     Text(check.host).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
+                    RevisionButton(turn: turn, selectedCheck: check.id)
                     Button("完整日志") {
                         if let url = check.logURL(job: turn.id), FileManager.default.fileExists(atPath: url.path) {
                             preview = url
@@ -433,6 +442,9 @@ private struct CheckHistory: View {
                     }.buttonStyle(.plain).foregroundStyle(Ink.accent).fixedSize()
                 }
                 HStack(spacing: 8) {
+                    if let workflow = check.workflowName {
+                        Text(verbatim: workflow).lineLimit(1).help(workflow)
+                    }
                     if let snapshot = turn.teamSnapshot, !snapshot.isEmpty {
                         Text("起始版本 " + snapshot.prefix(8)).help(snapshot)
                     }
@@ -467,4 +479,79 @@ private struct CheckHistory: View {
 
 extension String {
     fileprivate var nilIfBlank: String? { trimmed.isEmpty ? nil : self }
+}
+
+struct RevisionButton: View {
+    @EnvironmentObject private var ws: Workspace
+    let turn: Turn
+    var selectedCheck: String?
+    @State private var visible = false
+    @State private var message = ""
+    @State private var handoff = ""
+    @State private var selected = Set<ReviewNote.ID>()
+    @State private var problem = ""
+
+    var body: some View {
+        if turn.canReviseDelivery {
+            Button("退回续改") {
+                selected = Set(ws.library.reviewNotes[turn.id].map(\.id))
+                problem = ""
+                visible = true
+            }.buttonStyle(SoftStyle()).accessibilityIdentifier("team.revise." + turn.id)
+                .popover(isPresented: $visible) { revisionForm }
+        }
+    }
+
+    private var revisionForm: some View {
+        let notes = ws.library.reviewNotes[turn.id]
+        let checks = turn.verifications ?? []
+        let check = checks.first { $0.id == selectedCheck } ?? checks.last
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("续改交付版本 " + turn.id.prefix(8)).font(.headline)
+            Text("在独立副本中保留原改动，完成后手动合并。").foregroundStyle(Ink.muted)
+            Picker("交给", selection: $handoff) {
+                Text("原成员 · " + turn.person).tag("")
+                ForEach(ws.enabledIDs, id: \.self) { target in
+                    Text("转交 · " + AgentInfo.short(target)).tag(target)
+                }
+            }
+            if let check {
+                Text(check.checkTitle + (check.passedCheck ? " · 修改后重测" : " · 携带失败日志并重测"))
+                    .foregroundStyle(check.checkColor)
+                Text(verbatim: check.command).font(.system(size: 11, design: .monospaced))
+                    .lineLimit(3).help(check.command)
+            }
+            if !notes.isEmpty {
+                Text("随附批注").fontWeight(.medium)
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(notes) { note in
+                            Toggle(isOn: Binding(get: { selected.contains(note.id) }, set: { included in
+                                if included { selected.insert(note.id) } else { selected.remove(note.id) }
+                            })) {
+                                Text(note.id.file + " · " + note.id.location.label + "　" + note.message)
+                                    .lineLimit(2).help(note.message)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 110)
+            }
+            TextField("需要修正的问题或补充要求", text: $message, axis: .vertical)
+                .lineLimit(3...7).textFieldStyle(.roundedBorder)
+            if !problem.isEmpty { Text(problem).foregroundStyle(Ink.red).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                Spacer()
+                Button("取消") { visible = false }.buttonStyle(SoftStyle())
+                Button("发送续改") {
+                    do {
+                        try ws.reviseDelivery(turn, feedback: message, handoff: handoff, checkID: check?.id,
+                                              notes: notes.filter { selected.contains($0.id) })
+                        visible = false
+                        message = ""
+                        handoff = ""
+                    } catch { problem = error.localizedDescription }
+                }.buttonStyle(SolidStyle())
+            }
+        }.lineLimit(nil).padding(16).frame(width: 390)
+    }
 }

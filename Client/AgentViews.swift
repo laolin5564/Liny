@@ -270,6 +270,7 @@ struct AgentSettings: View {
             ForEach(AgentInfo.ids.filter { AgentCapabilities.lookup($0).transport != "api" }, id: \.self) { id in
                 DividerLine()
                 accountRow(ws.info(id))
+                if id == "codex", ws.isEnabled(id) { CodexAccountCenter() }
             }
             HStack {
                 Text("模型 API").font(.system(size: 17, weight: .semibold))
@@ -507,7 +508,7 @@ struct AgentOptionsForm: View {
     }
 
     var body: some View {
-        let agent = ws.info(options.agent)
+        let agent = ws.accountInfo(options)
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Picker(
@@ -548,6 +549,7 @@ struct AgentOptionsForm: View {
                             ModelSearchSheet(agent: agent, selected: options.model) { selectModel($0) }
                         }
                 }
+                if options.agent == "codex" { CodexAccountPicker(choice: $options.codexAccount) }
                 if ws.offersCodexFast(options) {
                     CodexSpeedButton(choice: $options.codexFast)
                 }
@@ -785,5 +787,97 @@ private struct PhoneConnectionEditor: View {
         .onChange(of: local) { _, _ in error = "" }
         .onChange(of: relay) { _, _ in error = "" }
         .onChange(of: secret) { _, _ in error = "" }
+    }
+}
+
+struct CodexAccountPicker: View {
+    @EnvironmentObject var ws: Workspace
+    @Binding var choice: String?
+    var body: some View {
+        if ws.activeProfiles.count > 1 || choice != nil {
+            Menu {
+                ForEach(ws.activeProfiles) { row in
+                    Button {
+                        choice = row.id == "default" ? nil : row.id
+                    } label: {
+                        if row.id == (choice ?? "default") { Label(row.title, systemImage: "checkmark") }
+                        else { Text(row.title) }
+                    }
+                }
+            } label: {
+                Label(ws.accountTitle(choice), systemImage: "person.crop.circle").lineLimit(1)
+            }.menuStyle(.borderlessButton).fixedSize().help("选择本次对话使用的 Codex 账号")
+        }
+    }
+}
+
+private struct CodexAccountCenter: View {
+    @EnvironmentObject var ws: Workspace
+    @State private var name = ""
+    @State private var failure = ""
+    private func create(_ directory: URL? = nil) {
+        do {
+            try ws.addProfile(name, existing: directory)
+            failure = ""
+            name = ""
+        }
+        catch { failure = error.localizedDescription }
+    }
+    private func status(_ row: CodexProfile) -> String {
+        if row.disabled == true { return "已停用" }
+        let label = ws.profileStatus[row.id] ?? "未检查"
+        let available = ws.profileQuota[row.id]?.windows.compactMap { window in
+            window.expired(at: .now) ? nil : window.percent.map { window.label + " 剩余 " + $0 }
+        } ?? []
+        return ([label] + (available.isEmpty ? ["额度未上报"] : available)).joined(separator: " · ")
+    }
+    private func defaultButton(_ id: String) -> some View {
+        let selected = (ws.library.defaultCodexAccount ?? "default") == id
+        return Button(selected ? "新对话默认" : "设为默认") { ws.makeDefault(id) }.disabled(selected)
+    }
+    var body: some View {
+        DisclosureGroup("本机 Codex 账号 · " + ws.accountTitle(ws.library.defaultCodexAccount)) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack { Text("系统账号"); Spacer(); defaultButton("default") }
+                ForEach(ws.library.codexProfiles ?? []) { row in
+                    Divider()
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(row.title).bold()
+                            Text(status(row)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if row.disabled != true {
+                            Button("复制登录命令") {
+                                let path = row.directory.path.replacingOccurrences(of: "'", with: "'\\''")
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("CODEX_HOME='" + path + "' codex login", forType: .string)
+                            }
+                            Button("刷新") { ws.refreshProfile(row.id) }
+                            defaultButton(row.id)
+                        }
+                        Button(row.disabled == true ? "启用" : "停用") { ws.toggleProfile(row.id) }
+                    }
+                    Text(row.directory.resolvingSymlinksInPath().path).font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    TextField("账号别名", text: $name)
+                    Button("新建账号") { create() }
+                    Button("关联已有目录…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.showsHiddenFiles = true
+                        if panel.runModal() == .OK, let directory = panel.url { create(directory) }
+                    }
+                }
+                if !failure.isEmpty { Text(failure).foregroundStyle(.red) }
+                Text("新账号请复制登录命令，在终端完成官方登录后刷新。默认账号仅用于新对话。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(.vertical, 8).onAppear {
+                for row in ws.activeProfiles where row.id != "default" { ws.refreshProfile(row.id) }
+            }
+        }.padding(.bottom, 12)
     }
 }

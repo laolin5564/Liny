@@ -60,6 +60,7 @@ struct ConversationTabs: View {
                                     first: item.id == firstID, last: item.id == lastID,
                                     canReopen: canReopen
                                 ).equatable().frame(width: tabWidth).id(item.id)
+                                    .onDrag { paneProvider(item.id) }
                             }
                         }.padding(.horizontal, 3)
                     }
@@ -160,7 +161,7 @@ private struct ConversationTab: View, Equatable {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         HStack(spacing: 2) {
             Button {
-                if ws.library.selected == tab.id { ws.focusID += 1 } else { ws.select(tab.id) }
+                if ws.library.selected == tab.id { NotificationCenter.default.post(name: .linyShowChat, object:nil); ws.focusID += 1 } else { ws.select(tab.id) }
             } label: {
                 HStack(spacing: 6) {
                     Group {
@@ -219,6 +220,7 @@ private struct ConversationTab: View, Equatable {
     // Open the selected attempt even if a newer response has arrived meanwhile.
     fileprivate func openTeamResult(_ sid: String, id: String, reply: Bool = false) {
         if focusedGroupSheet != nil { focusedGroupSheet = nil }
+        if library.selected == sid { NotificationCenter.default.post(name: .linyShowChat, object: nil) }
         select(sid)
         guard library.selected == sid else { return }
         revealTurnID = id
@@ -260,6 +262,7 @@ struct TeamStrip: View {
     var body: some View {
         let members = ws.groupMembers(group)
         let competition = members.first?.flow == .competition
+        let expanded = ws.library.expandedTeamPlans?.contains(group.groupID) == true
         HStack(spacing: 7) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -306,12 +309,24 @@ struct TeamStrip: View {
                 }
             }
             Button {
+                var plans = ws.library.expandedTeamPlans ?? []
+                if expanded { plans.remove(group.groupID) } else { plans.insert(group.groupID) }
+                ws.library.expandedTeamPlans = plans
+            } label: {
+                Label("执行计划", systemImage: expanded ? "chevron.up" : "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 12, weight: .medium))
+            }.buttonStyle(.plain).foregroundStyle(expanded ? Ink.accent : Ink.text)
+                .accessibilityIdentifier("team.plan.toggle")
+            Button {
                 ws.focusedGroupSheet = group
             } label: {
                 Label(competition ? "竞赛结果" : "对照本组", systemImage: competition ? "trophy" : "rectangle.split.2x1")
                     .font(.system(size: 12, weight: .medium))
             }.buttonStyle(.plain).foregroundStyle(Ink.accent)
         }.padding(.horizontal, 14).frame(height: 37)
+        if expanded {
+            ExecutionMap(group: group, nodes: ExecutionNode.plan(members) { ws.groupJobIDs(group.groupID, in: $0) })
+        }
         DividerLine()
     }
 }
@@ -642,6 +657,7 @@ private struct ResultColumn: View, Equatable {
                 ws.retryTeamSubmission(pending, in: group)
             }.buttonStyle(SoftStyle()).accessibilityIdentifier("team.resend." + pending.id)
         } else if let turn = item.turn {
+            RevisionButton(turn: turn)
             if turn.phase == "error", turn.recoverable == true {
                 Button("继续收取原任务") { ws.command("recover", turn) }
                     .buttonStyle(SoftStyle()).accessibilityIdentifier("team.recover." + turn.id)
@@ -951,7 +967,8 @@ private struct TeamMemberEditor: View {
                     member.options.effort = ws.effort(for: member.options)
                 }
             }
-            if ws.offersCodexFast(member.options) {
+            if member.options.agent == "codex" { CodexAccountPicker(choice: $member.options.codexAccount) }
+                if ws.offersCodexFast(member.options) {
                 Toggle(
                     "快速模式 · 额度消耗更快",
                     isOn: Binding(
@@ -975,5 +992,105 @@ private struct TeamMemberEditor: View {
                 member.options.effort = ws.effort(for: member.options)
             }
         }
+    }
+}
+
+/// Wide windows show parallel nodes in columns. The same stages become
+/// a single scrollable list in compact windows and on the paired phone.
+private struct ExecutionMap: View {
+    @EnvironmentObject private var ws: Workspace
+    let group: GroupSelection
+    let nodes: [ExecutionNode]
+
+    var body: some View {
+        let stages = Dictionary(grouping: nodes, by: \.stage)
+        let focused = nodes.first { $0.member.sid == ws.library.selected }?.id
+        VStack(spacing: 4) {
+            HStack {
+                Text("\(stages.count) 个阶段 · \(nodes.count) 位成员").foregroundStyle(Ink.muted)
+                Spacer()
+                Button("导出计划") { export() }.buttonStyle(.plain).foregroundStyle(Ink.accent)
+                    .help("导出只读 HTML，可在 Windows、Linux 和手机上打开")
+            }.font(.system(size: 11))
+            GeometryReader { proxy in
+                let compact = proxy.size.width < 525
+                ScrollViewReader { scroll in
+                    ScrollView(compact ? .vertical : [.horizontal, .vertical]) {
+                        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                            : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
+                        layout {
+                            ForEach(stages.keys.sorted(), id: \.self) { stage in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text((stage > 1 ? (compact ? "↓ " : "→ ") : "") + "阶段 \(stage)")
+                                        .font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted)
+                                    ForEach(stages[stage] ?? []) { node in
+                                        card(node).id(node.id)
+                                    }
+                                }.frame(width: compact ? max(1, proxy.size.width - 4) : 248)
+                            }
+                        }.padding(1)
+                    }.onChange(of: focused, initial: true) { _, id in
+                        if let id { scroll.scrollTo(id, anchor: .center) }
+                    }
+                }
+            }.frame(height: 183)
+        }.padding(.horizontal, 14).padding(.bottom, 8)
+    }
+
+    @ViewBuilder private func card(_ node: ExecutionNode) -> some View {
+        let member = node.member
+        let active = ws.library.selected == member.sid
+        let files = node.files.joined(separator: "、")
+        let target = member.responseLabel ?? (member.waiting ? "打开进度" : "查看与补充")
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                ws.openTeamResult(member.sid, id: member.id)
+                if member.responseLabel == nil { ws.focusID += 1 }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        AgentGlyph(id: member.agent, size: 12)
+                        Text(node.title).fontWeight(.medium)
+                        Spacer(minLength: 3)
+                        Text("第 \(node.attempt) 次").foregroundStyle(Ink.muted)
+                    }
+                    Text(node.host + " · " + member.resultStatus)
+                        .foregroundStyle(member.hasProblem ? Ink.red : Ink.muted)
+                    if !node.dependencySummary.isEmpty {
+                        Text(node.dependencySummary).lineLimit(3).help(node.dependencySummary)
+                            .foregroundStyle(node.affectedBy.isEmpty ? Ink.muted : Ink.amber)
+                    }
+                    if let turn = member.turn {
+                        TimelineView(.periodic(from: .now, by: turn.done ? 3600 : 1)) { context in
+                            Text(turn.teamTiming(at: context.date.timeIntervalSince1970)).foregroundStyle(Ink.muted)
+                        }
+                        if !files.isEmpty { Text(files).truncationMode(.middle).help(files) }
+                    }
+                    Text(target + " ›").foregroundStyle(Ink.accent)
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("team.plan." + member.id)
+            HStack {
+                if let turn = member.turn {
+                    RevisionButton(turn: turn)
+                    if let retry = ws.teamRetryLabel(turn) {
+                        Button(retry) { ws.retryTeam(turn, in: group) }.buttonStyle(SoftStyle())
+                    } else if let hint = ws.teamRetryHint(turn) {
+                        Text(hint).foregroundStyle(Ink.amber).help(hint)
+                    }
+                } else if let pending = member.pending, pending.rejection != nil {
+                    Button("重试发送") { ws.retryTeamSubmission(pending, in: group) }.buttonStyle(SoftStyle())
+                }
+            }
+        }.font(.system(size: 11)).lineLimit(1).padding(9)
+            .background(Ink.side, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(active ? Ink.accent : Ink.muted.opacity(0.24)))
+    }
+
+    private func export() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Liny-执行计划.html"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try ExecutionNode.report(nodes).write(to: url, atomically: true, encoding: .utf8) }
+        catch { ws.tell(error.localizedDescription) }
     }
 }

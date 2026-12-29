@@ -30,6 +30,55 @@ private enum SidebarTests {
 
     private struct Failure: Error { let message: String }
 
+    private static func checkPaneStudio(_ ws: Workspace) {
+        let original = ws.library
+        defer {
+            ws.closeDetail()
+            ws.library = original
+            ws.refreshProject()
+        }
+        let first = Project(path: Identity.root.appendingPathComponent("项目甲").path)
+        let second = Project(path: Identity.root.appendingPathComponent("项目乙").path)
+        ws.library.projects = [first, second]
+        let rows = [first, first, first, second].map { Conversation(pid: $0.id) }
+        ws.library.sessions = rows
+        ws.library.tabOrder = rows.map(\.id)
+        ws.library.selected = rows[0].id
+        let studio = PaneStudio()
+        studio.sync(ws)
+        for index in 0...2 {
+            let row = rows[index]
+            let name = "图" + String(index) + ".png"
+            let image = Attachment(kind: "image", name: name, path: Identity.root.appendingPathComponent(name).path)
+            ws.setDraft(Draft(text: "同文", attachments: [image]), for: row.id)
+            if index > 0 { studio.open(.chat(row.id), ws: ws, edge: index == 1 ? .right : .bottom) }
+        }
+        precondition(studio.layout.groups.count == 3 && ws.library.selected == rows[2].id)
+        let before = studio.layout
+        studio.swap(rows[2].id, rows[0].id)
+        studio.undo(ws)
+        precondition(studio.layout == before)
+        for row in rows.prefix(3) {
+            studio.choose(.chat(row.id), ws: ws)
+            precondition(ws.library.selected == row.id && ws.draft.text == "同文")
+            precondition(ws.draft.attachments.first?.name == "图" + String(rows.firstIndex(of: row)!) + ".png")
+        }
+        let terminal = PaneTab.shell(first.path)
+        studio.open(terminal, ws: ws, edge: .center)
+        let saved = studio.layout
+        ws.openWeb(URL(string: "https://example.invalid/preview"))
+        studio.remember(PaneDetail(ws))
+        ws.select(rows[3].id)
+        studio.sync(ws, reveal: true)
+        precondition(studio.layout.groups.count == 1 && !ws.webOpen)
+        ws.select(rows[2].id)
+        let reopened = PaneStudio()
+        reopened.sync(ws)
+        precondition(reopened.layout == saved && reopened.needsRestart(terminal))
+        precondition(ws.webOpen && ws.previewURL?.lastPathComponent == "preview")
+        precondition(ws.library.pending.isEmpty)
+    }
+
     private static func checkWorkspaceSplit() {
         func layout(_ width: CGFloat, sidebar: Bool = true, changes: Bool = false, web: Bool = false)
             -> WorkspaceSplit
@@ -853,6 +902,7 @@ private enum SidebarTests {
         checkPatchReview(example)
         try await checkSourceSelection()
         let ws = Workspace() // Do not boot the engine.
+        checkPaneStudio(ws)
         checkSearchSelection(ws, template: followUp)
         checkSidebarLocations()
         checkSidebarScrolling()

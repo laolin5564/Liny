@@ -18,6 +18,11 @@ struct TeamOverview: Codable, Equatable, Identifiable {
         var needsReply: Bool?
         var phase: String?
         var inputSIDs, missingSIDs: [String]?
+        var planStage, attempt: Int?
+        var executionHost, revisionOf, revisionCheckID: String?
+        var changedFiles, revisionTargets, affectedBy, previousInputs: [String]?
+        var canRevise: Bool?
+        var revisionNotes: [String]?
 
         var label: String {
             [stage, name, model == name ? nil : model].compactMap { $0 }.filter { !$0.isEmpty }
@@ -69,6 +74,49 @@ struct TeamOverview: Codable, Equatable, Identifiable {
     var delivered: Int { members.filter(\.delivered).count }
     var differentSnapshots: Bool { Set(members.compactMap(\.snapshot).filter { !$0.isEmpty }).count > 1 }
     var attempts: Int { members.reduce(0) { $0 + ($1.attempts ?? 0) } }
+
+    var stages: [Int] { Set(members.compactMap(\.planStage)).sorted() }
+
+    func executionDetails(_ member: Member) -> [String] {
+        var lines = [String]()
+        let timing = member.timing == member.status ? nil : member.timing
+        let attempt = member.attempt.map { "第 \($0) 次" }
+        let info = [member.executionHost, attempt, timing].compactMap { $0 }.filter { !$0.isEmpty }
+        if !info.isEmpty { lines.append(info.joined(separator: " · ")) }
+        let inputs = Set(member.inputSIDs ?? [])
+        let names = members.filter { inputs.contains($0.sid) }.map { label(for: $0) }
+        if !names.isEmpty { lines.append("前置成员 · " + names.joined(separator: "、")) }
+        if let previous = member.previousInputs, !previous.isEmpty {
+            lines.append("沿用旧版结果 · " + previous.joined(separator: "、"))
+        }
+        if let affected = member.affectedBy, !affected.isEmpty {
+            lines.append("受影响 · " + affected.joined(separator: "、"))
+        }
+        if let source = member.revisionOf, !source.isEmpty { lines.append("基于交付 " + source.prefix(8) + " 续改") }
+        return lines
+    }
+
+    var overlappingFiles: [String: [String]] {
+        guard flow != "competition" else { return [:] }
+        var owners = [String: [String]]()
+        for member in members {
+            for path in Set(member.changedFiles ?? []) {
+                owners[path, default: []].append(label(for: member))
+            }
+        }
+        return owners.filter { $0.value.count > 1 }
+    }
+
+    func revision(for original: Member, text: String, handoff: String, checkID: String?,
+                  notes: [String] = []) -> ((String) -> TurnAction)? {
+        guard let member = members.first(where: { $0.sid == original.sid }), member.id == original.id,
+            member.canRevise == true, !member.running,
+            Set(notes).isSubset(of: Set(member.revisionNotes ?? [])),
+            handoff.isEmpty || member.revisionTargets?.contains(handoff) == true
+        else { return nil }
+        return { .reviseDelivery(requestID: $0, text: text, handoff: handoff.isEmpty ? nil : handoff,
+                                 checkID: checkID, notes: notes) }
+    }
 
     func awaitingReply(_ member: Member, questions: [PhoneQuestion]) -> Bool {
         member.awaitingReply || questions.contains {
@@ -203,6 +251,12 @@ struct TeamOverview: Codable, Equatable, Identifiable {
                                 Label("成员开始时的项目内容不同，可对照各自的版本编号。", systemImage: "square.stack.3d.up")
                             }
                         }
+                        if !current.stages.isEmpty {
+                            ExecutionStages(team: current) { member in
+                                store.preferences.set([store.readingDevice ?? "", current.id, member.sid], forKey: "liny.planFocus")
+                                withAnimation(reduceMotion ? nil : .default) { proxy.scrollTo(member.sid, anchor: .top) }
+                            }
+                        }
                         // A retry replaces the task ID, not the member's place in the list.
                         ForEach(current.members, id: \.sid) { member in
                             Section {
@@ -211,6 +265,13 @@ struct TeamOverview: Codable, Equatable, Identifiable {
                         }
                     }
                     .refreshable { await store.refresh() }
+                    .onAppear {
+                        if let focus = store.preferences.stringArray(forKey: "liny.planFocus"),
+                            focus.count == 3, focus[0] == store.readingDevice, focus[1] == current.id,
+                            current.members.contains(where: { $0.sid == focus[2] }) {
+                            proxy.scrollTo(focus[2], anchor: .top)
+                        }
+                    }
                 } else {
                     ContentUnavailableView("团队信息已更新", systemImage: "person.2")
                 }
@@ -279,6 +340,10 @@ struct TeamOverview: Codable, Equatable, Identifiable {
                         ? "clock" : member.delivered ? "checkmark.circle" : "exclamationmark.circle"
                 ).font(.subheadline.weight(.medium)).foregroundStyle(member.running ? Color.accentColor : .primary)
                 memberEvidence(member, in: current)
+                if member.canRevise == true {
+                    RevisionControl(member: member, groupID: current.id)
+                        .id(member.id)
+                }
                 if let action = member.actionLabel, !current.awaitingReply(member, questions: questions) {
                     TeamRecoveryControl(member: member, team: current, action: action, working: $working)
                         .id([current.id, member.id, action, member.verification?.id ?? ""])
@@ -299,6 +364,14 @@ struct TeamOverview: Codable, Equatable, Identifiable {
         }
 
         @ViewBuilder private func memberEvidence(_ member: TeamOverview.Member, in current: TeamOverview) -> some View {
+            ForEach(current.executionDetails(member), id: \.self) { line in
+                Text(line).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let files = member.changedFiles, !files.isEmpty {
+                DisclosureGroup("已改动 \(files.count) 个文件") {
+                    Text(files.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
+                }
+            }
             if let attempts = member.attempts, attempts > 1 {
                 Text("本组累计 \(attempts) 次任务").font(.footnote).foregroundStyle(.secondary)
             }
@@ -313,6 +386,142 @@ struct TeamOverview: Codable, Equatable, Identifiable {
             }
             if let verification = member.verification {
                 VerificationCard(check: verification).id(verification.id)
+            }
+        }
+    }
+
+    private struct ExecutionStages: View {
+        let team: TeamOverview
+        let select: (TeamOverview.Member) -> Void
+
+        var body: some View {
+            Section("执行计划") {
+                ForEach(team.stages, id: \.self) { stage in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("阶段 \(stage)").font(.subheadline.bold())
+                        ForEach(team.members.filter { $0.planStage == stage }, id: \.sid) { member in
+                            Button { select(member) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(team.label(for: member) + " · " + member.progressLabel)
+                                    ForEach(team.executionDetails(member), id: \.self) { line in
+                                        Text(line).font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("team.plan." + member.sid)
+                        }
+                    }
+                }
+                let overlaps = team.overlappingFiles
+                if !overlaps.isEmpty {
+                    DisclosureGroup("实际改动重叠 · \(overlaps.count) 个文件") {
+                        ForEach(overlaps.keys.sorted(), id: \.self) { file in
+                            VStack(alignment: .leading) {
+                                Text(file).font(.caption.monospaced())
+                                Text((overlaps[file] ?? []).joined(separator: "、")).font(.footnote)
+                            }
+                        }
+                        Text("合并冲突请在对应成员的文件差异中查看。").font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    struct RevisionControl: View {
+        let member: TeamOverview.Member
+        let groupID: String
+        var checks = [CandidateVerification]()
+        @EnvironmentObject private var store: PhoneStore
+        @State private var handoff = ""
+        @State private var feedback = ""
+        @State private var checkID = ""
+        @State private var selectedNotes = Set<String>()
+        @State private var busy = false
+        @State private var result = ""
+
+        var body: some View {
+            if let check = member.revisionCheckID {
+                Button("仅重测") {
+                    guard let current = store.currentTeam, current.id == groupID,
+                        current.members.contains(where: { $0.id == member.id && $0.revisionCheckID == check && $0.canRevise == true })
+                    else {
+                        result = "验收记录已更新，请查看最新结果。"
+                        return
+                    }
+                    busy = true
+                    result = ""
+                    Task {
+                        defer { busy = false }
+                        do {
+                            try await store.act(.retestDelivery(checkID: check), id: member.id)
+                            result = "已请求重测原交付。"
+                        } catch { result = error.localizedDescription }
+                    }
+                }
+                .buttonStyle(.bordered).disabled(busy)
+                .accessibilityIdentifier("team.retest." + member.sid)
+            }
+            DisclosureGroup("退回续改") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("基于 \(member.name) 的交付 \(member.id.prefix(8)) 另建一轮，保留原版本。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Picker("交给", selection: $handoff) {
+                        Text("原成员").tag("")
+                        ForEach(member.revisionTargets ?? [], id: \.self) { id in
+                            Text(store.catalog?.name(Target(provider: id)) ?? id).tag(id)
+                        }
+                    }
+                    if checks.count > 1 {
+                        Picker("附上验收记录", selection: $checkID) {
+                            Text("最近一次").tag("")
+                            ForEach(checks.filter { $0.id != member.revisionCheckID }) { check in
+                                Text(check.title + " · " + check.id.prefix(8)).tag(check.id)
+                            }
+                        }
+                    } else if member.revisionCheckID != nil {
+                        Text("附上最近的验收记录及失败日志。").font(.footnote)
+                    }
+                    if let notes = member.revisionNotes, !notes.isEmpty {
+                        Text("附上批注").font(.subheadline.bold())
+                        ForEach(notes.indices, id: \.self) { i in
+                            let note = notes[i]
+                            Toggle(note, isOn: Binding(get: { selectedNotes.contains(note) }, set: { flag in
+                                if flag { selectedNotes.insert(note) } else { selectedNotes.remove(note) }
+                            })).font(.footnote)
+                        }
+                    }
+                    TextField("请说明需要修改的问题", text: $feedback, axis: .vertical)
+                        .lineLimit(2...8).textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("team.revision.feedback")
+                    Button(busy ? "正在提交…" : "提交续改") { submit() }
+                        .disabled(busy).buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("team.revision.send")
+                }
+                .padding(.vertical, 6)
+            }
+            .accessibilityIdentifier("team.revise." + member.sid)
+            if !result.isEmpty { Text(result).font(.footnote).textSelection(.enabled) }
+        }
+
+        private func submit() {
+            let check = checkID.isEmpty ? member.revisionCheckID : checkID
+            guard let team = store.currentTeam, team.id == groupID,
+                let action = team.revision(for: member, text: feedback, handoff: handoff, checkID: check,
+                                           notes: (member.revisionNotes ?? []).filter(selectedNotes.contains))
+            else {
+                result = "这份交付已更新，请查看最新结果。"
+                return
+            }
+            busy = true
+            result = ""
+            Task {
+                defer { busy = false }
+                do {
+                    try await store.act(id: member.id, action)
+                    result = "电脑已受理，请在原成员的对话查看新一轮。"
+                } catch { result = error.localizedDescription }
             }
         }
     }

@@ -177,6 +177,15 @@ class FakeMini:
         return {"online": True, "auth": True, "version": "test", "message": "test"}
 
 
+class LegacyProbeMixin:
+    """Replay pre-v1 scenarios whose simulated workers only speak the marker protocol."""
+    def bind_sources(self, turn, parent=None):
+        super().bind_sources(turn, parent)
+        turn.pop("_orchestrationVersion", None)
+        turn.pop("_planChannel", None)
+        turn["_legacyProtocol"] = True
+
+
 class Probe(engine.Engine):
     """Wait for observable checkpoints, never for arbitrary wall time."""
 
@@ -400,7 +409,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.mini.downloads, [])
         self.assertEqual(self.mini.cleanups, [jid])
         self.assertEqual(
-            self.mini.jobs[jid]["options"],
+            {k: v for k,v in self.mini.jobs[jid]["options"].items() if k != "request"},
             {"model": "opus[1m]", "mode": "ask", "effort": "high", "resume": False},
         )
         self.send(msg)
@@ -1266,3 +1275,7 @@ class EngineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyProbe(LegacyProbeMixin, Probe):
+    pass

@@ -5,11 +5,12 @@ const os = require('node:os')
 const fs = require('node:fs/promises')
 const { randomUUID } = require('node:crypto')
 const { ClientError, check, execute, batch } = require('./official-process.cjs')
-const { providers, inspect, initialize, readCodexAccount, checkCodexAccount, modelID } = require('./official-accounts.cjs')
+const { providers, inspect, accountError, initialize, readCodexAccount, checkCodexAccount, modelID } = require('./official-accounts.cjs')
 const { Reply, diagnostic, sessionID } = require('./official-stream.cjs')
 
-async function probe(id, { signal } = {}) {
-  return (await inspect(id, signal, true)).info
+// home selects one Codex account. undefined keeps the client's own default.
+async function probe(id, { signal, home, quota } = {}) {
+  return (await inspect(id, signal, true, { home, quota })).info
 }
 
 function conversation(prompt, history, native) {
@@ -27,7 +28,7 @@ function toolList(mode) {
   return tools.join(',')
 }
 
-function claude({ model, native, mode, prompt }) {
+function claude({ model, native, mode, prompt, images }) {
   const tools = toolList(mode) + (mode === 'agent' && process.platform === 'win32' ? ',PowerShell' : '')
   const args = ['-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--tools', tools, '--allowedTools', tools,
@@ -35,7 +36,7 @@ function claude({ model, native, mode, prompt }) {
     '--strict-mcp-config', '--disable-slash-commands']
   if (model) args.push('--model', model)
   if (native) args.push('--resume', native)
-  const message = { role: 'user', content: [{ type: 'text', text: prompt }] }
+  const message = { role: 'user', content: [...images.map(url => ({ type: 'image', source: {type: 'base64', media_type: url.slice(5, url.indexOf(';')), data: url.split(',')[1]} })), { type: 'text', text: prompt }] }
   return { args, input: JSON.stringify({ type: 'user', message }) + '\n' }
 }
 
@@ -51,18 +52,21 @@ async function agy({ model, mode, native, prompt }, temp) {
   return { args, input: JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n' }
 }
 
+// Grok Build's own names. A single unknown one keeps the CLI from starting.
+const grokTools = { ask: 'read_file,list_dir,grep', edit: 'read_file,list_dir,grep,search_replace' }
+
 async function grok({ file, help, model, native, mode, prompt }, temp, reply) {
   const flag = name => new RegExp('(?:^|[ ,\\t])--' + name + '(?:[ ,=\\t]|$)', 'm').test(help)
   const args = ['--output-format', 'streaming-json']
   if (flag('no-subagents')) args.push('--no-subagents')
-  if (flag('permission-mode')) {
-    args.push('--permission-mode', { ask: 'plan', edit: 'acceptEdits', agent: 'auto' }[mode])
-    if (mode === 'edit' && flag('disallowed-tools')) args.push('--disallowed-tools', 'Bash')
-  } else if (flag('tools')) {
-    args.push('--tools', toolList(mode))
-  } else if (mode !== 'agent') {
-    throw new ClientError('这个 Grok Build 版本无法选择工具范围，请更新官方 CLI。')
+  // The CLI does not enforce its permission modes without a terminal, so the
+  // modes that must not run commands name the tools they may use.
+  if (grokTools[mode]) {
+    if (!flag('tools')) throw new ClientError('这个 Grok Build 版本无法选择工具范围，请更新官方 CLI。')
+    args.push('--tools', grokTools[mode])
+    if (mode === 'edit' && flag('allow')) args.push('--allow', 'Edit')
   }
+  if (flag('permission-mode')) args.push('--permission-mode', { ask: 'plan', edit: 'acceptEdits', agent: 'auto' }[mode])
   if (model) args.push('--model', model)
   if (native) args.push('--resume', native)
   else if (flag('session-id')) {
@@ -82,7 +86,7 @@ async function grok({ file, help, model, native, mode, prompt }, temp, reply) {
 }
 
 async function codex(options, reply, info) {
-  const { cwd, signal, file, native, mode, model, prompt, codexFast } = options
+  const { cwd, signal, file, native, mode, model, prompt, codexFast, home } = options
   const sandbox = { ask: 'read-only', edit: 'workspace-write', agent: 'danger-full-access' }[mode]
   const policy = { cwd, modelProvider: 'openai', sandbox, approvalPolicy: 'never' }
   if (model) policy.model = model
@@ -120,7 +124,7 @@ async function codex(options, reply, info) {
     }
   }
   return execute(file, ['app-server'], {
-    cwd, signal, input: initialize(), interactive: true, timeout: 30000,
+    cwd, signal, home, input: initialize(), interactive: true, timeout: 30000,
     onFrame(frame, io) {
       const { id, method, params = {}, result } = frame
       if (!method) {
@@ -146,7 +150,7 @@ async function codex(options, reply, info) {
           reply.session(result.thread.id)
           pendingId = 4
           io.ready() // no timeout on the user's model turn
-          const params = { threadId: reply.native, input: [{ type: 'text', text: prompt, text_elements: [] }] }
+          const params = { threadId: reply.native, input: [{ type: 'text', text: prompt, text_elements: [] }, ...options.images.map(url => ({ type: 'image', url }))] }
           // Override just this turn, including when resuming a fast CLI thread.
           if (typeof codexFast === 'boolean') params.serviceTierForTurn = codexFast ? 'priority' : 'default'
           io.send({ id: pendingId, method: 'turn/start', params })
@@ -176,8 +180,9 @@ async function codex(options, reply, info) {
   })
 }
 
-async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', signal, onText, onStep, native, codexFast }) {
+async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', signal, onText, onStep, native, codexFast, home, images = [] }) {
   check(signal)
+  if (images.length && !['codex', 'claude'].includes(provider)) throw new ClientError('此客户端不支持发送图片。')
   if (typeof prompt !== 'string' || !prompt.trim()) throw new ClientError('请先输入消息。')
   if (!['ask', 'edit', 'agent'].includes(mode)) throw new ClientError('请选择有效的工作模式。')
   if (model && (typeof model !== 'string' || !modelID.test(model))) throw new ClientError('模型编号无效，请重新选择。')
@@ -194,22 +199,22 @@ async function run({ provider, model = '', prompt, history, cwd, mode = 'ask', s
     return target
   }
   try {
-    const { file, help, info } = await inspect(provider, signal, false)
-    const options = { cwd, file, help, model, native, mode, signal, prompt: conversation(prompt, history, native) }
+    const { file, help, info } = await inspect(provider, signal, false, { home })
+    const options = { cwd, file, images, help, model, native, mode, signal, prompt: conversation(prompt, history, native) }
     const reply = new Reply({ native, onText, onStep })
     onStep?.('正在连接官方客户端')
     let status
-    if (provider === 'codex') status = await codex({ ...options, codexFast }, reply, info)
+    if (provider === 'codex') status = await codex({ ...options, codexFast, home }, reply, info)
     else {
       const { args, input } = await ({ claude, agy, grok }[provider])(options, temp, reply)
       status = await execute(file, args, { cwd, signal, input,
-        onFrame: frame => provider === 'agy' ? reply.agy(frame) : reply.message(frame) })
+        onFrame: frame => reply[{ agy: 'agy', grok: 'grok' }[provider] || 'message'](frame) })
     }
     check(signal)
     return reply.result(status)
   } catch (error) {
     check(signal)
-    if (error instanceof ClientError) throw error
+    if (error instanceof ClientError) throw accountError(error, home)
     throw new ClientError('无法执行官方 CLI，请检查项目目录、临时目录和客户端配置。')
   } finally {
     if (scratch) await fs.rm(scratch, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})

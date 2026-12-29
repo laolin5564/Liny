@@ -43,6 +43,7 @@ flags=(-swift-version 5 -target arm64-apple-macosx14.0 -warnings-as-errors -pars
 core=(Client/{Workspace,Connection,Models,ConversationTitle,ImagePayload,InboxIndex,Handoff,Agents,Routine,RoutineRunner,ReviewNotes,PhoneLink,TeamPresets,TeamFlow,WebAnnotations,UsageSummary,Discovery,HistoryImport,QuotaModels,ToolProfiles,BoardIndex,ProjectMemory,Questions,AgentCapabilities,SessionReferences,PhoneWire}.swift)
 # Older session snapshots can predate the model-source feature.
 if [[ -f Client/ModelSources.swift ]]; then core+=(Client/ModelSources.swift); fi
+core+=(Client/{QuickActions,PromptTemplates,ProjectWorkflows}.swift)
 desktop=()
 client=()
 for source in Client/*.swift; do
@@ -95,7 +96,7 @@ suite() {
   step "$name" swiftc "${flags[@]}" "$@" "Tests/$name.swift" -o "$tmp/bin/$name"
 }
 
-for name in ClientTests ConversationTitleTests SteeringTests InboxTests LinyTests TeamHandoffTests TeamFlowTests CompetitionTests ProjectMemoryTests TeamPhoneTests AgentClientTests UsageTests DiscoveryTests HistoryImportTests QuotaTests BoardTests ToolProfileTests ModelSourceTests ProviderPluginTests SessionReferenceTests Liny2Tests; do
+for name in ClientTests ConversationTitleTests SteeringTests InboxTests LinyTests TeamHandoffTests TeamFlowTests CompetitionTests ProjectMemoryTests TeamPhoneTests AgentClientTests UsageTests DiscoveryTests HistoryImportTests QuotaTests BoardTests ToolProfileTests ModelSourceTests ProviderPluginTests SessionReferenceTests ProjectExtensionTests Liny2Tests; do
   suite "$name" "${core[@]}"
 done
 # The portable source archive omits the companion. A partial checkout must still fail.
@@ -106,9 +107,15 @@ fi
 suite EditorTests -O -D EDITOR_TESTS Client/PromptEditor.swift Client/ImagePayload.swift
 suite MarkdownSelectionTests Client/MessageMarkdown.swift
 suite ReviewNotesTests Client/ReviewNotes.swift
+suite AppUpdateTests Client/AppUpdate.swift
+suite PaneLayoutTests Client/PaneLayout.swift
+suite WorkspaceEditorTests Client/WorkspaceEditor.swift
+suite WorkspaceTerminalTests Client/WorkspaceTerminal.swift
 suite QuickOpenTests Client/FileSearch.swift
 suite QuickActionsTests Client/QuickActions.swift
+suite PromptTemplateTests Client/QuickActions.swift Client/PromptTemplates.swift
 suite GitWorktreesTests Client/GitWorktrees.swift
+suite RepoWorkspaceTests Client/RepoWorkspace.swift
 suite WebPreviewTests "${core[@]}" Client/{Visuals,WebPreview}.swift
 suite ProposalDirectoryTests -j 6 "${desktop[@]}"
 suite TranscriptTests -j 6 "${desktop[@]}"
@@ -171,7 +178,7 @@ for name in ${suites[@]+"${suites[@]}"}; do
     esac
   fi
   started=$SECONDS
-  if "$tmp/bin/$name" >>"$tmp/log/$name" 2>&1; then
+  if LINY_CHECK_PYTHON="$python" "$tmp/bin/$name" >>"$tmp/log/$name" 2>&1; then
     if grep -Eq '(^|[[:space:]])(passed|OK)([[:space:]:]|$)|通过' "$tmp/log/$name"; then
       passed=$((passed + 1))
       echo "✓ $name 运行 $((SECONDS - started))s"

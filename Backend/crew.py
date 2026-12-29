@@ -9,6 +9,10 @@ import uuid
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+MEMBER_ROLES = frozenset({"worker", "member"})
+MESSAGE_ROLES = frozenset({"worker", "member", "host"})
+_BINDING_FIELDS = ("project_id", "session_id", "task_id", "attempt_id", "call_id", "role")
+
 
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
@@ -82,6 +86,25 @@ def ancestors(members):
     return result
 
 
+def break_cycles(members):
+    """Only edges inside a cycle fall back to parallel work."""
+    try:
+        ancestors(members)
+        return
+    except ValueError:
+        pass
+    # Compute all paths before editing the graph so the result ignores roster order.
+    reachable = {m["memberID"]: set(m["dependencies"]) for m in members}
+    for via, parents in reachable.items():
+        for deps in reachable.values():
+            if via in deps:
+                deps.update(parents)
+    for member in members:
+        member["dependencies"] = [
+            dep for dep in member["dependencies"] if member["memberID"] not in reachable[dep]
+        ]
+
+
 def order(records):
     # The scheduler launches and counts outcomes by child job, independently
     # of member IDs. Two owners of the same checkpoint can never both finish.
@@ -112,7 +135,9 @@ def refresh_scopes(parent):
     owners, below = defaultdict(set), defaultdict(set)
     scopes = []
     for index, card in enumerate(cards):
-        paths = [(name, _path_key(name).parts) for name in card.get("writeScopes", [])]
+        readonly = (parent.get("mode") == "ask" or parent.get("teamFlow") == "competition"
+                    or card.get("readOnly", card.get("body", "").lstrip(" 【[（(").startswith("只读")))
+        paths = [] if readonly else [(name, _path_key(name).parts) for name in card.get("writeScopes", [])]
         scopes.append(paths)
         for _, parts in paths:
             owners[parts].add(index)
@@ -240,3 +265,164 @@ def planned(records, assignments, tasks, choose):
         selected.append(dict(rec, member=member))
     ancestors([r["member"] for r in selected])
     return selected
+
+
+def roster(parent):
+    """Map each active participant memberID in one host turn to its child record."""
+    result = {}
+    for rec in parent.get("_children", ()):
+        if not isinstance(rec, dict):
+            continue
+        member = rec.get("member")
+        mid = member.get("memberID") if isinstance(member, dict) else None
+        if not mid:
+            mid = rec.get("jid")
+        if isinstance(mid, str) and mid:
+            result[mid] = rec
+    return result
+
+
+def member_by_task(parent, task_id):
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    for rec in parent.get("_children", ()):
+        if isinstance(rec, dict) and rec.get("jid") == task_id:
+            return rec
+    return None
+
+
+def member_by_id(parent, member_id):
+    if not isinstance(member_id, str) or not member_id:
+        return None
+    return roster(parent).get(member_id)
+
+
+def card(parent, *, task_id=None, member_id=None):
+    for block in parent.get("blocks", ()):
+        if not isinstance(block, dict) or block.get("kind") != "subagent":
+            continue
+        if task_id is not None and block.get("id") != task_id:
+            continue
+        if member_id is not None and block.get("memberID") != member_id:
+            continue
+        return block
+    return None
+
+
+def _attempt_token(record):
+    if not isinstance(record, dict):
+        return ""
+    for key in ("_attemptID", "attempt_id", "attemptID"):
+        value = record.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def active_attempt(parent, *, rec=None, child=None, role=None):
+    """Return the active attempt identifier recorded on the task, if any."""
+    if role == "host":
+        return _attempt_token(parent)
+    for source in (child, rec):
+        if token := _attempt_token(source):
+            return token
+    return ""
+
+
+def _non_empty(binding, key):
+    value = binding.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"缺少有效的引擎绑定字段：{key}。")
+    return value.strip()
+
+
+def validate_message_binding(parent, binding, *, child=None):
+    """Verify engine-bound sender, team, project, session, task, attempt and role."""
+    if not isinstance(parent, dict) or not isinstance(binding, dict):
+        raise ValueError("缺少引擎绑定的调用身份信息。")
+    bound = {key: _non_empty(binding, key) for key in _BINDING_FIELDS}
+    role = bound["role"]
+    if role == "planner":
+        raise ValueError("规划阶段不能发送成员消息。")
+    if role in ("summarizer", "summary"):
+        raise ValueError("汇总阶段不能发送成员消息。")
+    if role not in MESSAGE_ROLES:
+        raise ValueError("当前角色无权发送成员消息。")
+
+    hop = binding.get("hop", 0)
+    if isinstance(hop, bool) or not isinstance(hop, int) or hop < 0:
+        raise ValueError("消息跳数无效。")
+    if hop >= 1 or (isinstance(child, dict) and child.get("_crewHop", 0) >= 1):
+        raise ValueError("成员消息仅支持单跳直达，不能继续转发。")
+
+    parent_jid = parent.get("jid")
+    if not isinstance(parent_jid, str) or not parent_jid:
+        raise ValueError("协作团队标识无效，消息未发送。")
+    bound_team = binding.get("team_id") or binding.get("parent_id")
+    if bound_team not in (None, "") and bound_team != parent_jid:
+        raise ValueError("发送者所属团队与目标团队不一致，消息未发送。")
+
+    parent_project = parent.get("project")
+    if parent_project and bound["project_id"] != parent_project:
+        raise ValueError("跨项目调用被拒绝，消息未发送。")
+    if isinstance(child, dict) and child.get("project") and bound["project_id"] != child["project"]:
+        raise ValueError("跨项目调用被拒绝，消息未发送。")
+
+    bound_sender = binding.get("sender_id") or binding.get("member_id")
+    if role == "host":
+        if bound["task_id"] != parent_jid:
+            raise ValueError("主持人任务标识与当前协作轮次不匹配，消息未发送。")
+        if parent.get("sid") and bound["session_id"] != parent["sid"]:
+            raise ValueError("跨会话调用被拒绝，消息未发送。")
+        if bound_sender not in (None, "") and bound_sender != "host":
+            raise ValueError("主持人发送身份不匹配，消息未发送。")
+        return dict(bound, team_id=parent_jid, sender_id="host", rec=None, card=None)
+
+    if isinstance(child, dict):
+        if child.get("_planning"):
+            raise ValueError("规划阶段不能发送成员消息。")
+        if child.get("_parent") and child["_parent"] != parent_jid:
+            raise ValueError("发送者不属于当前协作团队，消息未发送。")
+        if child.get("jid") and child["jid"] != bound["task_id"]:
+            raise ValueError("发送任务标识与当前成员不匹配，消息未发送。")
+    planner = parent.get("_planner")
+    if isinstance(planner, dict) and planner.get("jid") == bound["task_id"]:
+        raise ValueError("规划阶段不能发送成员消息。")
+
+    rec = member_by_task(parent, bound["task_id"])
+    if rec is None:
+        if any(r.get("jid") == bound["task_id"] for r in parent.get("_retired", ())):
+            raise ValueError("该成员任务已撤回或替换，消息未发送。")
+        moved = card(parent, task_id=bound["task_id"])
+        if moved and moved.get("movedTo"):
+            raise ValueError("该成员任务已转入后续轮次，消息未发送。")
+        raise ValueError("发送者不属于当前协作团队，消息未发送。")
+
+    expected_sender = identifier((rec.get("member") or {}).get("memberID") or rec.get("jid"))
+    if bound_sender not in (None, "") and bound_sender != expected_sender:
+        raise ValueError("发送者成员标识与当前任务不匹配，消息未发送。")
+    if isinstance(child, dict) and child.get("sid") and rec.get("sid") and child["sid"] != rec["sid"]:
+        raise ValueError("发送者会话与成员记录不一致，消息未发送。")
+    valid_sessions = {s for s in (parent.get("sid"), rec.get("sid")) if isinstance(s, str) and s}
+    if valid_sessions and bound["session_id"] not in valid_sessions:
+        raise ValueError("跨会话调用被拒绝，消息未发送。")
+    sender_card = card(parent, task_id=bound["task_id"], member_id=expected_sender)
+    return dict(bound, team_id=parent_jid, sender_id=expected_sender, rec=rec, card=sender_card)
+
+
+def validate_recipient(parent, sender_id, recipient_id):
+    """Ensure the recipient is another active participant in the same team."""
+    recipient = identifier(recipient_id)
+    if recipient == sender_id:
+        raise ValueError("只能向本轮的其他成员发送消息。")
+    target_rec = member_by_id(parent, recipient)
+    target_card = card(parent, member_id=recipient)
+    if target_card and target_card.get("movedTo"):
+        raise ValueError("目标成员已转入后续轮次，不在当前团队中。")
+    if target_rec is None or target_card is None or target_card.get("id") != target_rec.get("jid"):
+        raise ValueError("只能向本轮当前团队的其他成员发送消息。")
+    return recipient, target_rec, target_card

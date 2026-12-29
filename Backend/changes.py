@@ -84,3 +84,28 @@ def undo_subset(root: Path, stage: Path, branch: str, key: str) -> dict:
     if not key:
         raise ValueError("请指定撤回的批次编号")
     return _modify(root, stage, branch, reverse=True, key=key)
+
+
+def editor_copy(stage: Path, directory: Path, path: str) -> Path:
+    """Open an editable draft without ever changing the reviewed Git objects."""
+    if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+        raise ValueError("请选择候选文件。")
+    with mergekit._storage(stage / "integration") as (store, repo):
+        info = mergekit._load(store / "preview.json")
+        if not info or info.get("invalid"):
+            raise ValueError("候选记录不完整。")
+        entry = mergekit._entries(store, repo, info["new"]).get(path, b"").split()
+        if len(entry) != 3 or entry[0] not in (b"100644", b"100755") or entry[1] != b"blob":
+            raise ValueError("此版本没有可编辑的常规文件。")
+        directory.mkdir(exist_ok=True, parents=True)
+        if directory.is_symlink() or not mergekit._safe_parent(directory, path):
+            raise ValueError("候选副本目录无效。")
+        result = directory / path
+        if result.is_symlink():
+            raise ValueError("候选副本路径已改变。")
+        if not result.exists():
+            data = mergekit._git(store, "cat-file", "blob", entry[2].decode("ascii"), repo=repo).stdout
+            result.parent.mkdir(exist_ok=True, parents=True)
+            with result.open("xb") as out:
+                out.write(data)
+        return result

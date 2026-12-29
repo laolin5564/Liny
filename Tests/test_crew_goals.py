@@ -45,7 +45,9 @@ class GoalRunner(FakeMini):
             if len(self.hosts) > (3 if self.return_to_first else 2):
                 raise AssertionError("Unexpected extra host dispatch in fixture")
             return
-        prompt = text(message)
+        prompt = next(item["data"] for item in options["request"]["context"] if item["kind"] == "assignment")
+        if "你的成员 ID 为" in text(message):
+            raise AssertionError("内部委派进入了用户正文")
         [member] = [key for key in self.by_member if f"你的成员 ID 为 {key}" in prompt]
         self.by_member[member].append(jid)
         if member == self.stable:
@@ -153,7 +155,8 @@ class CrewGoalTests(unittest.TestCase):
         self.assertEqual(self.runner.jobs[jid]["files"], DRAFT)
         repair_job = self.runner.jobs[selected["id"]]
         self.assertEqual(repair_job["files"], DRAFT)
-        self.assertIn("> " + diagnostic, text(repair_job["message"]))
+        self.assertNotIn(diagnostic, text(repair_job["message"]))
+        self.assertIn(diagnostic, str(repair_job["options"]["request"]["context"]))
         self.assertEqual(self.runner.jobs[next_jid]["files"], FINAL)
         for before in self.runner.project_at_dispatch.values():
             self.assertEqual(before, ORIGINAL)

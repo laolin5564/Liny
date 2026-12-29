@@ -6,7 +6,7 @@ process.chdir(path.resolve(__dirname, '..'));
 
 const ui = esbuild.buildSync({
   entryPoints: ['renderer/ui.mjs'], outfile: 'renderer/ui.js', platform: 'browser',
-  bundle: true, minify: true, target: 'chrome130', format: 'iife', legalComments: 'inline', metafile: true
+  bundle: true, loader:{'.css':'text'}, minify: true, target: 'chrome130', format: 'iife', legalComments: 'inline', metafile: true
 });
 if (process.argv.includes('--ui')) process.exit(0);
 
@@ -16,7 +16,7 @@ fs.mkdirSync(path.join(dest, 'renderer'), {recursive: true});
 const main = esbuild.buildSync({
   entryPoints: {main:'main.cjs','line-diff':'lib/line-diff.cjs'}, outdir:dest,
   outExtension:{'.js':'.cjs'}, platform:'node',
-  bundle: true, target: 'node22', format: 'cjs', external: ['electron'], legalComments: 'inline', metafile: true
+  bundle: true, target: 'node22', format: 'cjs', external: ['electron','@lydell/node-pty'], legalComments: 'inline', metafile: true
 });
 const {name, productName, version, description, author, license} = require('../package.json');
 fs.writeFileSync(path.join(dest,'package.json'), JSON.stringify({
@@ -26,7 +26,10 @@ for (const file of ['preload.cjs', 'renderer/index.html', 'renderer/ui.js', 'ren
   fs.copyFileSync(file, path.join(dest, file));
 }
 fs.copyFileSync('../LICENSE', path.join(dest, 'LICENSE'));
-const deps = new Set();
+fs.cpSync('../Resources/PromptDefaults',path.join(dest,'PromptDefaults'),{recursive:true});
+const deps = new Set(['node_modules/@lydell/node-pty']);
+// Keep the native entry point external. package.py selects the binary for each target.
+fs.cpSync('node_modules/@lydell/node-pty', path.join(dest,'node_modules/@lydell/node-pty'),{recursive:true});
 for (const build of [ui, main]) {
   for (const {inputs} of Object.values(build.metafile.outputs)) {
     for (const [file, usage] of Object.entries(inputs)) {

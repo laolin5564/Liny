@@ -83,6 +83,10 @@ struct PreferencesView: View {
                             presentation
                             DividerLine()
                             storage
+                            if AppUpdater.shared.enabled {
+                                DividerLine()
+                                UpdatePanel(updater: .shared, running: ws.runningCount, writing: ws.isWritingFiles)
+                            }
                         case .sidebar:
                             SidebarSettings()
                         case .agents, .bots:
@@ -196,8 +200,10 @@ struct PreferencesView: View {
             }
             Text("历史、草稿和撤回记录保存在这台 Mac。在「模型与智能体」中可设置 Claude 执行位置和模型服务。")
                 .font(.system(size: 12)).lineSpacing(3).foregroundStyle(Ink.muted)
-            Text("Liny \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")")
-                .font(.system(size: 11)).foregroundStyle(Ink.hint)
+            if !AppUpdater.shared.enabled {
+                Text("Liny \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0")")
+                    .font(.system(size: 11)).foregroundStyle(Ink.hint)
+            }
         }
     }
 }

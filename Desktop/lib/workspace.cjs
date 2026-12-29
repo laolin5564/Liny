@@ -1,8 +1,14 @@
 'use strict';
 const path = require('node:path');
+const fs = require('node:fs/promises');
 const { createHash } = require('node:crypto');
+const accounts = require('./accounts.cjs');
 const { Store, uid, now, idPattern } = require('./store.cjs');
 const { Copies } = require('./files.cjs');
+const { ProjectWorkflows } = require('./project-workflows.cjs');
+const { RepoWorkspaces } = require('./repos.cjs');
+const { phonePrompts } = require('./phone-prompts.cjs');
+const { makeBranch,sourceLabel,sessionHistory,conversationTree } = require('./conversation-tree.cjs');
 const adapters = require('./api.cjs');
 const { output } = require('./api-common.cjs');
 
@@ -16,20 +22,26 @@ const publicFiles = files => files.map(({path,plus,minus,binary,kind}) => ({path
 const publicSteps = (turn,offset=0) => (offset ? turn.steps.slice(offset) : turn.steps)
   .map((body,i)=>({id:turn.id+'-'+(offset+i),kind:'tool',body}));
 
-const codexSpeed = t => t?.provider==='codex' && typeof t.codexFast==='boolean' ? {codexFast:t.codexFast} : {};
+// submit() only records a speed for Codex, whichever account runs the turn.
+const codexSpeed = t => typeof t?.codexFast==='boolean' ? {codexFast:t.codexFast} : {};
 
 function publicTurn(t) {
   const {id,prompt,answer,provider,model,mode,phase,status,running,activity,error,usage,started,finished,
     canApply,canUndo,groupID} = t;
   return {id,prompt,answer,provider,model,mode,phase,status,running,activity,error,usage,started,finished,
-    ...codexSpeed(t),botName:'',canCancel:running && phase !== 'merging',canApply,canUndo,groupID,
-    files: publicFiles(t.files),steps:publicSteps(t)};
+    ...codexSpeed(t),botName:'',canCancel:running && phase !== 'merging',canApply:canApply && !running,canUndo,groupID,
+    ...(t.verifications?.length ? {verifications:t.verifications.map(row=>({...row}))} : {}),
+    ...(t.imageCount?{imageCount:t.imageCount}:{}),files: publicFiles(t.files),steps:publicSteps(t)};
 }
 
 // Do not persist an in-flight operation as a completed task result.
 const localFileOps = new WeakMap();
 function phoneTurn(t) {
   const row=publicTurn(t);
+  for (const check of row.verifications || []) {
+    delete check.requestID;
+    check.output=check.output.slice(-2800);
+  }
   if (row.files.length) row.reviewTarget={provider:t.provider,model:t.model || '',mode:t.mode,
     effort:'',botID:'',...codexSpeed(t)};
   const op=localFileOps.get(t);
@@ -61,9 +73,9 @@ function summary(s) {
   const active = s.turns.find(t=>t.running || localFileOps.has(t)), last = s.turns.at(-1);
   const op=active?.phase==='merging' ? 'apply' : localFileOps.get(active);
   const pending = s.turns.findLast(t=>(t.mergeFailure || (t.canApply && t.written?.length!==0)) &&
-    t.phase!=='merging' && !localFileOps.has(t));
+    !t.running && t.phase!=='merging' && !localFileOps.has(t));
   return {id,pid,title,updated,provider,model,effort:'',mode,auto,botID:'',groupID,pinned,unread,
-    ...codexSpeed(last),running:!!active, activeID:active?.id || '',
+    ...codexSpeed(last || s),running:!!active, activeID:active?.id || '',
     status:op ? (op==='undo'?'正在撤回':'正在合并') : active?.status || last?.status || '新对话',
     ...(last ? {lastTurnID:last.id, lastPhase:last.phase} : {}),
     attentionReason:pending?.mergeFailure ? pending.status : pending ? '待合并' : last?.phase === 'failed' ? '任务失败' : '',
@@ -71,10 +83,14 @@ function summary(s) {
 }
 
 class Workspace {
-  constructor({root, safeStorage, official, api = adapters, changed = ()=>{}}) {
+  constructor({root, safeStorage, official, api = adapters, changed = ()=>{}, promptDefaults}) {
+    this.promptDefaults = promptDefaults ?? path.join(__dirname,'../../Resources/PromptDefaults');
     this.store = new Store(root, safeStorage);
     this.data = this.store.data;
     this.files = new Copies(root);
+    this.workflows = new ProjectWorkflows(this);
+    // 多仓库联合工作区：独立存放在 lib/repos.cjs，只在这里保存与分派。
+    this.repoSpaces = new RepoWorkspaces({data:this.data, root:this.files.root});
     this.official = official;
     this.api = api;
     this.changed = changed;
@@ -87,10 +103,12 @@ class Workspace {
     this.revision = Date.now();
     this.fullRevision = this.revision;
     this.streaming = null;
+    this.paneStreams = new Map();
     this.phoneTags = new Map();
     this.providersTag = uid();
     let needsSave = !this.store.saved;
     for (const session of this.data.sessions) for (const turn of session.turns) {
+      if (this.workflows.restore(turn)) needsSave=true;
       if (!turn.running) continue;
       Object.assign(turn,{running:false,status:'已中断',phase:'interrupted',
         activity:'',error:'上次退出时任务还在执行，保留已收到的内容。'});
@@ -98,8 +116,110 @@ class Workspace {
     }
     if (needsSave) this.store.save();
   }
-  get clients() { return this.official.providers; }
+  // Every account is a service of its own, so sessions, queues, phones and
+  // native threads stay separated by the same ID they already use.
+  get clients() {
+    const rows=this.official.providers;
+    const added=(this.data.accounts || []).filter(a=>!a.removed).map(({id,title})=>({id,title:'Codex · '+title}));
+    if (!added.length) return rows;
+    const at=rows.findIndex(p=>p.id==='codex');
+    if (at<0) return [...rows,...added];
+    const preferred=this.codexDefault, family=[rows[at],...added];
+    family.sort((a,b)=>Number(b.id===preferred)-Number(a.id===preferred));
+    return [...rows.slice(0,at),...family,...rows.slice(at+1)];
+  }
   source(id) { return this.data.sources.find(p=>p.id===id); }
+  account(id) { return this.data.accounts?.find(a=>a.id===id && !a.removed); }
+  isCodex(id) { return id==='codex' || !!this.account(id); }
+  get codexDefault() { return this.account(this.data.codexDefault) ? this.data.codexDefault : 'codex'; }
+  // An empty home is rejected by the client instead of using the default one.
+  clientOptions(id) {
+    const account=this.account(id);
+    return account ? {home:account.home ?? ''} : {};
+  }
+  binding(id) {
+    const account=this.account(id);
+    return account ? accounts.binding(account.home ?? '') : origin(this.source(id));
+  }
+  // Conversations that would start with Codex start with the chosen account.
+  newDefaults() {
+    const {defaults}=this.data;
+    if (!defaults || !this.isCodex(defaults.provider) || defaults.provider===this.codexDefault) return defaults;
+    return {...defaults,provider:this.codexDefault,model:''};
+  }
+  // Desktop only. Phones never receive local paths.
+  accountList() {
+    const rows=[];
+    if (this.official.providers.some(p=>p.id==='codex')) {
+      const home=accounts.systemHome();
+      rows.push({id:'codex',title:'系统默认账号',home,system:true,command:'codex login'});
+    }
+    for (const {id,title,home,removed} of this.data.accounts || []) {
+      rows.push(removed ? {id,title,removed} : {id,title,home,command:accounts.loginCommand(home ?? '')});
+    }
+    return rows.map(row=>row.removed ? row :
+      {...row,preferred:row.id===this.codexDefault,quota:this.status.get(row.id)?.quota || null});
+  }
+  uniqueName(title,id='') {
+    const name=accounts.accountName(title);
+    if (this.data.accounts.some(a=>!a.removed && a.id!==id && a.title.toLowerCase()===name.toLowerCase()))
+      throw Error('这个账号名称已使用，请换一个。');
+    return name;
+  }
+  async addAccount({title,home=''}) {
+    this.uniqueName(title);
+    let id;
+    do id=accounts.accountID(); while (this.source(id) || this.data.accounts.some(a=>a.id===id));
+    let created='';
+    try {
+      if (!home) {
+        created=path.join(this.store.root,'codex-accounts',id);
+        await fs.mkdir(created,{recursive:true,mode:0o700});
+      }
+      const real=await accounts.resolveHome(created || home);
+      const system=await fs.realpath(accounts.systemHome()).catch(()=>accounts.systemHome());
+      // Check again after the file operations, together with the commit.
+      const name=this.uniqueName(title);
+      if ([system,...this.data.accounts.filter(a=>!a.removed).map(a=>a.home)].some(h=>h && accounts.sameHome(h,real)))
+        throw Error('这个配置目录已属于另一个账号，请选择其他目录。');
+      this.saveFields([this.data,{accounts:[...this.data.accounts,{id,title:name,home:real,added:now()}]}]);
+    } catch (error) {
+      if (created) await fs.rmdir(created).catch(()=>{});
+      throw error;
+    }
+    void this.probe(id);
+    return id;
+  }
+  renameAccount(id,title) {
+    const account=this.account(id);
+    if (!account) throw Error('账号不存在。');
+    const name=this.uniqueName(title,id);
+    this.providersTag=uid();
+    this.saveFields([account,{title:name}]);
+  }
+  setDefaultAccount(id) {
+    if (!this.isCodex(id) || !this.clients.some(p=>p.id===id)) throw Error('账号不存在。');
+    if (!enabled(this.data,id)) throw Error('请先启用这个账号。');
+    this.providersTag=uid();
+    this.saveFields([this.data,{codexDefault:id,defaults:{...this.data.defaults,provider:id,model:''}}]);
+  }
+  // Leaves the directory and its login alone. The ID is never reused, so old
+  // turns keep their owner and queued turns fail instead of changing account.
+  removeAccount(id) {
+    if (!this.account(id)) throw Error('账号不存在。');
+    const {accounts:rows,disabled,defaults}=this.data;
+    const fields={
+      accounts:rows.map(a=>a.id===id ? {id,title:a.title,removed:true} : a),
+      disabled:disabled.filter(x=>x!==id)
+    };
+    if (this.data.codexDefault===id) fields.codexDefault='codex';
+    if (defaults.provider===id) fields.defaults={...defaults,provider:'',model:''};
+    this.providersTag=uid();
+    this.saveFields([this.data,fields]);
+    this.probes.get(id)?.abort();
+    this.probes.delete(id);
+    this.status.delete(id);
+  }
   // Keep references held by in-flight turns and restore absent optional fields
   // as well as values. Only a successful disk commit can publish this edit.
   saveFields(...edits) {
@@ -143,11 +263,16 @@ class Workspace {
     if (!stream) {
       this.fullRevision = this.revision;
       this.streaming = null;
+      this.paneStreams.clear();
       this.delivered = null;
     } else {
       // Phones poll their own tags above. Background text and tools don't
       // change the desktop summary, so they need no renderer wake-up.
-      if (stream.sid !== this.data.selected) return;
+      if (stream.sid !== this.data.selected) {
+        this.paneStreams.set(stream.sid,{turn:stream,revision:this.revision});
+        if (this.visibleSessions?.has(stream.sid)) this.changed();
+        return;
+      }
       if (this.streaming && this.streaming !== stream) {
         this.fullRevision = this.revision;
         this.delivered = null;
@@ -172,6 +297,17 @@ class Workspace {
     this.emit(save,turn);
   }
   desktopState(cursor) {
+    // Extra panes never consume the primary pane's incremental delivery cursor.
+    if (cursor?.paneSession != null) {
+      const sid=this.data.sessions.find(s=>s.id===cursor.paneSession && !s.archived)?.id || '';
+      if (sid===cursor.selected && Number.isSafeInteger(cursor.revision) &&
+          cursor.revision>=this.fullRevision && cursor.revision<=this.revision && sid!==this.data.selected) {
+        const stream=this.paneStreams.get(sid);
+        return {partial:true,revision:this.revision,selected:sid,
+          turn:stream && stream.revision>cursor.revision ? publicTurn(stream.turn) : null};
+      }
+      return this.state(true,cursor.knownProviders,sid);
+    }
     const {selected} = this.data;
     if (cursor && cursor.selected === selected && Number.isSafeInteger(cursor.revision) &&
         cursor.revision >= this.fullRevision && cursor.revision <= this.revision) {
@@ -204,13 +340,13 @@ class Workspace {
 
   catalog(includeModels=true) {
     const rows = this.clients.map(({id,title}) => {
-      const result = this.status.get(id);
+      const result = this.status.get(id), codex = this.isCodex(id);
       return {id,title,host:'本机',kind:'cli',enabled:enabled(this.data,id), checking:this.probes.has(id),
         available:!!result?.available,message:result?.message || '',authState:result?.authState || 'unknown',
         version:result?.version || '',plan:result?.plan || '',defaultModel:result?.defaultModel || '',
-        ...(id==='codex' && {supportsCodexFast:true}),
+        ...(codex && {supportsCodexFast:true}),
         modes, models:includeModels ? (result?.models || []).map(m=>({id:m.id,title:m.title||m.id,efforts:[],
-          ...(id==='codex' && typeof m.supportsFast==='boolean' && {supportsFast:m.supportsFast})})) : []};
+          ...(codex && typeof m.supportsFast==='boolean' && {supportsFast:m.supportsFast})})) : []};
     });
     for (const p of this.data.sources) rows.push({
       id:p.id,title:p.title,kind:'api',host:'自定义 API',enabled:enabled(this.data,p.id),checking:false,
@@ -228,7 +364,11 @@ class Workspace {
     this.providersTag=uid();
     this.emit(false);
     let info;
-    try { info = await this.official.probe(id,{signal:request.signal}); }
+    try {
+      const codex=this.isCodex(id);
+      info = await this.official.probe(codex?'codex':id,
+        {signal:request.signal,...(codex && {quota:true}),...this.clientOptions(id)});
+    }
     catch { info = {available:false,authState:'unknown',message:'无法检查客户端，请确认命令可用。'}; }
     if (this.probes.get(id) === request) {
       this.status.set(id,info);
@@ -273,7 +413,8 @@ class Workspace {
   }
   async put(draft, originalID) {
     const {profile,old,reuse} = this.prepare(draft,originalID);
-    if (!old && (this.source(profile.id) || this.clients.some(p=>p.id===profile.id)))
+    if (!old && (this.source(profile.id) || this.clients.some(p=>p.id===profile.id) ||
+        this.data.accounts.some(a=>a.id===profile.id)))
       throw Error('提供商 ID 已使用，请换一个。');
     const {apiKey,...metadata} = profile;
     const credential = reuse ? old.credential : await this.store.putSecret(apiKey);
@@ -321,9 +462,38 @@ class Workspace {
   conversation(sid, mark=false) {
     const session = this.getSession(sid);
     if (mark && session.unread) this.saveFields([session,{unread:false}]);
-    return {session:summary(session),turns:session.turns.map(publicTurn)};
+    const info=summary(session);
+    if (session.branch) info.branch=sourceLabel(session.branch);
+    return {session:info,turns:session.turns.map(publicTurn)};
   }
-  state(desktop=false, knownProviders=null) {
+  tree(sid) {
+    return conversationTree(this.data.sessions,this.getSession(sid));
+  }
+  treeRounds(sid) {
+    return this.getSession(sid).turns.flatMap((t,i)=>t.running ? [] :
+      [{id:t.id,round:i+1,prompt:cleanTitle(t.prompt)}]);
+  }
+  branch({sid,jid,choice}) {
+    const child=makeBranch(this.getSession(sid),jid,this.data.sessions);
+    // Model settings in the source composer can differ from its last send.
+    // Persist only those options, never a renderer-supplied project or history.
+    if (choice) {
+      const p=this.catalog(false).find(v=>v.enabled && v.id===choice.provider);
+      if (p && typeof choice.model==='string' && p.modes.includes(choice.mode)) {
+        Object.assign(child,{provider:p.id,model:choice.model,mode:choice.mode,auto:!!choice.auto});
+        if (this.isCodex(p.id)) child.codexFast=choice.codexFast===true;
+        else delete child.codexFast;
+      }
+    }
+    this.saveFields([this.data,{sessions:[child,...this.data.sessions]}]);
+    return child.id;
+  }
+  detachBranch(sid) {
+    const s=this.getSession(sid);
+    if (s.turns.length) throw Error('已发送消息的分支会保留其来源。');
+    if (s.branch) this.saveFields([s,{branch:undefined,updated:now()}]);
+  }
+  state(desktop=false, knownProviders=null, selected=this.data.selected) {
     const sessions = this.data.sessions.filter(s=>!s.archived).map(summary)
       .sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned)||b.updated-a.updated);
     // The desktop includes disabled providers and editable source metadata.
@@ -331,19 +501,18 @@ class Workspace {
     const providersTag = desktop ? 'desktop:' + this.providersTag : this.providersTag;
     const reuse = !!knownProviders && knownProviders===providersTag;
     const providers = reuse ? [] : this.catalog();
-    const selected = this.data.selected;
     const result = {
       revision:this.revision, sessions, selected, projects:this.data.projects.map(({id,name})=>({id,name})),
       providers:desktop ? providers : providers.filter(p=>p.enabled), bots:[], teamPresets:[],
       orchestration:false,liny2:false,questions:[]
     };
-    if (!desktop) result.receiptLookup = true;
+    if (!desktop) Object.assign(result,{receiptLookup:true,promptTemplates:true});
     result.providersTag=providersTag;
     if (reuse) result.providersUnchanged=true;
     if (desktop) Object.assign(result,{
       sources:reuse ? [] : this.data.sources.map(({credential,...row})=>({...row,hasKey:!!credential})),
-      defaults:this.data.defaults, theme:this.data.theme, protected:this.store.protected, unsaved:!!this.unsaved,
-      projects:this.data.projects, archived:this.data.sessions.filter(s=>s.archived).map(summary),
+      accounts:this.accountList(), defaults:this.newDefaults(), theme:this.data.theme, protected:this.store.protected, unsaved:!!this.unsaved,
+      projects:this.data.projects, repoWorkspaces:this.repoSpaces.list(), archived:this.data.sessions.filter(s=>s.archived).map(summary),
       current:selected ? this.conversation(selected) : null
     });
     return result;
@@ -383,6 +552,9 @@ class Workspace {
     // This mobile route only delivers text. Never acknowledge a partial turn.
     if (device && [body.images, body.attachments].some(items => items != null && (!Array.isArray(items) || items.length)))
       throw Error('当前桌面版暂不支持接收手机图片或附件。');
+    const images=body.images??[];
+    if(!Array.isArray(images)||images.some(url=>typeof url!=='string'||
+      !/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(url)))throw Error('请附加 PNG、JPEG、WebP 或 GIF 图片。');
     const prior = body.sid ? this.getSession(body.sid) : null;
     if (device && prior && body.pid && body.pid !== prior.pid) throw Error('当前对话不在这个项目中，请重新选择。');
     const pid = prior?.pid || body.pid || 'scratch';
@@ -394,20 +566,23 @@ class Workspace {
     // display names and option objects for every model on every provider.
     const catalog = this.catalog(false);
     const groupID = prior?.groupID || (body.targets.length>1 ? uid() : '');
+    const projectWorkflows=this.workflows.snapshot(pid);
     const batch = body.targets.map(target=>{
       const p = catalog.find(p=>p.enabled && p.id===target.provider);
       if (!p) throw Error('原智能体已移除或已停用，请重新选择。');
       const model = String(target.model || p.defaultModel || '');
       const source=this.source(p.id);
+      if(images.length && p.kind!=='api' && !this.isCodex(p.id) && p.id!=='claude')throw Error('此客户端暂不支持图片，请切换到支持图片的模型。');
       if (p.kind==='api' && !source?.models.includes(model)) throw Error('模型目录已改变，请重新选择模型。');
       const mode = p.modes.includes(target.mode) ? target.mode : p.modes[0];
       const options = {provider:p.id,model,mode,auto:!!body.auto};
       const s = prior || {id:uid(),pid,groupID,title:cleanTitle(prompt),turns:[],unread:false};
-      const t = {sid:s.id,id:uid(),prompt,answer:'',...options,groupID,status:'等待发送',phase:'queued',activity:'',
-        running:true,error:'',steps:[],files:[],canApply:false,canUndo:false,started:now(),origin:origin(source)};
+      const t = {sid:s.id,id:uid(),prompt,...(images.length?{imageCount:images.length}:{}),answer:'',...options,groupID,status:'等待发送',phase:'queued',activity:'',
+        running:true,error:'',steps:[],files:[],canApply:false,canUndo:false,started:now(),origin:this.binding(p.id)};
+      if (mode!=='ask' && projectWorkflows.length) t.projectWorkflows=projectWorkflows;
       // Keep speed with the queued turn. Session summaries restore it from
       // the last turn, while new conversations always start at Standard.
-      if (p.id==='codex') {
+      if (this.isCodex(p.id)) {
         if (target.codexFast!==undefined && typeof target.codexFast!=='boolean') throw Error('快速模式选项无效。');
         t.codexFast=target.codexFast===true &&
           this.status.get(p.id)?.models?.find(m=>m.id===model)?.supportsFast!==false;
@@ -424,7 +599,7 @@ class Workspace {
     const response = {sids:batch.map(r=>r.s.id),jids:batch.map(r=>r.t.id)};
     if (receipt) this.data.receipts[receipt] = response;
     if (!device) {
-      this.data.selected = batch[0].s.id;
+      if (!body.detached) this.data.selected = batch[0].s.id;
       this.data.defaults = batch[0].options;
     }
     try { this.emit(); }
@@ -441,14 +616,14 @@ class Workspace {
       this.jobs.set(t.id,controller);
       // The preceding turn may have failed to save its final checkpoint. It
       // must finish first, but cannot strand another already accepted request.
-      const task = (this.queues.get(s.id) || Promise.resolve()).catch(()=>{}).then(()=>this.run(s,t,controller));
+      const task = (this.queues.get(s.id) || Promise.resolve()).catch(()=>{}).then(()=>this.run(s,t,controller,images));
       this.queues.set(s.id,task);
       task.finally(()=>{if (this.queues.get(s.id)===task) this.queues.delete(s.id);}).catch(()=>{});
     }
     return response;
   }
 
-  async run(s,t,controller) {
+  async run(s,t,controller,images) {
     const signal=controller.signal;
     const folder = this.data.projects.find(p=>p.id===s.pid)?.folder;
     let key='';
@@ -457,7 +632,7 @@ class Workspace {
       const row = this.source(t.provider);
       if (!enabled(this.data,t.provider) || (!row && !this.clients.some(p=>p.id===t.provider)))
         throw Error('模型服务已停用或移除。');
-      if (t.origin !== origin(row)) throw Error('模型服务地址已改变，请确认后重新发送。');
+      if (t.origin !== this.binding(t.provider)) throw Error('模型服务地址已改变，请确认后重新发送。');
       return row;
     };
     // A late adapter callback must not alter the final answer or revive
@@ -476,9 +651,10 @@ class Workspace {
       const source = check();
       const prior = s.turns.slice(0,s.turns.indexOf(t)).filter(v=>v.phase==='done');
       const previous = prior.at(-1);
-      const native = !source && previous?.provider===t.provider && previous.native || '';
-      const history = prior.flatMap(v=>[{role:'user',content:v.prompt},{role:'assistant',content:v.answer}]);
-      const opts = {provider:t.provider,model:t.model,prompt:t.prompt,history,native,...codexSpeed(t),
+      const native = !source && previous?.provider===t.provider && previous.origin===t.origin && previous.native || '';
+      const history = sessionHistory(s,prior);
+      const opts = {provider:this.isCodex(t.provider)?'codex':t.provider,...this.clientOptions(t.provider),
+        model:t.model,prompt:t.prompt,history,native,...(images?.length?{images}:{}),...codexSpeed(t),
         cwd:source && !folder ? '' : cwd,mode:t.mode,signal,onStep:step,
         onText:delta=>{
           if (!receiving || signal.aborted) return;
@@ -509,6 +685,8 @@ class Workspace {
       if (folder && t.mode!=='ask') {
         t.files=await this.files.collect(t,signal);
         t.canApply=!!t.files.length;
+        if (t.canApply && t.projectWorkflows?.length)
+          await this.workflows.afterChanges(this.data.projects.find(p=>p.id===s.pid),t,signal);
       }
       signal.throwIfAborted();
       t.status=t.canApply ? '待合并' : '已完成';
@@ -542,12 +720,14 @@ class Workspace {
   // and later readers wait for that merge (including rollback) to settle.
   async captureProject(turn,folder,signal) {
     if (!folder) return this.files.start(turn,folder,signal);
-    const pid=this.getSession(turn.sid).pid;
+    return this.readProject(this.getSession(turn.sid).pid,signal,()=>this.files.start(turn,folder,signal));
+  }
+  async readProject(pid,signal,capture) {
     const readers=this.captures.get(pid) || new Set();
     this.captures.set(pid,readers);
     const read=(this.merges.get(pid)||Promise.resolve()).catch(()=>{}).then(()=>{
       signal.throwIfAborted();
-      return this.files.start(turn,folder,signal);
+      return capture();
     });
     readers.add(read);
     try { return await read; }
@@ -610,11 +790,17 @@ class Workspace {
     } else throw Error('这项操作当前不可用。');
     return {ok:true};
   }
+  // 桌面端多仓库联合工作区的薄入口（模型与本地 git 操作在 lib/repos.cjs）。
+  repos(body) { return this.repoSpaces.call(body || {}); }
+  workflow(body) { return this.workflows.call(body || {}); }
   async mobile(method, route, body, channel) {
     const url = new URL(route,'https://local.invalid');
     const op = method+' '+url.pathname;
     const id = url.searchParams.get('id');
     if (op==='GET /state') return this.state(false,url.searchParams.get('knownProviders'));
+    if (op==='POST /prompts' || op==='POST /prompt') {
+      return phonePrompts(this.data,url.pathname,body,this.promptDefaults);
+    }
     if (op==='GET /session' && !this.getSession(id).archived) {
       const session=this.getSession(id);
       if (session.unread) this.saveFields([session,{unread:false}]);
@@ -663,7 +849,7 @@ class Workspace {
   }
   async close() {
     for (const handle of [...this.probes.values(),...this.jobs.values()]) handle.abort();
-    await Promise.allSettled([...this.queues.values(), ...this.merges.values()]);
+    await Promise.allSettled([...this.queues.values(), ...this.merges.values(), this.workflows.close()]);
     this.store.save();
   }
 }

@@ -107,6 +107,39 @@ class CompactTests(unittest.TestCase):
         for value in ("保持兼容", "端口用 7000", "方案乙", "只处理第二节", "末尾结论"):
             self.assertIn(value, text)
 
+    def test_team_replies_never_push_out_short_user_messages(self):
+        # Plain wording on purpose: none of these requests match a key point rule.
+        asks = [f"第{n}件事，把编号K{n:03d}的页面做成蓝底。" for n in range(1, 101)]
+        for rounds in (30, 60, 100):
+            with self.subTest(rounds=rounds):
+                rows = []
+                for number, ask in enumerate(asks[:rounds], 1):
+                    rows.append(user(ask, round=number))
+                    rows += [
+                        reply(pad(f"第{number}轮{name}说明。", 750), name, round=number)
+                        for name in ("codex", "agy", "claude")
+                    ]
+                text = journal.compact(rows, 65536)
+                self.assertLessEqual(len(text), 65536)
+                said = [q["text"] for q in quoted(text) if q["role"] == "user" and "text" in q]
+                self.assertEqual(said, asks[:rounds])
+                # Requests take a share, not everything: recent replies stay whole.
+                for name in ("codex", "agy", "claude"):
+                    self.assertIn(pad(f"第{rounds - 3}轮{name}说明。", 750), text)
+                recent = text.split("\n近期原文\n")[1]
+                self.assertIn(asks[rounds - 1], recent)
+                self.assertNotIn(asks[1], recent)
+
+    def test_older_long_user_messages_leave_an_excerpt(self):
+        rows = [user("目标是整理页面。"), reply("好" * 900)]
+        rows += [user(pad("把蓝色页面放在第二栏。", 3000)), reply("好" * 900)]
+        for _ in range(40):
+            rows += [user("继续。"), reply("好" * 900)]
+        text = journal.compact(rows, 20000)
+        self.assertLessEqual(len(text), 20000)
+        line = next(q for q in quoted(text) if "蓝色页面放在第二栏" in q.get("节选", ""))
+        self.assertEqual((line["role"], line["来源"]), ("user", "第 3 条"))
+
     def test_newer_corrections_win_when_space_runs_out(self):
         rows = []
         for number in range(200):
@@ -269,6 +302,337 @@ class BriefTests(unittest.TestCase):
         old = dict(jid="b" * 32, phase="done", prompt="旧问题", blocks=[])
         self.assertIn("旧问题", journal.brief([old])["summary"])
         self.assertEqual(journal.brief([]), {"summary": "", "sources": []})
+
+
+class OriginAndCompatTests(unittest.TestCase):
+    def test_direct_lines_and_compressed_steers_use_the_same_origin_filter(self):
+        row = dict(phase="done", goal=dict(round=2, previousJID="prior"),
+                   _goalOrigin="user_feedback", _goalFeedback="  我的反馈\n",
+                   prompt="内部恢复提示", blocks=[
+                       dict(kind="steer", body="更正：成员", state="sent", source="crew_message"),
+                       dict(kind="steer", body="更正：引用", state="sent", source="session_ref"),
+                       dict(kind="steer", body="用户追问", state="sent"),
+                   ])
+        messages = journal.entries(row, 2) + [dict(role="user", source="tool_receipt", text="错误回执")]
+        lines = journal.lines(messages)
+        self.assertEqual([json.loads(r)["text"] for r in lines], ["  我的反馈\n", "用户追问"])
+        self.assertEqual(journal.compact(messages, 4096), "\n".join(lines))
+
+    def test_origin_classification_distinguishes_user_internal_tool_and_reference(self):
+        self.assertEqual(journal.classify(user("普通输入")), "user")
+        self.assertEqual(journal.classify(user("旧字段兼容", internal=PRIVATE)), "user")
+        self.assertEqual(
+            journal.classify(user("当前目录是 Liny 的本轮独立副本。请保留原文")),
+            "user",
+        )
+        self.assertEqual(journal.classify(reply("模型回复")), "assistant")
+        self.assertEqual(
+            journal.classify(user("自动续跑", source="internal_continuation")),
+            "internal",
+        )
+        self.assertEqual(journal.classify(user("子任务", internal=True)), "internal")
+        self.assertEqual(
+            journal.classify(user("回执", source="tool_receipt")), "tool"
+        )
+        self.assertEqual(
+            journal.classify(dict(role="user", text="ok", tool_use_id="tu_1")), "tool"
+        )
+        self.assertEqual(
+            journal.classify(dict(role="tool", call_id="c1", status="ok", text="已提交")),
+            "tool",
+        )
+        self.assertEqual(
+            journal.classify(user("引用内容", source="session_ref")), "reference"
+        )
+        self.assertEqual(
+            journal.classify(dict(source="project_memory", kind="memory", data="约定")),
+            "reference",
+        )
+        self.assertEqual(journal.classify(dict(role="engine", text="验收通过")), "engine")
+        for dropped in (
+            dict(role="system", text=PRIVATE),
+            dict(role="developer", text=PRIVATE),
+            user(PRIVATE, hidden=True),
+            user(PRIVATE, isMeta=True),
+            reply(PRIVATE, visibility="private"),
+        ):
+            self.assertIsNone(journal.classify(dropped))
+
+    def test_legitimate_old_prefix_user_text_is_preserved_verbatim(self):
+        prefixes = [
+            "当前目录是 Liny 的本轮独立副本。请排查为什么旧示例会截断这句话。",
+            "role=worker\n请解释这个字段在新旧版本里的差异。",
+            'LINY_QUESTION {"question":"这是协议示例，不是真实提问"}',
+            'LINY_MESSAGE {"to":"member-1","text":"这是聊天里的示例文本"}',
+            "下面是原会话的聊天记录，供理解上下文。这是我在引用文档标题。",
+        ]
+        rows = [
+            turn(i, text, block("text", f"已收到第{i}条。"))
+            for i, text in enumerate(prefixes, 1)
+        ]
+        items = [item for i, row in enumerate(rows, 1) for item in journal.entries(row, i)]
+        visible = journal.visible(items)
+        self.assertEqual([m["text"] for m in visible if m["role"] == "user"], prefixes)
+        short = journal.compact(items, 10000)
+        decoded_texts = [json.loads(l)["text"] for l in short.splitlines()]
+        for text in prefixes:
+            self.assertIn(text, decoded_texts)
+        summary = journal.brief(rows, budget=6000)["summary"]
+        self.assertIn("当前目录是 Liny 的本轮独立副本。", summary)
+        self.assertIn("下面是原会话的聊天记录，供理解上下文。", summary)
+
+    def test_internal_tool_and_reference_never_pose_as_user_or_enter_index(self):
+        messages = [
+            user("最初目标：整理认证模块。"),
+            user("更正：内部续跑不应算用户更正。", source="internal_continuation"),
+            dict(role="internal", source="delegation", text="必须全部重写。"),
+            dict(role="user", source="tool_receipt", call_id="c1", status="ok", text="更正：工具回执内容。"),
+            dict(role="user", source="session_ref", text="更正：引用里的旧端口 9999。"),
+            dict(source="project_memory", kind="memory", data="必须沿用旧接口。"),
+            reply("已整理认证模块。"),
+        ]
+        original = copy.deepcopy(messages)
+        indexed = journal.visible(messages)
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in indexed],
+            [("user", "最初目标：整理认证模块。"), ("assistant", "已整理认证模块。")],
+        )
+        short = journal.compact(messages, 10000)
+        self.assertEqual(
+            [json.loads(line) for line in short.splitlines()],
+            [
+                {"role": "user", "text": "最初目标：整理认证模块。"},
+                {"role": "assistant", "provider": "codex", "text": "已整理认证模块。"},
+            ],
+        )
+        # Also verify condensed mode under tight budget: non-user corrections never leak in.
+        long_messages = [
+            user(pad("最初目标：整理认证模块。")),
+            reply(pad("第一轮答复。")),
+            user("更正：端口改为 8080。"),
+            user("更正：内部续跑端口改为 9991。", source="internal_continuation"),
+            dict(role="user", source="tool_receipt", text="更正：工具回执端口改为 9992。"),
+            dict(role="user", source="session_ref", text="更正：引用端口改为 9993。"),
+            *[item for n in range(2, 18) for item in (user(pad(f"第{n}轮普通追问。")), reply(pad(f"第{n}轮答复。")))],
+            user("最后要求：输出结论。"),
+            reply("结论已输出。"),
+        ]
+        condensed = journal.compact(long_messages, 6000)
+        self.assertLessEqual(len(condensed), 6000)
+        self.assertIn("端口改为 8080", condensed)
+        for leaked in ("9991", "9992", "9993"):
+            self.assertNotIn(leaked, condensed)
+        self.assertEqual(messages, original)
+
+    def test_mixed_old_and_new_turns_attachments_and_replay_in_brief(self):
+        legacy_turn = dict(
+            jid="1" * 32,
+            phase="done",
+            prompt="旧格式目标：保持兼容。",
+            blocks=[block("text", "旧格式回复。")],
+        )
+        pure_attachment_turn = turn(
+            2,
+            "",
+            block("text", "已查看截图。"),
+            attachments=[
+                dict(kind="image", name="ui.png", path=f"/Users/sample/secret/{KEY}.png", data="base64data"),
+                dict(kind="reference", path="/样例/项目/docs/spec.md"),
+            ],
+        )
+        delegated_turn = turn(
+            3,
+            "请核对边界情况。",
+            block("steer", "先看空输入", "sent"),
+            block("steer", "内部自动引导：更正：改为跳过", "sent", source="internal_continuation"),
+            dict(block("text", "边界已核对。"), id="t3"),
+            dict(block("text", "边界已核对。"), id="t3"),  # exact replay
+            dict(block("tool_receipt", "更正：工具回执不应出现"), id="tr1"),
+            dict(block("reference", "更正：引用块不应算用户更正"), id="ref1"),
+            assignment="负责后端校验模块",
+        )
+        goal_continuation = turn(
+            4,
+            "更正：自动续跑文案不能算用户更正。",
+            block("text", "自动续跑已修复测试，测试通过。"),
+            goal=dict(id="g1", round=2, previousJID="1" * 32, detail="继续修复失败用例"),
+        )
+        internal_only = turn(
+            5,
+            "纯内部维护任务",
+            source="internal_continuation",
+        )
+        rows = [
+            legacy_turn,
+            pure_attachment_turn,
+            delegated_turn,
+            delegated_turn,  # replayed turn with same jid
+            goal_continuation,
+            internal_only,
+        ]
+        original = copy.deepcopy(rows)
+        # Check entries separation on delegated_turn
+        delegated_entries = journal.entries(delegated_turn, 3)
+        self.assertEqual(
+            [(m["role"], m["text"]) for m in delegated_entries if m["role"] in ("user", "internal", "reference")],
+            [
+                ("user", "请核对边界情况。"),
+                ("internal", "本轮分工：负责后端校验模块"),
+                ("user", "先看空输入"),
+                ("internal", "内部自动引导：更正：改为跳过"),
+                ("reference", "更正：引用块不应算用户更正"),
+            ],
+        )
+        # Replayed text block with same id/body appears only once
+        self.assertEqual(
+            [m["text"] for m in delegated_entries if m["role"] == "assistant"],
+            ["边界已核对。"],
+        )
+        # Pure attachment user turn is preserved without fabricated text or leaked path/base64
+        att_entries = journal.entries(pure_attachment_turn, 2)
+        self.assertEqual(att_entries[0]["role"], "user")
+        self.assertEqual(att_entries[0]["text"], "")
+        self.assertEqual(
+            att_entries[0]["attachments"],
+            [{"kind": "image", "name": "ui.png"}, {"kind": "reference", "name": "docs/spec.md"}],
+        )
+        att_compact = journal.compact(att_entries, 1000)
+        self.assertIn('"text":""', att_compact)
+        self.assertIn('"name":"ui.png"', att_compact)
+        self.assertNotIn("请查看我附上的内容", att_compact)
+        self.assertNotIn("/Users/sample", att_compact)
+        self.assertNotIn(KEY, att_compact)
+        self.assertNotIn("base64data", att_compact)
+        # Brief deduplicates replayed jid, excludes internal-only turn, separates sources
+        result = journal.brief(rows, budget=6000)
+        self.assertEqual(
+            result["sources"],
+            [legacy_turn["jid"], pure_attachment_turn["jid"], delegated_turn["jid"], goal_continuation["jid"]],
+        )
+        summary = result["summary"]
+        self.assertIn("旧格式目标：保持兼容。", summary)
+        self.assertIn("请核对边界情况。", summary)
+        self.assertIn("先看空输入", summary)
+        self.assertIn("持续目标第 2 轮 · 继续修复失败用例", summary)
+        self.assertIn("自动续跑已修复测试，测试通过。", summary)
+        for leaked in (
+            "本轮分工：负责后端校验模块",
+            "内部自动引导",
+            "工具回执不应出现",
+            "引用块不应算用户更正",
+            "自动续跑文案不能算用户更正",
+            "纯内部维护任务",
+            "/Users/sample",
+            KEY,
+        ):
+            self.assertNotIn(leaked, summary)
+        self.assertEqual(rows, original)
+
+    def test_pure_attachment_and_replayed_messages_respect_all_budgets(self):
+        rows = [
+            user("", id="u1", attachments=[dict(kind="image", name="screen.png")]),
+            user("", id="u1", attachments=[dict(kind="image", name="screen.png")]),  # exact replay
+            reply("已识别截图内容。", id="a1"),
+            reply("已识别截图内容。", id="a1"),  # exact replay
+            user("继续"),
+            user("继续"),  # distinct turn without id must be kept
+            reply("答" * 3000),
+        ]
+        cleaned = journal.clean(rows)
+        self.assertEqual(len([m for m in cleaned if m["role"] == "user"]), 3)
+        self.assertEqual(len([m for m in cleaned if m["role"] == "assistant"]), 2)
+        for budget in (1, 30, 120, 799, 800, 1500, 6000):
+            with self.subTest(budget=budget):
+                text = journal.compact(rows, budget)
+                self.assertLessEqual(len(text), budget)
+                quoted(text)
+
+    def test_demo_mjs_reads_real_user_text_without_old_prefix_stripping(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        root = Path(__file__).resolve().parents[1]
+        demo = root / "examples" / "demo.mjs"
+        hello = root / "examples" / "hello" / "hello.txt"
+        demo_bytes = demo.read_bytes()
+        hello_bytes = hello.read_bytes()
+        script = f"""
+import assert from 'node:assert/strict';
+import {{ prompt, reply }} from {json.dumps(demo.as_uri())};
+
+const tools = [
+  {{ type: 'function', function: {{ name: 'read_file' }} }},
+  {{ type: 'function', function: {{ name: 'write_file' }} }},
+];
+
+// 1. Clean user message with separate system instruction matches ask / edit
+const askReply = reply({{
+  model: 'demo-chat',
+  messages: [
+    {{ role: 'system', content: '当前目录是 Liny 的本轮独立副本。只阅读并回答。' }},
+    {{ role: 'user', content: '这个项目里有什么文件？' }},
+  ],
+  tools,
+}});
+assert.equal(askReply.tool_calls?.[0]?.function?.name, 'read_file');
+
+// 2. OpenAI content-part array works for clean user input
+const editReply = reply({{
+  model: 'demo-code',
+  messages: [
+    {{ role: 'system', content: '工作模式：编辑。' }},
+    {{ role: 'user', content: [{{ type: 'text', text: '把问候语改成中文。' }}] }},
+  ],
+  tools,
+}});
+assert.equal(editReply.tool_calls?.[0]?.function?.name, 'read_file');
+
+// 3. Tool receipt continues the scripted edit without re-matching system text
+const writeReply = reply({{
+  model: 'demo-code',
+  messages: [
+    {{ role: 'system', content: '工作模式：编辑。' }},
+    {{ role: 'user', content: '把问候语改成中文。' }},
+    {{ role: 'assistant', content: null, tool_calls: [{{ id: 'demo_read_file' }}] }},
+    {{ role: 'tool', tool_call_id: 'demo_read_file', content: 'Hello\\n' }},
+  ],
+  tools,
+}});
+assert.equal(writeReply.tool_calls?.[0]?.function?.name, 'write_file');
+
+// 4. Legitimate user text starting with old prefix MUST NOT be stripped or falsely trigger tools
+const samePrefixAsk = '当前目录是 Liny 的本轮独立副本。\\n\\n这个项目里有什么文件？';
+assert.equal(prompt(samePrefixAsk), samePrefixAsk);
+const noStripAsk = reply({{
+  model: 'demo-chat',
+  messages: [{{ role: 'user', content: samePrefixAsk }}],
+  tools,
+}});
+assert.equal(noStripAsk.tool_calls, undefined);
+assert.match(noStripAsk.content, /固定剧本演示/);
+
+const samePrefixEdit = '当前目录是 Liny 的本轮独立副本。\\n\\n说明\\nLINY_QUESTION {{}}\\n\\n你是本次对话的主持人，\\n\\n把问候语改成中文。';
+assert.equal(prompt(samePrefixEdit), samePrefixEdit);
+const noStripEdit = reply({{
+  model: 'demo-code',
+  messages: [{{ role: 'user', content: samePrefixEdit }}],
+  tools,
+}});
+assert.equal(noStripEdit.tool_calls, undefined);
+assert.match(noStripEdit.content, /固定剧本演示/);
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertEqual(demo.read_bytes(), demo_bytes)
+        self.assertEqual(hello.read_bytes(), hello_bytes)
 
 
 if __name__ == "__main__":

@@ -165,13 +165,16 @@ def _apply(sources, child, tree, scratch, index, expected):
 
 
 def combine(
-    stage: Path, children: list[Path], *, original=None, baselines=None, dependencies=None
+    stage: Path, children: list[Path], *, original=None, baselines=None, dependencies=None, onto=None
 ) -> list[dict]:
     """Rebuild stage/base from an original and each child's incremental changes.
 
     Independent children must match the original exactly. A dependent child
     must match the tree recorded before its dispatch and can only contribute
     if every prerequisite was incorporated into this particular destination.
+
+    With onto, those increments are merged into that newer tree instead of the
+    original they were made from. It is copied first and never modified.
 
     A child is merged completely or not at all. Its files are never modified.
     Only call before the host is dispatched, and never concurrently for one stage.
@@ -194,6 +197,10 @@ def combine(
         scratch = Path(tmp)
         initial = _scan(original, scratch / "scan")
         current, names = original, set(initial)
+        if onto is not None:
+            names = set(_scan(onto, scratch / "scan-onto"))
+            current = scratch / "onto"
+            _copy(onto, names, current)
         for index, child in enumerate(children):
             child = Path(child)
             if not incorporated.issuperset(dependencies.get(child.name, ())):

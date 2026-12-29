@@ -91,7 +91,7 @@ struct MemberProgress: View, Equatable {
         guard turnDone else { return all }
         return all.filter { !$0.isTranscriptCommand }
     }
-    private var working: Bool { !turnDone && item.state == "busy" && !item.isWaitingForMember }
+    private var working: Bool { !turnDone && item.state == "busy" && !item.isWaitingForMember && !item.isUnclaimed }
     private var reconnecting: Bool { working && item.crewStatus == "等待重连" }
     private var live: Bool {
         working && !reconnecting && item.crewStatus != "准备执行" && item.crewStatus != "接收改动"

@@ -78,6 +78,52 @@ class CandidateTests(unittest.TestCase):
         self.assertTrue(log.is_file())
         return turn, check
 
+    def test_return_one_candidate_to_another_provider_preserving_origin_and_check(self):
+        a = self.member()
+        winner, _ = self.done(self.send(a))
+        b = self.member()
+        old, failed = self.done(self.send(b, b"wrong\n", special=b"B only\n"), "failed")
+        (self.project / "same").write_text("local only")
+        self.c.stop()
+        self.start()
+        self.c.restore()
+        revised = dict(b, jid=uid(), provider="codex", revisionOf=old["jid"],
+                       revisionCheck=failed["id"], prompt="修正错误，保留 special")
+        new, _ = self.done(self.send(revised))
+        self.assertFalse(new["auto"])
+        self.assertEqual(self.local.jobs[new["jid"]]["files"]["special"], b"B only\n")
+        self.assertEqual(self.local.jobs[new["jid"]]["files"]["same"], b"fixed\n")
+        self.assertEqual({f["path"] for f in new["files"]}, {"answer", "special"})
+        self.assertEqual(self.c.turns[old["jid"]]["verifications"], [failed])
+        self.assertNotIn("special", self.runner.jobs[winner["jid"]]["files"])
+        self.assertEqual((self.project / "same").read_text(), "local only")
+        self.assertFalse((self.project / "special").exists())
+        self.c.command(dict(op="apply", jid=new["jid"]))
+        self.c.idle()
+        self.assertEqual((self.project / "special").read_text(), "B only\n")
+        self.assertEqual((self.project / "same").read_text(), "local only")
+
+    def test_return_parallel_preserves_unmerged_base_and_missing_source_is_explicit(self):
+        original = self.member(auto=False)
+        for key in ("teamFlow", "teamInputs", "verificationCommand"):
+            del original[key]
+        jid = self.send(original, b"old\n", special=b"untouched\n")
+        self.c.idle()
+        (self.project / "same").write_text("new on disk")
+        request = dict(original, revisionOf=jid, jid=uid(), auto=True)
+        newer = self.send(request)
+        self.c.idle()
+        self.assertEqual(self.c.turns[newer]["phase"], "done", self.c.turns[newer]["error"])
+        self.assertFalse(self.c.turns[newer]["auto"])
+        self.assertEqual(self.runner.jobs[newer]["files"]["special"], b"untouched\n")
+        self.assertEqual(self.runner.jobs[newer]["files"]["same"], b"fixed\n")
+        self.assertFalse((self.project / "special").exists())
+        shutil.rmtree(self.c.stage(self.c.turns[jid]) / "revision-base")
+        lost = self.send(dict(request, jid=uid()))
+        self.c.idle()
+        self.assertIn("缺少完整", self.c.turns[lost]["error"])
+        self.assertNotIn(lost, self.runner.jobs)
+
     def test_late_candidate_retry_original_and_manual_selection(self):
         a = self.member()
         x = self.send(a)

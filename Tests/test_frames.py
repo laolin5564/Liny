@@ -595,10 +595,10 @@ class FrameTest(unittest.TestCase):
         self.assertNotIn("\ufeff", refs["text"])
         self.assertNotIn("not-inline", refs["text"])
         self.assertNotIn(str(self.root), refs["text"])
-        self.assertEqual(prompt, text("检查这个文件"))
+        self.assertEqual(prompt, text("  检查这个文件  "))
         self.turn["prompt"] = ""
         self.turn["attachments"] = [self.attachment("image", png)]
-        self.assertTrue(frames.user_frame(self.turn)["message"]["content"][-1]["text"])
+        self.assertEqual([part["type"] for part in frames.user_frame(self.turn)["message"]["content"]], ["image"])
 
     def test_invalid_or_excluded_attachments_fail_before_upload(self):
         for kind, file, data in (

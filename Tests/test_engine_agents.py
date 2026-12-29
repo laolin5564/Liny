@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_engine import FakeMini, Probe, bash_frames, block_call, engine, init, result, uid
+from test_engine import FakeMini, LegacyProbe as Probe, bash_frames, block_call, engine, init, result, uid
 
 
 class FakeLocal(FakeMini):

@@ -1,22 +1,25 @@
 // 本地固定剧本。它只回应两句示例，不做模型推理，也不读写文件。
 // 在 Liny 中打开 examples/hello，选择 OpenAI Chat Completions 并开启项目工具。
+import { realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { resolve } from 'node:path';
 import { json } from 'node:stream/consumers';
+import { fileURLToPath } from 'node:url';
 
 const models = ['demo-chat', 'demo-code'];
 const ask = '这个项目里有什么文件？';
 const edit = '把问候语改成中文。';
 const path = 'hello.txt';
 
-// macOS 会把工作模式和引导说明放在本轮消息前。只匹配完整的用户输入。
-function prompt(text) {
-  if (typeof text !== 'string') return '';
-  if (!text.startsWith('当前目录是 Liny 的本轮独立副本。')) return text.trim();
-  const blocks = text.split('\n\n');
-  const guide = blocks.findIndex(block => block.includes('\nLINY_QUESTION '));
-  blocks.splice(0, guide < 0 ? 1 : guide + 1);
-  if (blocks[0]?.startsWith('你是本次对话的主持人，')) blocks.shift();
-  return blocks.join('\n\n').trim();
+// 只读取真实用户消息正文，不按旧前缀猜测或裁剪内容。
+export function prompt(content) {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter(part => part?.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text)
+    .join('\n')
+    .trim();
 }
 
 function tool(name, args) {
@@ -25,8 +28,9 @@ function tool(name, args) {
   }] };
 }
 
-function reply({ model, messages, tools = [] }) {
-  const request = prompt(messages.findLast(row => row.role === 'user')?.content);
+export function reply({ model, messages = [], tools = [] }) {
+  const list = Array.isArray(messages) ? messages : [];
+  const request = prompt(list.findLast(row => row?.role === 'user')?.content);
   const writing = model === 'demo-code' && request === edit;
   if (!writing && !(model === 'demo-chat' && request === ask)) {
     return { content: `这是固定剧本演示。用 demo-chat 问「${ask}」，再用 demo-code 编辑「${edit}」` };
@@ -35,16 +39,16 @@ function reply({ model, messages, tools = [] }) {
   if (!has('read_file')) return { content: '请打开 examples/hello 文件夹并在模型设置中开启项目工具。' };
   if (writing && !has('write_file')) return { content: '请切到编辑模式，选择手动合并，再发送这句话。' };
 
-  const last = messages.at(-1);
-  if (last.role === 'user') return tool('read_file', { path });
-  if (last.role === 'tool' && last.tool_call_id === 'demo_read_file') {
+  const last = list.at(-1);
+  if (last?.role === 'user') return tool('read_file', { path });
+  if (last?.role === 'tool' && last.tool_call_id === 'demo_read_file') {
     if (last.content !== 'Hello\n' && last.content !== 'Hello\r\n') {
       return { content: '示例需要 examples/hello 中原始的 hello.txt，内容为一行 Hello 并以换行结束。本轮没有修改文件。' };
     }
     if (!writing) return { content: '我读到了 `hello.txt`，里面只有一行 `Hello`。换到 demo-code，试试把问候语改成中文。' };
     return tool('write_file', { path, content: '你好，世界！\n' });
   }
-  if (writing && last.role === 'tool' && last.tool_call_id === 'demo_write_file' && last.content === '已写入 hello.txt。') {
+  if (writing && last?.role === 'tool' && last.tool_call_id === 'demo_write_file' && last.content === '已写入 hello.txt。') {
     return { content: '已将副本中 `hello.txt` 的 `Hello` 改为「你好，世界！」。可以查看差异，合并后还能撤回。' };
   }
   return { content: '未能确认工具执行结果，请检查示例项目和执行步骤。' };
@@ -82,12 +86,23 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.on('error', error => {
-  console.error('无法启动演示服务，请检查本机端口 19981。', error.code);
-  process.exitCode = 1;
-});
-server.listen(19981, '127.0.0.1', () => {
-  console.log('Liny 本地演示 · http://127.0.0.1:19981/v1 · 固定剧本，无需密钥 · Ctrl+C 停止');
-  console.log('1. demo-chat · 问答 · ' + ask);
-  console.log('2. demo-code · 编辑 · 手动合并 · ' + edit);
-});
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMain()) {
+  server.on('error', error => {
+    console.error('无法启动演示服务，请检查本机端口 19981。', error.code);
+    process.exitCode = 1;
+  });
+  server.listen(19981, '127.0.0.1', () => {
+    console.log('Liny 本地演示 · http://127.0.0.1:19981/v1 · 固定剧本，无需密钥 · Ctrl+C 停止');
+    console.log('1. demo-chat · 问答 · ' + ask);
+    console.log('2. demo-code · 编辑 · 手动合并 · ' + edit);
+  });
+}

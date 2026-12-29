@@ -6,6 +6,7 @@ in its desktop user session even after this engine or its SSH connection exits.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -62,6 +63,103 @@ _ID = re.compile("[0-9a-f]{32}")
 _STATUS = re.compile("[a-z_]+")
 _MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*(\[1m\])?")
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PROTOCOL_VERSION = 1
+INTERNAL_TOOLS = (
+    "ask_user",
+    "propose_team",
+    "submit_plan",
+    "send_message",
+    "get_workspace",
+    "get_context",
+    "get_workflow",
+    "task_status",
+)
+_INTERNAL_TOOL_RE = re.compile(
+    r"^(?:(?:liny|internal|orchestration)[_.-])?"
+    r"(?:ask_user|propose_team|submit_plan|send_message|get_workspace|get_context|get_workflow|task_status)$"
+)
+_ROLES = ("", "host", "planner", "worker", "summarizer", "solo", "reviewer", "synthesizer", "member")
+_TURN_KINDS = (
+    "",
+    "user",
+    "follow_up",
+    "steer",
+    "continuation",
+    "summary",
+    "team_task",
+    "internal",
+)
+_SOURCE_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,64}$")
+_LANGUAGE_RE = re.compile(r"^[a-zA-Z0-9_-]{0,16}$")
+_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_SENSITIVE_KEYS = frozenset(
+    {
+        "profile",
+        "apikey",
+        "api_key",
+        "token",
+        "access_token",
+        "auth_token",
+        "refresh_token",
+        "oauth_token",
+        "secret",
+        "secret_key",
+        "password",
+        "passwd",
+        "authorization",
+        "headers",
+        "env",
+        "cookie",
+    }
+)
+_WORKER_CAPABILITY_KEYS = (
+    "system_instructions",
+    "structured_request",
+    "context_channel",
+    "internal_tools",
+    "non_agent_mcp",
+    "desktop_mcp",
+    "steer",
+    "attachments",
+    "resume",
+)
+_LEGACY_WORKER_CAPABILITIES = {
+    "system_instructions": False,
+    "structured_request": False,
+    "context_channel": False,
+    "internal_tools": False,
+    "non_agent_mcp": False,
+    "desktop_mcp": True,
+    "steer": True,
+    "attachments": True,
+    "resume": True,
+}
+_CURRENT_WORKER_CAPABILITIES = {key: True for key in _WORKER_CAPABILITY_KEYS}
+_BINDING_KEYS = ("project_id", "session_id", "task_id", "attempt_id", "call_id", "role")
+_RUNTIME_KEYS = frozenset(
+    {
+        "provider",
+        "mode",
+        "read_only",
+        "model",
+        "effort",
+        "resume",
+        "steer",
+        "role",
+        "turn_kind",
+        "language",
+        "instructions",
+        "binding",
+        "mcp",
+        "desktop_mcp",
+        "internal_tools",
+        "tools",
+    }
+)
+_REQUEST_KEYS = frozenset({"version", "user", "runtime", "context", "capabilities"})
+_MAX_INSTRUCTIONS_BYTES = 65_536
+_MAX_CONTEXT_ITEMS = 64
+_MAX_CONTEXT_BYTES = 262_144
 _ERRORS = {
     "no_gui": "请登录 Claude 所在 Mac 的桌面。",
     "no_login": "请在运行 Claude Code 的 Mac 上登录 Claude 官方账号。",
@@ -85,6 +183,10 @@ _ERRORS = {
     "unload_failed": "Claude 暂未停止本次任务，请重试。",
     "tree_read": "无法读取完整的项目副本，请检查目录权限后重新取回。",
     "tree_special": "项目目录中包含特殊设备或套接字，无法完整取回。",
+    "unsupported_protocol": "远端 Claude 工作进程不支持当前执行请求协议版本，请升级或降级后重试。",
+    "invalid_input": "发送到 Claude 的请求参数未通过白名单校验。",
+    "invalid_mode": "无效的 Claude 会话模式。",
+    "missing_input": "远端任务缺少必要输入，未启动本轮任务。",
 }
 
 
@@ -212,14 +314,15 @@ def _tree_digest(folder: Path) -> str:
     return sha.hexdigest()
 
 
-def _doctor_metadata(data: bytes) -> tuple[str, list[dict]]:
+def _doctor_metadata(data: bytes) -> tuple[str, list[dict], int, dict[str, bool]]:
     """Older workers return a status line only. Never forward arbitrary CLI fields."""
+    legacy_caps = dict(_LEGACY_WORKER_CAPABILITIES)
     try:
         info = json.loads(data) if data else {}
     except (ValueError, RecursionError):
-        return "", []
+        return "", [], 0, legacy_caps
     if not isinstance(info, dict):
-        return "", []
+        return "", [], 0, legacy_caps
     plan = info.get("plan")
     if plan not in ("Max", "Pro", "Team", "Enterprise"):
         plan = ""
@@ -249,44 +352,942 @@ def _doctor_metadata(data: bytes) -> tuple[str, list[dict]]:
             models.append(
                 {"id": mid, "alias": alias, "title": title, "efforts": efforts}
             )
-    return plan, models
+    raw_proto = info.get("protocol")
+    if (
+        isinstance(raw_proto, int)
+        and not isinstance(raw_proto, bool)
+        and 0 <= raw_proto <= 999
+    ):
+        protocol = raw_proto
+    else:
+        protocol = 0
+    capabilities = dict(
+        _CURRENT_WORKER_CAPABILITIES if protocol >= 1 else _LEGACY_WORKER_CAPABILITIES
+    )
+    raw_caps = info.get("capabilities")
+    if protocol >= 1 and isinstance(raw_caps, dict):
+        for key in _WORKER_CAPABILITY_KEYS:
+            if isinstance(raw_caps.get(key), bool):
+                capabilities[key] = raw_caps[key]
+    return plan, models, protocol, capabilities
 
 
-def _payload(sid: str, message: dict, options: dict) -> bytes:
-    mode = options.get("mode", "edit")
-    model = options.get("model") or ""
-    effort = options.get("effort") or ""
+def _check_no_secrets(value, *, depth: int = 0) -> None:
+    if depth > 6:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and key.lower() in _SENSITIVE_KEYS:
+                raise ValueError("远程请求不能包含凭据或敏感运行配置。")
+            _check_no_secrets(item, depth=depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_no_secrets(item, depth=depth + 1)
+
+
+def _validate_image_block(block: dict) -> dict:
+    source = block.get("source")
+    if (
+        not isinstance(source, dict)
+        or source.get("type") != "base64"
+        or source.get("media_type") not in _IMAGE_MIMES
+        or not isinstance(source.get("data"), str)
+        or not source["data"]
+        or "\x00" in source["data"]
+    ):
+        raise ValueError("图片附件格式无效。")
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": source["media_type"],
+            "data": source["data"],
+        },
+    }
+
+
+def _encode_image_file(path: Path, name: str) -> dict:
+    data = path.read_bytes()
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    else:
+        raise ValueError(f"图片格式不正确，请重新添加 {name}")
+    encoded = base64.b64encode(data).decode("ascii")
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": mime, "data": encoded},
+    }
+
+
+def _read_text_attachment(path: Path, name: str) -> str:
+    try:
+        body = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"无法将 {name} 作为文本读取。图片请直接粘贴。") from exc
+    if "\x00" in body:
+        raise ValueError("外部二进制文件不能当作文本附件。请把它放入项目或转成图片。")
+    return body
+
+
+def _validate_rel_path(rel: str) -> str:
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\n" in rel or "\r" in rel:
+        raise ValueError("无效的项目文件引用路径。")
+    path = Path(rel)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("无效的项目文件引用路径。")
+    return rel
+
+
+def _extract_fallback_images(frame: dict | None) -> list[dict]:
+    if not isinstance(frame, dict) or frame.get("type") != "user":
+        return []
+    message = frame.get("message")
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return []
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    images = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "image":
+            images.append(_validate_image_block(item))
+    return images
+
+
+def _build_user_content(
+    user: dict,
+    *,
+    fallback_frame: dict | None = None,
+    base: Path | None = None,
+) -> list[dict]:
+    if not isinstance(user, dict):
+        raise ValueError("执行请求缺少有效的 user 字段。")
+    unknown = set(user) - {"text", "attachments"}
+    if unknown:
+        raise ValueError("user 字段包含未授权的属性。")
+    text = user.get("text", "")
+    if not isinstance(text, str) or "\x00" in text:
+        raise ValueError("用户输入文本无效。")
+    attachments = user.get("attachments", [])
+    if attachments is None:
+        attachments = []
+    if not isinstance(attachments, list):
+        raise ValueError("用户附件列表无效。")
+
+    parts: list[dict] = []
+    refs: list[str] = []
+    fallback_images = iter(_extract_fallback_images(fallback_frame))
+
+    for item in attachments:
+        if not isinstance(item, dict):
+            raise ValueError("无法识别的附件条目。")
+        if item.get("type") == "image":
+            parts.append(_validate_image_block(item))
+            continue
+        kind = item.get("kind")
+        if kind == "image":
+            if "data" in item and "media_type" in item:
+                parts.append(
+                    _validate_image_block(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": item["media_type"],
+                                "data": item["data"],
+                            },
+                        }
+                    )
+                )
+            elif isinstance(item.get("path"), (str, os.PathLike)):
+                p = Path(item["path"])
+                parts.append(_encode_image_file(p, str(item.get("name") or p.name)))
+            else:
+                matched = next(fallback_images, None)
+                if matched is None:
+                    raise ValueError("图片附件缺少内容数据。")
+                parts.append(matched)
+            continue
+        if refs:
+            refs.append("\n\n")
+        if kind == "reference":
+            if "rel" in item:
+                rel = _validate_rel_path(item["rel"])
+            elif isinstance(item.get("path"), (str, os.PathLike)):
+                p = Path(item["path"])
+                if not p.is_absolute():
+                    rel = _validate_rel_path(str(p))
+                elif isinstance(item.get("project"), (str, os.PathLike)):
+                    rel = _validate_rel_path(
+                        str(p.resolve().relative_to(Path(item["project"]).resolve()))
+                    )
+                elif base is not None:
+                    rel = _validate_rel_path(str(p.resolve().relative_to(base.resolve())))
+                else:
+                    raise ValueError("项目文件引用缺少相对路径。")
+            else:
+                raise ValueError("项目文件引用缺少路径。")
+            refs.append(f"项目中的文件或文件夹：{rel}")
+        elif kind == "file":
+            name = str(item.get("name") or "")
+            if not name or "\x00" in name or "\n" in name or "\r" in name:
+                raise ValueError("文本附件缺少有效文件名。")
+            if isinstance(item.get("text"), str):
+                body = item["text"]
+                if "\x00" in body:
+                    raise ValueError(
+                        "外部二进制文件不能当作文本附件。请把它放入项目或转成图片。"
+                    )
+            elif isinstance(item.get("path"), (str, os.PathLike)):
+                body = _read_text_attachment(Path(item["path"]), name)
+            else:
+                raise ValueError("文本附件缺少内容。")
+            refs.extend((f"附上的文本文件 {name}\n", body, "\n（文件结束）"))
+        else:
+            raise ValueError("无法识别的附件类型。")
+
+    if refs:
+        parts.append({"type": "text", "text": "".join(refs)})
+    if text != "":
+        parts.append({"type": "text", "text": text})
+    if not parts:
+        raise ValueError("没有可发送的消息。")
+    return parts
+
+
+def _normalize_internal_tools(value) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("内部工具列表格式无效。")
+    seen: set[str] = set()
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not _INTERNAL_TOOL_RE.fullmatch(item):
+            raise ValueError("包含未授权的内部工具名称。")
+        if item not in seen:
+            seen.add(item)
+            names.append(item)
+    if len(names) > 32:
+        raise ValueError("内部工具数量超出限制。")
+    return names
+
+
+def _normalize_instructions(value) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        text = "\n\n".join(v for v in value if v)
+    else:
+        raise ValueError("无效的系统指令内容。")
+    if "\x00" in text or len(text.encode("utf-8")) > _MAX_INSTRUCTIONS_BYTES:
+        raise ValueError("系统指令内容无效或超出长度限制。")
+    return text
+
+
+def _normalize_binding(value) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("无效的调用身份绑定。")
+    unknown = set(value) - set(_BINDING_KEYS)
+    if unknown:
+        raise ValueError("调用身份绑定包含未授权字段。")
+    binding: dict[str, str] = {}
+    for key in _BINDING_KEYS:
+        if key not in value or value[key] in (None, ""):
+            continue
+        item = value[key]
+        if not isinstance(item, str) or "\x00" in item or "\n" in item or len(item) > 128:
+            raise ValueError("调用身份绑定字段无效。")
+        if key == "role" and item not in _ROLES:
+            raise ValueError("无效的角色声明。")
+        binding[key] = item
+    return binding
+
+
+def _normalize_context(items) -> list[dict]:
+    if items is None:
+        return []
+    if not isinstance(items, list) or len(items) > _MAX_CONTEXT_ITEMS:
+        raise ValueError("任务资料列表格式无效或数量超限。")
+    normalized: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("任务资料条目必须为对象。")
+        unknown = set(item) - {"source", "kind", "data"}
+        if unknown or "source" not in item or "kind" not in item or "data" not in item:
+            raise ValueError("任务资料条目缺少必需字段或包含未授权属性。")
+        source, kind, data = item["source"], item["kind"], item["data"]
+        if (
+            not isinstance(source, str)
+            or not _SOURCE_RE.fullmatch(source)
+            or not isinstance(kind, str)
+            or not _SOURCE_RE.fullmatch(kind)
+        ):
+            raise ValueError("任务资料来源或类型标识无效。")
+        _check_no_secrets(data)
+        normalized.append({"source": source, "kind": kind, "data": data})
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("任务资料无法序列化为 JSON。") from exc
+    if len(encoded) > _MAX_CONTEXT_BYTES:
+        raise ValueError("任务资料总大小超出远程传输限制。")
+    return normalized
+
+
+def _resolve_worker_capabilities(
+    worker_protocol: int | None,
+    worker_capabilities: dict[str, bool] | None,
+) -> tuple[int, dict[str, bool]]:
+    if worker_protocol is None:
+        protocol = PROTOCOL_VERSION
+    elif (
+        isinstance(worker_protocol, int)
+        and not isinstance(worker_protocol, bool)
+        and worker_protocol >= 0
+    ):
+        protocol = worker_protocol
+    else:
+        raise ValueError("无效的远端工作进程协议版本。")
+    caps = dict(
+        _CURRENT_WORKER_CAPABILITIES if protocol >= 1 else _LEGACY_WORKER_CAPABILITIES
+    )
+    if worker_capabilities is not None:
+        if not isinstance(worker_capabilities, dict):
+            raise ValueError("无效的远端工作进程能力声明。")
+        for key in _WORKER_CAPABILITY_KEYS:
+            if isinstance(worker_capabilities.get(key), bool):
+                caps[key] = worker_capabilities[key]
+    return protocol, caps
+
+
+def negotiate_request(
+    request: dict,
+    *,
+    options: dict | None = None,
+    worker_protocol: int | None = None,
+    worker_capabilities: dict[str, bool] | None = None,
+) -> dict:
+    """Validate a version=1 execution request and negotiate against worker capabilities."""
+    if not isinstance(request, dict):
+        raise ValueError("执行请求必须为对象。")
+    version = request.get("version")
+    if isinstance(version, bool) or version != PROTOCOL_VERSION:
+        raise ValueError("不支持的执行请求版本。")
+    unknown_top = set(request) - _REQUEST_KEYS
+    if unknown_top:
+        raise ValueError("执行请求包含未授权的顶层字段。")
+    _check_no_secrets(request)
+    if options is not None:
+        if not isinstance(options, dict):
+            raise ValueError("无效的传输选项。")
+        _check_no_secrets(options)
+    else:
+        options = {}
+
+    runtime = request.get("runtime")
+    if runtime is None:
+        runtime = {}
+    if not isinstance(runtime, dict):
+        raise ValueError("执行请求的 runtime 字段必须为对象。")
+    unknown_rt = set(runtime) - _RUNTIME_KEYS
+    if unknown_rt:
+        raise ValueError("执行请求的 runtime 包含未授权字段。")
+    if runtime.get("provider", "claude") != "claude":
+        raise ValueError("此通道只接收 Claude 的执行请求。")
+
+    req_caps = request.get("capabilities")
+    if req_caps is None:
+        req_caps = {}
+    if not isinstance(req_caps, dict):
+        raise ValueError("执行请求的 capabilities 字段必须为对象。")
+
+    mode = runtime.get("mode", options.get("mode", "edit"))
+    model = runtime.get("model", options.get("model", "")) or ""
+    effort = runtime.get("effort", options.get("effort", "")) or ""
+    resume = bool(runtime.get("resume", options.get("resume", False)))
+    steer_wanted = bool(runtime.get("steer", options.get("steer", False)))
     if mode not in ("ask", "edit", "agent"):
         raise ValueError("无效的会话模式。")
-    if model and not _MODEL.fullmatch(model):
+    read_only = runtime.get("read_only", False)
+    if not isinstance(read_only, bool) or (read_only and mode != "ask"):
+        raise ValueError("read_only 必须为布尔值，只读任务须使用 ask 模式。")
+    if not isinstance(model, str) or (model and not _MODEL.fullmatch(model)):
         raise ValueError("无效的 Claude 模型。")
-    if effort and effort not in _EFFORTS:
+    if not isinstance(effort, str) or (effort and effort not in _EFFORTS):
         raise ValueError("无效的思考强度。")
-    content = message.get("message") if isinstance(message, dict) else None
-    if (
-        not isinstance(content, dict)
-        or message.get("type") != "user"
-        or content.get("role") != "user"
-        or not content.get("content")
-    ):
-        raise ValueError("没有可发送的消息。")
-    cfg = {
-        "mode": mode,
-        "sid": _id(sid),
-        "resume": bool(options.get("resume")),
-        "model": model,
-        "effort": effort,
+
+    role = runtime.get("role", "") or ""
+    if not isinstance(role, str) or role not in _ROLES:
+        raise ValueError("无效的执行角色。")
+    turn_kind = runtime.get("turn_kind", "") or ""
+    if not isinstance(turn_kind, str) or turn_kind not in _TURN_KINDS:
+        raise ValueError("无效的回合来源类型。")
+    language = runtime.get("language", "") or ""
+    if not isinstance(language, str) or not _LANGUAGE_RE.fullmatch(language):
+        raise ValueError("无效的语言配置。")
+    instructions = _normalize_instructions(runtime.get("instructions"))
+    binding = _normalize_binding(runtime.get("binding"))
+    context = _normalize_context(request.get("context"))
+
+    tools_cfg = runtime.get("tools")
+    if tools_cfg is not None:
+        if not isinstance(tools_cfg, dict):
+            raise ValueError("runtime.tools 必须为对象。")
+        unknown_tools = set(tools_cfg) - {"desktop", "internal"}
+        if unknown_tools:
+            raise ValueError("runtime.tools 包含未授权字段。")
+    else:
+        tools_cfg = {}
+
+    if "desktop" in tools_cfg:
+        if not isinstance(tools_cfg["desktop"], bool):
+            raise ValueError("runtime.tools.desktop 必须为布尔值。")
+        desktop_wanted = tools_cfg["desktop"]
+    elif "desktop_mcp" in runtime:
+        if not isinstance(runtime["desktop_mcp"], bool):
+            raise ValueError("runtime.desktop_mcp 必须为布尔值。")
+        desktop_wanted = runtime["desktop_mcp"]
+    elif "desktop_mcp" in options:
+        if not isinstance(options["desktop_mcp"], bool):
+            raise ValueError("options.desktop_mcp 必须为布尔值。")
+        desktop_wanted = options["desktop_mcp"]
+    elif "mcp" in runtime:
+        if not isinstance(runtime["mcp"], bool):
+            raise ValueError("runtime.mcp 必须为布尔值。")
+        desktop_wanted = runtime["mcp"]
+    else:
+        desktop_wanted = options.get("mcp") is True and mode == "agent"
+
+    raw_internal = (
+        tools_cfg.get("internal")
+        if "internal" in tools_cfg
+        else runtime.get("internal_tools", options.get("internal_tools"))
+    )
+    internal_wanted = _normalize_internal_tools(raw_internal)
+
+    raw_user = request.get("user")
+    has_attachments = isinstance(raw_user, dict) and bool(raw_user.get("attachments"))
+
+    remote_proto, remote_caps = _resolve_worker_capabilities(
+        worker_protocol, worker_capabilities
+    )
+    wire_proto = min(remote_proto, PROTOCOL_VERSION)
+    degradations: list[dict[str, str]] = []
+    effective_caps = dict(remote_caps)
+
+    strict = req_caps.get("strict") is True or options.get("strict") is True
+    for key, val in req_caps.items():
+        if key == "strict":
+            continue
+        if key not in _WORKER_CAPABILITY_KEYS:
+            degradations.append(
+                {
+                    "feature": str(key),
+                    "reason": "unknown_capability",
+                    "message": f"未识别的能力声明 {key}，未向远端透传。",
+                }
+            )
+            continue
+        if not isinstance(val, bool):
+            raise ValueError(f"能力声明 {key} 必须为布尔值。")
+        effective_caps[key] = effective_caps[key] and val
+
+    # Desktop MCP is strictly restricted to agent mode.
+    desktop_enabled = False
+    if desktop_wanted:
+        if mode != "agent":
+            degradations.append(
+                {
+                    "feature": "desktop_mcp",
+                    "reason": "non_agent_mode",
+                    "message": "桌面工具仅在开发模式可用，非开发模式已隔离。",
+                }
+            )
+        elif not effective_caps["desktop_mcp"]:
+            degradations.append(
+                {
+                    "feature": "desktop_mcp",
+                    "reason": "capability_disabled",
+                    "message": "当前能力配置未启用桌面工具服务。",
+                }
+            )
+        else:
+            desktop_enabled = True
+
+    # Internal orchestration tools are independent of desktop/browser switches and work in all modes.
+    internal_enabled: list[str] = []
+    if internal_wanted:
+        if wire_proto < 1 or not remote_caps["internal_tools"]:
+            degradations.append(
+                {
+                    "feature": "internal_tools",
+                    "reason": "legacy_worker",
+                    "message": "旧版远端工作进程不支持独立内部调度工具，已降级停用。",
+                }
+            )
+        elif mode != "agent" and not effective_caps["non_agent_mcp"]:
+            degradations.append(
+                {
+                    "feature": "non_agent_mcp",
+                    "reason": "non_agent_mcp_unsupported",
+                    "message": "当前工作进程不支持非开发模式内部工具通道，已降级停用。",
+                }
+            )
+        elif not effective_caps["internal_tools"]:
+            degradations.append(
+                {
+                    "feature": "internal_tools",
+                    "reason": "capability_disabled",
+                    "message": "当前能力配置已停用内部调度工具。",
+                }
+            )
+        else:
+            internal_enabled = list(internal_wanted)
+
+    # System instructions channel: never fall back to concatenating into user text.
+    instructions_enabled = ""
+    if instructions:
+        if wire_proto < 1 or not remote_caps["system_instructions"]:
+            degradations.append(
+                {
+                    "feature": "system_instructions",
+                    "reason": "legacy_worker",
+                    "message": "旧版远端工作进程不支持独立系统指令字段，未改写用户正文。",
+                }
+            )
+        elif not effective_caps["system_instructions"]:
+            degradations.append(
+                {
+                    "feature": "system_instructions",
+                    "reason": "capability_disabled",
+                    "message": "当前能力配置已停用独立系统指令字段，未改写用户正文。",
+                }
+            )
+        else:
+            instructions_enabled = instructions
+
+    # Structured sourced context channel: never elevate to system prompt or pollute user text.
+    context_enabled: list[dict] = []
+    if context:
+        if wire_proto < 1 or not remote_caps["context_channel"]:
+            degradations.append(
+                {
+                    "feature": "context_channel",
+                    "reason": "legacy_worker",
+                    "message": "旧版远端工作进程不支持独立资料通道，未将资料拼入用户正文。",
+                }
+            )
+        elif not effective_caps["context_channel"]:
+            degradations.append(
+                {
+                    "feature": "context_channel",
+                    "reason": "capability_disabled",
+                    "message": "当前能力配置已停用独立资料通道，未将资料拼入用户正文。",
+                }
+            )
+        else:
+            context_enabled = context
+
+    steer_enabled = False
+    if steer_wanted:
+        if not effective_caps["steer"]:
+            degradations.append(
+                {
+                    "feature": "steer",
+                    "reason": "capability_disabled",
+                    "message": "当前工作进程或能力配置不支持运行中引导。",
+                }
+            )
+        else:
+            steer_enabled = True
+
+    if resume and not effective_caps["resume"]:
+        degradations.append(
+            {
+                "feature": "resume",
+                "reason": "capability_disabled",
+                "message": "当前能力配置已停用会话恢复。",
+            }
+        )
+        resume = False
+
+    if has_attachments and not effective_caps["attachments"]:
+        degradations.append(
+            {
+                "feature": "attachments",
+                "reason": "capability_disabled",
+                "message": "当前能力配置不支持附件传输。",
+            }
+        )
+
+    return {
+        "protocol": wire_proto,
+        "remote_protocol": remote_proto,
+        "compatible": not degradations,
+        "degraded": bool(degradations),
+        "strict": strict,
+        "capabilities": effective_caps,
+        "degradations": degradations,
+        "resolved": {
+            "mode": mode,
+            "read_only": read_only,
+            "model": model,
+            "effort": effort,
+            "resume": resume,
+            "steer": steer_enabled,
+            "desktop": desktop_enabled,
+            "internal_tools": internal_enabled,
+            "role": role,
+            "turn_kind": turn_kind,
+            "language": language,
+            "instructions": instructions_enabled,
+            "binding": binding,
+            "context": context_enabled,
+        },
     }
-    if mode == "agent" and options.get("mcp") is True:
+
+
+def migrate_inflight(record: dict) -> dict:
+    """Migrate an in-flight job/options record without retroactively widening permissions."""
+    if not isinstance(record, dict):
+        raise ValueError("在途任务记录必须为对象。")
+    _check_no_secrets(record)
+    raw_proto = record.get("protocol", record.get("version"))
+    if raw_proto is None:
+        mode = record.get("mode", "edit")
+        if mode not in ("ask", "edit", "agent"):
+            raise ValueError("在途任务的会话模式无效。")
+        model = record.get("model") or ""
+        effort = record.get("effort") or ""
+        if model and not _MODEL.fullmatch(model):
+            raise ValueError("在途任务的 Claude 模型无效。")
+        if effort and effort not in _EFFORTS:
+            raise ValueError("在途任务的思考强度无效。")
+        desktop = mode == "agent" and record.get("mcp") is True
+        return {
+            "protocol": 0,
+            "migrated": True,
+            "mode": mode,
+            "sid": _id(record["sid"]) if "sid" in record else "",
+            "resume": bool(record.get("resume")),
+            "model": model,
+            "effort": effort,
+            "steer": record.get("steer") is True,
+            "desktop": desktop,
+            "internal_tools": [],
+        }
+    if isinstance(raw_proto, bool) or raw_proto not in (0, PROTOCOL_VERSION):
+        raise ValueError("不支持的在途任务协议版本。")
+    mode = record.get("mode", "edit")
+    if mode not in ("ask", "edit", "agent"):
+        raise ValueError("在途任务的会话模式无效。")
+    tools = record.get("tools") if isinstance(record.get("tools"), dict) else {}
+    desktop = mode == "agent" and (
+        tools.get("desktop") is True
+        or ("desktop" not in tools and record.get("mcp") is True)
+    )
+    internal = (
+        _normalize_internal_tools(tools.get("internal")) if raw_proto >= 1 else []
+    )
+    return {
+        "protocol": raw_proto,
+        "migrated": False,
+        "mode": mode,
+        "sid": _id(record["sid"]) if "sid" in record else "",
+        "resume": bool(record.get("resume")),
+        "model": record.get("model") or "",
+        "effort": record.get("effort") or "",
+        "steer": record.get("steer") is True,
+        "desktop": desktop,
+        "internal_tools": internal,
+    }
+
+
+def _extract_versioned_request(message: dict, options: dict) -> dict | None:
+    if isinstance(options, dict) and "request" in options:
+        req = options["request"]
+        if not isinstance(req, dict):
+            raise ValueError("options.request 必须为执行请求对象。")
+        return req
+    if isinstance(message, dict) and "version" in message:
+        return message
+    if isinstance(options, dict) and "version" in options:
+        return options
+    return None
+
+
+def _split_context(request: dict, options: dict) -> tuple[dict, list[dict]]:
+    """Leave sourced data to get_context when the worker can ask for it.
+
+    A turn that Liny continues by itself has no user text. Its reason is sent as
+    a labelled block, because the CLI needs a message to start from.
+    """
+    items = request.get("context")
+    user = request.get("user")
+    if not isinstance(items, list) or not isinstance(user, dict):
+        return request, []
+    started = []
+    if not user.get("text") and not user.get("attachments"):
+        started = [
+            item for item in items
+            if isinstance(item, dict) and item.get("source") == "system_continuation"
+        ]
+    if "get_context" in (options.get("internal_tools") or ()):
+        items = []
+    else:
+        items = [item for item in items if item not in started]
+    return {**request, "context": items}, started
+
+
+def _build_payload(
+    sid: str,
+    message: dict,
+    options: dict,
+    *,
+    base: Path | None = None,
+    worker_protocol: int | None = None,
+    worker_capabilities: dict[str, bool] | None = None,
+) -> tuple[bytes, dict]:
+    if not isinstance(options, dict):
+        raise ValueError("无效的传输选项。")
+    _check_no_secrets(options)
+    request = _extract_versioned_request(message, options)
+    if request is None:
+        # Legacy protocol 0 path: keep exact wire format for existing callers and tests.
+        mode = options.get("mode", "edit")
+        model = options.get("model") or ""
+        effort = options.get("effort") or ""
+        if mode not in ("ask", "edit", "agent"):
+            raise ValueError("无效的会话模式。")
+        if model and not _MODEL.fullmatch(model):
+            raise ValueError("无效的 Claude 模型。")
+        if effort and effort not in _EFFORTS:
+            raise ValueError("无效的思考强度。")
+        content = message.get("message") if isinstance(message, dict) else None
+        if (
+            not isinstance(content, dict)
+            or message.get("type") != "user"
+            or content.get("role") != "user"
+            or not content.get("content")
+        ):
+            raise ValueError("没有可发送的消息。")
+        cfg: dict = {
+            "mode": mode,
+            "sid": _id(sid),
+            "resume": bool(options.get("resume")),
+            "model": model,
+            "effort": effort,
+        }
+        if mode == "agent" and options.get("mcp") is True:
+            cfg["mcp"] = True
+        if options.get("steer") is True:
+            cfg["steer"] = True
+        wire = b"".join(
+            (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+                "utf-8"
+            )
+            for row in (cfg, message)
+        )
+        return wire, {
+            "protocol": 0,
+            "remote_protocol": 0,
+            "compatible": True,
+            "degraded": False,
+            "capabilities": dict(_LEGACY_WORKER_CAPABILITIES),
+            "degradations": [],
+        }
+
+    eff_worker_proto = options.get("worker_protocol", worker_protocol)
+    eff_worker_caps = options.get("worker_capabilities", worker_capabilities)
+    slim, started = _split_context(request, options)
+    negotiation = negotiate_request(
+        slim,
+        options=options,
+        worker_protocol=eff_worker_proto,
+        worker_capabilities=eff_worker_caps,
+    )
+    if (
+        "get_context" in (options.get("internal_tools") or ())
+        and "get_context" not in negotiation["resolved"]["internal_tools"]
+    ):
+        # The tool was declined, so the data has to travel with the request.
+        slim, started = _split_context(request, {**options, "internal_tools": []})
+        negotiation = negotiate_request(
+            slim,
+            options=options,
+            worker_protocol=eff_worker_proto,
+            worker_capabilities=eff_worker_caps,
+        )
+    if negotiation["strict"] and negotiation["degraded"]:
+        reasons = "；".join(item["message"] for item in negotiation["degradations"])
+        raise RuntimeError(f"远端能力不足：{reasons}")
+
+    res = negotiation["resolved"]
+    user_dict = request.get("user")
+    if not negotiation["capabilities"].get("attachments", True) and isinstance(
+        user_dict, dict
+    ) and user_dict.get("attachments"):
+        raise RuntimeError("远端能力不足：当前能力配置不支持附件传输。")
+    fallback = None if request is message else message
+    if started:
+        parts = [
+            {
+                "type": "text",
+                "text": f"[参考资料 source={item['source']} kind={item['kind']}]\n"
+                + (item["data"] if isinstance(item["data"], str)
+                   else json.dumps(item["data"], ensure_ascii=False)),
+            }
+            for item in _normalize_context(started)
+        ]
+    else:
+        parts = _build_user_content(user_dict, fallback_frame=fallback, base=base)
+    user_frame = {"type": "user", "message": {"role": "user", "content": parts}}
+
+    cfg = {
+        "mode": res["mode"],
+        "sid": _id(sid),
+        "resume": res["resume"],
+        "model": res["model"],
+        "effort": res["effort"],
+    }
+    if res["desktop"]:
         cfg["mcp"] = True
-    if options.get("steer") is True:
+    if res["steer"]:
         cfg["steer"] = True
-    return b"".join(
+
+    if negotiation["protocol"] >= 1:
+        cfg["protocol"] = PROTOCOL_VERSION
+        if res["desktop"] or res["internal_tools"]:
+            cfg["tools"] = {
+                "desktop": res["desktop"],
+                "internal": res["internal_tools"],
+            }
+        rt_wire: dict = {}
+        if res["read_only"]:
+            rt_wire["read_only"] = True
+        if res["role"]:
+            rt_wire["role"] = res["role"]
+        if res["turn_kind"]:
+            rt_wire["turn_kind"] = res["turn_kind"]
+        if res["language"]:
+            rt_wire["language"] = res["language"]
+        if res["instructions"]:
+            rt_wire["instructions"] = res["instructions"]
+        if res["binding"]:
+            rt_wire["binding"] = res["binding"]
+        if rt_wire:
+            cfg["runtime"] = rt_wire
+        if res["context"]:
+            cfg["context"] = res["context"]
+        cfg["capabilities"] = {
+            k: negotiation["capabilities"][k] for k in _WORKER_CAPABILITY_KEYS
+        }
+
+    wire = b"".join(
         (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
             "utf-8"
         )
-        for row in (cfg, message)
+        for row in (cfg, user_frame)
     )
+    return wire, negotiation
+
+
+def _payload(
+    sid: str,
+    message: dict,
+    options: dict,
+    *,
+    base: Path | None = None,
+    worker_protocol: int | None = None,
+    worker_capabilities: dict[str, bool] | None = None,
+) -> bytes:
+    wire, _ = _build_payload(
+        sid,
+        message,
+        options,
+        base=base,
+        worker_protocol=worker_protocol,
+        worker_capabilities=worker_capabilities,
+    )
+    return wire
+
+
+def _steer_frame(mid: str, message: dict, *, base: Path | None = None) -> dict:
+    """Build a strictly whitelisted stream-json user frame for live steering."""
+    ident = str(uuid.UUID(hex=_id(mid)))
+    if not isinstance(message, dict):
+        raise ValueError("无效的引导消息。")
+    _check_no_secrets(message)
+
+    if "version" in message:
+        version = message.get("version")
+        if isinstance(version, bool) or version != PROTOCOL_VERSION:
+            raise ValueError("不支持的引导请求版本。")
+        unknown = set(message) - _REQUEST_KEYS
+        if unknown:
+            raise ValueError("引导请求包含未授权的顶层字段。")
+        runtime = message.get("runtime")
+        if runtime is not None:
+            if not isinstance(runtime, dict):
+                raise ValueError("引导请求的 runtime 字段无效。")
+            if _normalize_instructions(runtime.get("instructions")):
+                raise ValueError("运行中追加消息不支持修改系统指令。")
+        if message.get("context"):
+            raise ValueError("运行中追加消息不支持附带上下文资料。")
+        parts = _build_user_content(message.get("user"), base=base)
+    elif "user" in message and "message" not in message:
+        unknown = set(message) - {"user"}
+        if unknown:
+            raise ValueError("引导消息包含未授权字段。")
+        parts = _build_user_content(message["user"], base=base)
+    elif "text" in message and "message" not in message and "type" not in message:
+        parts = _build_user_content(message, base=base)
+    else:
+        body = message.get("message")
+        if (
+            message.get("type") != "user"
+            or not isinstance(body, dict)
+            or body.get("role") != "user"
+        ):
+            raise ValueError("没有可发送的引导消息。")
+        raw_content = body.get("content")
+        if isinstance(raw_content, str):
+            if not raw_content or "\x00" in raw_content:
+                raise ValueError("没有可发送的引导消息。")
+            parts = [{"type": "text", "text": raw_content}]
+        elif isinstance(raw_content, list) and raw_content:
+            parts = []
+            for block in raw_content:
+                if not isinstance(block, dict):
+                    raise ValueError("引导消息内容块无效。")
+                kind = block.get("type")
+                if kind == "text":
+                    text = block.get("text")
+                    if not isinstance(text, str) or "\x00" in text:
+                        raise ValueError("引导消息文本无效。")
+                    parts.append({"type": "text", "text": text})
+                elif kind == "image":
+                    parts.append(_validate_image_block(block))
+                else:
+                    raise ValueError("引导消息包含不支持的内容块类型。")
+        else:
+            raise ValueError("没有可发送的引导消息。")
+
+    return {
+        "type": "user",
+        "message": {"role": "user", "content": parts},
+        "uuid": ident,
+        "priority": "next",
+    }
 
 
 def _project_key(base: Path, sid: str) -> str:
@@ -352,6 +1353,7 @@ class ClaudeTransport:
 
     Offline = Offline
     _id = staticmethod(_id)
+    internal_bridge = True  # worker.pl can reach Liny's scheduling tools in every mode.
 
     def __init__(self, target: str | None):
         if target is not None:
@@ -372,6 +1374,9 @@ class ClaudeTransport:
         self._receive_lock = threading.Lock()
         self._receives: dict[str, _Receive] = {}
         self._receiving: dict[tuple[str, Path], _Receive] = {}
+        self._worker_protocol: int | None = None
+        self._worker_capabilities: dict[str, bool] | None = None
+        self._last_negotiation: dict | None = None
 
     @property
     def target(self) -> str | None:
@@ -380,6 +1385,45 @@ class ClaudeTransport:
     @property
     def local(self) -> bool:
         return self.target == ""
+
+    @property
+    def worker_protocol(self) -> int:
+        return PROTOCOL_VERSION if self._worker_protocol is None else self._worker_protocol
+
+    @property
+    def worker_capabilities(self) -> dict[str, bool]:
+        if self._worker_capabilities is not None:
+            return dict(self._worker_capabilities)
+        return dict(
+            _CURRENT_WORKER_CAPABILITIES
+            if self.worker_protocol >= 1
+            else _LEGACY_WORKER_CAPABILITIES
+        )
+
+    @property
+    def last_negotiation(self) -> dict | None:
+        return self._last_negotiation
+
+    def negotiate(
+        self,
+        request: dict,
+        *,
+        options: dict | None = None,
+        worker_protocol: int | None = None,
+        worker_capabilities: dict[str, bool] | None = None,
+    ) -> dict:
+        return negotiate_request(
+            request,
+            options=options,
+            worker_protocol=(
+                self._worker_protocol if worker_protocol is None else worker_protocol
+            ),
+            worker_capabilities=(
+                self._worker_capabilities
+                if worker_capabilities is None
+                else worker_capabilities
+            ),
+        )
 
     def _ssh(
         self, command: str, payload: bytes = b"", timeout: float | None = None
@@ -541,7 +1585,14 @@ fi"""
             )
             if not re.fullmatch(r"[a-zA-Z0-9._-]{0,80}", version):
                 version = ""
-            plan, models = _doctor_metadata(data) if state == "ok" else ("", [])
+            plan, models, protocol, capabilities = (
+                _doctor_metadata(data)
+                if state == "ok"
+                else ("", [], 0, dict(_LEGACY_WORKER_CAPABILITIES))
+            )
+            if state == "ok":
+                self._worker_protocol = protocol
+                self._worker_capabilities = dict(capabilities)
             account = f"Claude {plan}" if plan else "Claude"
             return {
                 "online": True,
@@ -555,6 +1606,8 @@ fi"""
                 }.get(state, "unknown"),
                 "plan": plan,
                 "models": models,
+                "protocol": protocol,
+                "capabilities": capabilities,
                 "message": (
                     f"{account} 已登录。"
                     if state == "ok"
@@ -569,6 +1622,8 @@ fi"""
                 "authState": "unknown",
                 "plan": "",
                 "models": [],
+                "protocol": 0,
+                "capabilities": dict(_LEGACY_WORKER_CAPABILITIES),
                 "message": "无法读取 Claude Code 工作进程。"
                 if isinstance(exc, OSError)
                 else str(exc),
@@ -579,7 +1634,15 @@ fi"""
     ) -> str:
         """Publish one exact snapshot and start the given job at most once."""
         _id(jid)
-        payload = _payload(sid, message, options)
+        payload, negotiation = _build_payload(
+            sid,
+            message,
+            options,
+            base=Path(base),
+            worker_protocol=self._worker_protocol,
+            worker_capabilities=self._worker_capabilities,
+        )
+        self._last_negotiation = negotiation
         attempt = uuid.uuid4().hex
         key = _project_key(Path(base), sid)
         state = self._state("prepare", jid, sid, attempt, key)
@@ -607,11 +1670,13 @@ fi"""
 
     def steer(self, jid: str, mid: str, message: dict) -> bool:
         """Submit once to this worker's inbox. The CLI receipt arrives through poll."""
-        frame = dict(message, uuid=str(uuid.UUID(hex=_id(mid))), priority="next")
+        frame = _steer_frame(mid, message)
         data = (
             json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n"
         ).encode()
         state = self._state("steer", jid, mid, payload=data)
+        if state == "conflict":
+            raise ValueError("该引导消息标识已用于不同内容，未重复发送。")
         if state not in ("accepted", "inactive"):
             raise Offline("Claude 工作进程尚未确认引导消息，稍后将核对原消息。")
         return state == "accepted"

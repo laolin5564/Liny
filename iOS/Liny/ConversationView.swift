@@ -92,6 +92,7 @@ private struct ThreadView: View {
     @State private var reviewingFiles = false
     @StateObject private var fileRequests = TurnFileRequests()
     @State private var beforeSearch: ThreadReadingAnchor?
+    @State private var beforeKeyboardResize: ThreadReadingAnchor?
     @State private var refocusAfterFind = false
     @State private var revealed: String?
     @State private var submitting = false
@@ -301,6 +302,19 @@ private struct ThreadView: View {
                     if let rect = $0.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
                         keyboardTop = rect.minY
                     }
+                    if !following, !scrolling, !draggingThread, !reading.moving,
+                        beforeSearch == nil, reading.restoring == nil, restoreRequest == nil,
+                        store.currentSessionID == detail.session.id, store.revealQuestionJob == nil
+                    {
+                        beforeKeyboardResize = reading.holdPosition()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { _ in
+                    defer { beforeKeyboardResize = nil }
+                    // A drag, search result or explicit jump cancels the saved position.
+                    guard let anchor = beforeKeyboardResize, reading.restoring == anchor,
+                        !following, beforeSearch == nil, store.currentSessionID == detail.session.id else { return }
+                    restoreRequest = anchor
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
                     keyboardTop = .greatestFiniteMagnitude
@@ -321,7 +335,7 @@ private struct ThreadView: View {
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("查找正文", systemImage: "magnifyingglass") {
-                    beforeSearch = following ? nil : reading.holdForSearch()
+                    beforeSearch = following ? nil : reading.holdPosition()
                     refocusAfterFind = focused
                     focused = false
                     finding = true
@@ -518,7 +532,11 @@ private struct ThreadView: View {
                     store.currentSessionID == detail.session.id, store.revealQuestionJob == nil,
                     !detail.timeline.isEmpty else { return }
                 reading.settleKeyboard()
-                if lastPosition != .end { endRequest &+= 1 }
+                // The footer can still report the old viewport's 100% while
+                // the lazy stack is remeasuring a tall, wrapped last answer.
+                // Resolve that row again once the keyboard has actually left.
+                resolveLastTurn = true
+                endRequest &+= 1
             }
             .onChange(of: viewport.size) { old, size in
                 // Rotation and keyboard dismissal can both leave a blank lazy
@@ -589,16 +607,19 @@ private struct ThreadView: View {
                 // A proxy request made during the first layout can be lost. Let the
                 // stack mount, then verify the actual bottom after it measures new rows.
                 guard request != 0 else { return }
+                let resolving = resolveLastTurn
+                defer {
+                    if !Task.isCancelled, request == endRequest, resolving { resolveLastTurn = false }
+                }
                 await Task.yield()
-                for delay in [16, 32, 64, 128] {
+                for (step, delay) in [16, 32, 64, 128].enumerated() {
                     guard !Task.isCancelled, request == endRequest, following,
                         store.currentSessionID == detail.session.id,
                         !scrolling, !draggingThread, !reading.moving, reading.restoring == nil,
                         restoreRequest == nil
                     else { return }
-                    if resolveLastTurn, let last = detail.timeline.last {
-                        resolveLastTurn = false
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                    if resolving, let last = detail.timeline.last {
+                        proxy.scrollTo(step < 2 ? last.id : "thread-end", anchor: .bottom)
                     } else {
                         guard lastPosition != .end else { return }
                         proxy.scrollTo("thread-end", anchor: .bottom)
@@ -715,6 +736,14 @@ private struct ThreadView: View {
                 }
                 .accessibilityIdentifier("reply.options")
                 Spacer(minLength: 0)
+                if catalog.promptTemplates == true {
+                    PhonePromptButton(pid: detail.session.pid, sid: detail.session.id, focused: $focused) { text, range in
+                        draft.wrappedValue = text
+                        selection.wrappedValue = range
+                    }
+                    .disabled(composing)
+                    .layoutPriority(2)
+                }
                 if catalog.supportsOrchestration || !members.wrappedValue.isEmpty {
                     Button {
                         focused = false
@@ -892,18 +921,43 @@ private struct ThreadRows: View, Equatable {
     }
 
     var body: some View {
-        LazyVStack(alignment: .leading, spacing: 24) {
-            // SwiftUI can diff stable, compact IDs without walking large Turn
-            // payloads. Resolve the current content when the row is mounted.
-            ForEach(turns.rows) { row in
-                let turn = turns[row.index]
-                let agent = providers.first { $0.id == turn.provider }?.title ?? turn.provider
-                TurnView(
-                    turn: turn, agent: agent, sid: sid, showsStop: activeID != turn.id,
-                    snapshot: turns.snapshotID, tailRevision: row.index == turns.endIndex - 1 ? revision : nil
-                )
-                .equatable().modifier(ThreadReadingRow(id: turn.id)).id(turn.id)
+        // Keep the last answer and the end marker in the same measured layout.
+        // A lazy stack can report its estimated bottom while the last row is
+        // still below the keyboard after a resize. Older turns stay lazy.
+        VStack(alignment: .leading, spacing: 24) {
+            if turns.count > 1 {
+                LazyVStack(alignment: .leading, spacing: 24) {
+                    ForEach(turns.rows.dropLast()) { row in
+                        message(row)
+                    }
+                }
             }
+            if let last = turns.rows.last { message(last) }
+        }
+    }
+
+    private func message(_ row: TurnTimeline.Row) -> some View {
+        let turn = turns[row.index]
+        let agent = providers.first { $0.id == turn.provider }?.title ?? turn.provider
+        return TurnView(
+            turn: turn, agent: agent, sid: sid, showsStop: activeID != turn.id,
+            snapshot: turns.snapshotID, tailRevision: row.index == turns.endIndex - 1 ? revision : nil
+        )
+        .equatable().modifier(ThreadReadingRow(id: turn.id)).id(turn.id)
+    }
+}
+
+private struct TurnRevisionControl: View {
+    let turn: Turn
+    let groupID: String
+    @EnvironmentObject private var store: PhoneStore
+
+    var body: some View {
+        if let team = store.currentTeam, team.id == groupID,
+            let member = team.members.first(where: { $0.id == turn.id && $0.canRevise == true }) {
+            RevisionControl(member: member, groupID: groupID,
+                            checks: [turn.verification].compactMap { $0 } + (turn.earlierVerifications ?? []))
+                .id(turn.id)
         }
     }
 }
@@ -957,6 +1011,9 @@ private struct TurnView: View, Equatable {
                 AnswerText(text: turn.answer).equatable()
             }
             CrewFooter(turn: turn, sid: sid)
+            if let proposal = turn.teamProposal, !turn.running, !proposal.members.isEmpty {
+                ProposalControl(proposal: proposal, jid: turn.id, sid: sid).id(turn.id)
+            }
             if let goal = turn.goal { GoalCard(turn: turn, goal: goal) }
             TurnQuestions(turn: turn, sid: sid)
             if !turn.error.isEmpty {
@@ -973,6 +1030,9 @@ private struct TurnView: View, Equatable {
                 if !turn.files.isEmpty {
                     ChangedFiles(turn: turn)
                     TurnFileNotice(turn: turn)
+                    if let groupID = turn.groupID {
+                        TurnRevisionControl(turn: turn, groupID: groupID)
+                    }
                 }
             }
             HStack(spacing: 8) {

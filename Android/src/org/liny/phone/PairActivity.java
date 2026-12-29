@@ -87,7 +87,7 @@ public final class PairActivity extends PhoneActivity {
                 if (vault.clear() || !vault.pairing.isCurrent()) updated();
                 else message("未能移除本地配对记录，请检查手机可用空间后重试。", true);
             });
-            mode(state == null || state.getBoolean("changing", true));
+            mode(state != null ? state.getBoolean("changing", true) : !getIntent().getBooleanExtra("addHost", false));
         } else hint();
     }
 
@@ -103,12 +103,12 @@ public final class PairActivity extends PhoneActivity {
 
     private void mode(boolean change) {
         changing = change;
-        ((TextView) findViewById(R.id.title)).setText(change ? "更改连接地址" : "重新配对");
+        ((TextView) findViewById(R.id.title)).setText(change ? "更改连接地址" : "添加电脑");
         ((TextView) findViewById(R.id.guide)).setText(change
             ? "当前地址 " + original.origin + "\n扫描原电脑的新二维码或粘贴地址。验证成功后保留配对、草稿和待发消息。"
-            : "扫描电脑上的二维码，或粘贴完整配对链接。配对成功后将替换本机原配对、草稿和待发消息。");
+            : "扫描电脑上的二维码，或粘贴完整配对链接。添加电脑后，原电脑的配对、草稿和待发消息仍会保留。");
         ((TextView) findViewById(R.id.label)).setText(change ? "或输入新地址" : "或输入配对链接");
-        ((Button) findViewById(R.id.mode)).setText(change ? "重新配对" : "保留配对，只改地址");
+        ((Button) findViewById(R.id.mode)).setText(change ? "添加电脑" : "保留配对，只改地址");
         ((Button) findViewById(R.id.connect)).setText(change ? "验证并保存" : "连接");
         input.setText(otherDraft);
         input.setSelection(input.length());
@@ -200,14 +200,14 @@ public final class PairActivity extends PhoneActivity {
                 next = PhoneLink.connect(value, previous);
                 issue = "";
             } catch (PhoneLink.Failure e) {
-                if (e.status == 401 && previous != null) issue = "新地址未识别原配对。请核对地址，或选择「重新配对」。";
+                if (e.status == 401 && previous != null) issue = "新地址未识别原配对。请核对地址，或选择「添加电脑」。";
                 else if (e.status == 503 && previous != null) issue = e.getMessage() + " 原地址仍保留。";
                 else issue = e.getMessage();
             } catch (javax.net.ssl.SSLException e) { issue = "HTTPS 证书验证失败，请检查中继域名与证书。"; }
             catch (Exception e) {
                 issue = previous == null
                     ? "无法连接。请检查手机和电脑能否互访、配对码是否有效。若 .local 地址不可用，请在电脑改用局域网 IP。"
-                    : "无法验证原配对。请确认新地址能访问原电脑。若电脑已移除此手机，请选择「重新配对」。";
+                    : "无法验证原配对。请确认新地址能访问原电脑。若电脑已移除此手机，请选择「添加电脑」。";
             }
             final String error = issue;
             final PhoneLink result = next;

@@ -138,7 +138,7 @@ private struct WorkspacePanes: View, Equatable {
                         if let group = display.group, let project = display.project {
                             TeamStrip(group: GroupSelection(groupID: group, pid: project.id))
                         }
-                        ConversationPane()
+                        StudioSurface()
                             .environment(\.promptCovered, split.overlay)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -222,13 +222,14 @@ private struct WorkspacePanes: View, Equatable {
 }
 
 struct RootView: View {
+    @StateObject private var studio = PaneStudio()
     @EnvironmentObject private var ws: Workspace
     @State private var targeted = false
     @State private var showRename = false
     @State private var newName = ""
 
     var body: some View {
-        WorkspacePanes(ws: ws).equatable()
+        WorkspacePanes(ws: ws).equatable().environmentObject(studio)
             .overlay(alignment: .top) { if let value = ws.toast { toast(value) } }
             .overlay {
                 if targeted {
@@ -281,9 +282,11 @@ struct RootView: View {
         .sheet(isPresented: $ws.quickActionsOpen) { QuickActionsView().environmentObject(ws) }
         .sheet(isPresented: $ws.usageOpen) { UsageView().environmentObject(ws) }
         .sheet(isPresented: $ws.worktreesOpen) { WorktreesView().environmentObject(ws) }
+        .sheet(isPresented: $ws.repoWorkspacesOpen) { RepoWorkspaceView().environmentObject(ws) }
         .sheet(isPresented: $ws.discoveryOpen) { DiscoveryView(initialQuery: ws.discoveryQuery).environmentObject(ws) }
         .sheet(isPresented: $ws.boardOpen) { TaskBoard().environmentObject(ws) }
         .sheet(isPresented: $ws.shortcutsOpen) { ShortcutSheet().environmentObject(ws) }
+        .sheet(isPresented: $ws.updateOpen) { UpdateSheet().environmentObject(ws) }
         .onChange(of: ws.renameID) { _, value in
             if let value, let item = ws.conversation(value) {
                 if let team = ws.conversationTeam(value), team.primary == value {
@@ -430,6 +433,7 @@ private struct TopBar: View {
                     .foregroundStyle(Ink.hint).accessibilityHidden(true)
                 titleMenu(current)
                 Spacer(minLength: 4)
+                StudioMenu()
                 findRounds
                 tools
                 if !compact {
@@ -484,6 +488,7 @@ private struct TopBar: View {
             Text(folder.path)
             Button("快速打开文件…") { ws.quickOpen = true }
             Button("Git 工作树…") { ws.worktreesOpen = true }
+            Button("联合工作区…") { ws.repoWorkspacesOpen = true }
             Divider()
             Button("在 Cursor 中打开") { ws.openInCursor(folder.url) }
             Button("在 Finder 中显示") { ws.reveal(folder.url) }

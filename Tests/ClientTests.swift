@@ -780,6 +780,32 @@ extension ClientTests {
         expect(ws.runningCount == activeBefore + 1 && ws.runningTurn(in: sid) == last,
                "finished replay leaves the running job intact")
 
+        // Members released from an earlier round never occupy the conversation.
+        var card = try! JSONDecoder().decode(Step.self, from: Data(
+            #"{"id":"m1","kind":"subagent","body":"改动","name":"","state":"ok","detail":"完成","provider":"agy"}"#.utf8))
+        var round = last
+        round.phase = "run"
+        round.canStop = true
+        round.teamwork = "members"
+        round.blocks = [card]
+        expect(!round.canWrap, "nothing is left to wait for")
+        card.id = "m2"
+        card.state = "busy"
+        round.blocks.append(card)
+        expect(round.canWrap && !round.isDetached, "finished and running members can be separated")
+        emit(round)
+        expect(ws.isQueueing(in: sid), "an ordinary round holds the queue")
+        round.lateFrom = first.id
+        emit(round)
+        expect(round.isDetached && !round.canWrap && !ws.isQueueing(in: sid) && ws.runningTurn(in: sid) == round,
+               "a detached round stays visible without queueing new messages")
+        var message = first
+        message.phase = "run"
+        emit(message)
+        expect(ws.runningTurn(in: sid) == message && ws.isQueueing(in: sid), "the new message is the current task")
+        emit(first)
+        emit(last)
+
         // A queued follow-up turns a streaming reply into a prefix edit.
         // Alternate same-size rewrites, skipped frames and two separate writers.
         let marker = "only-in-queued-prefix"

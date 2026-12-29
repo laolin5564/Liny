@@ -261,6 +261,32 @@ class CustomAPITests(unittest.TestCase):
         self.assertNotIn("private-reasoning", self.public() + str(last))
         self.assertNotIn("DeepSeek", str(last))
 
+    def test_versioned_runtime_and_user_are_separate_over_http(self):
+        text = "  推送上线吧\n\n保留空行  "
+        req = dict(version=1, user=dict(text=text, attachments=[]),
+                   runtime=dict(instructions="只读规则", role="host"), context=[],
+                   capabilities=dict(internal_tools=False))
+        responses = {
+            "openai": {"choices":[{"message":{"content":"完成"}}]},
+            "anthropic": {"type":"message","content":[{"type":"text","text":"完成"}],"stop_reason":"end_turn"},
+            "gemini": {"candidates":[{"content":{"parts":[{"text":"完成"}]},"finishReason":"STOP"}]},
+        }
+        for protocol, response in responses.items():
+            with self.subTest(protocol=protocol):
+                self.profile.update(protocol=protocol, stream=False, tools=False)
+                self.replies.append(response)
+                self.send(text, request=req)
+                body = self.records[-1][-1]
+                self.assertNotIn("tools", body)
+                if protocol == "openai":
+                    self.assertEqual(body["messages"], [dict(role="system", content="只读规则"), dict(role="user", content=text)])
+                elif protocol == "anthropic":
+                    self.assertEqual(body["system"], "只读规则")
+                    self.assertEqual(body["messages"], [dict(role="user", content=[dict(type="text", text=text)])])
+                else:
+                    self.assertEqual(body["systemInstruction"], dict(parts=[dict(text="只读规则")]))
+                    self.assertEqual(body["contents"], [dict(role="user", parts=[dict(text=text)])])
+
     def test_keyless_text_only_service_and_manual_model_override(self):
         self.profile.update(apiKey="", stream=False, tools=False, maxTokens=37)
         self.replies.append({"choices": [{"message": {"content": "本地回复"}}]})

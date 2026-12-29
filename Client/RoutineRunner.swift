@@ -66,6 +66,9 @@ extension Workspace {
             guard isEnabled(options.agent) else {
                 return .failure(DispatchFailure("\(AgentInfo.short(options.agent)) 已停用，期间跳过定时任务。"))
             }
+            if (try? validateAccount(options)) == nil {
+                return .failure(DispatchFailure("定时任务的 Codex 账号已停用。"))
+            }
             return .success(options)
         }
     }

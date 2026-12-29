@@ -44,6 +44,7 @@ struct WorkspaceMenuItems: View {
         item("项目记忆…", "bookmark", "i") { ws.openProjectMemory() }
         item(ws.webOpen ? "关闭网页预览" : "网页预览与批注", "safari", "e") { ws.toggleWeb() }
         item("Git 工作树…", "arrow.triangle.branch", "g") { ws.showProjectTool(.trees) }
+        item("多仓库联合工作区…", "square.stack.3d.up", "g", [.command, .option]) { ws.repoWorkspacesOpen = true }
         Divider()
         Button {
             ws.tasksOpen = true

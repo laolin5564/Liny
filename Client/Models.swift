@@ -66,6 +66,7 @@ struct Options: Codable, Equatable {
     var botID: String?
     var codexAccess: CodexAccess?
     var codexFast: Bool?
+    var codexAccount: String?
     var agent: String { provider.flatMap { $0.isEmpty ? nil : $0 } ?? "claude" }
     /// Exact IDs match the choices in the composer, preferences and main menu.
     /// The separate empty choice follows the CLI's own default.
@@ -237,6 +238,8 @@ struct Project: Identifiable, Codable, Equatable {
     }
     var folded = false
     var hidden = false
+    /// Local selections, keyed by project workflow ID with the selected command's digest.
+    var automaticWorkflows: [String: String]?
 }
 
 struct Conversation: Identifiable, Codable, Equatable {
@@ -251,15 +254,27 @@ struct Conversation: Identifiable, Codable, Equatable {
     var draft = Draft()
     var imported: HistoryOrigin?
     var importedLabel: String?
+    /// Explicit branches only, keyed by the parent turn. Older libraries omit this local navigation index.
+    var branchSessionIDs: [String: [String]]?
     // Absent in MiniCode and Liny 1.9.2. Do not infer ownership from the label alone.
     var titleSource: TitleSource?
     var title: String { label.isEmpty ? "新对话" : label }
 }
 
+struct CodexProfile: Codable, Equatable, Identifiable {
+    var id = Identity.new()
+    var title: String
+    var disabled: Bool?
+    var directory: URL { Identity.root.appendingPathComponent("CodexAccounts").appendingPathComponent(id) }
+}
+
 struct Library: Codable, Equatable {
+    var codexProfiles: [CodexProfile]?
+    var defaultCodexAccount: String?
     var projects: [Project] = []
     var sessions: [Conversation] = []
     var selected: String?
+    var expandedTeamPlans: Set<String>?
     var pending: [Submission] = []
     // Retain only the IDs until the engine has removed the corresponding local journals.
     var deletedSessions: Set<String>?
@@ -300,6 +315,7 @@ struct AgentMember: Codable, Equatable {
     var provider, model, effort, assignment: String
     var codexAccess: CodexAccess?
     var codexFast: Bool?
+    var codexAccount: String?
     /// Only in a routing preview. A named but switched-off agent is still listed.
     var enabled: Bool?
     var memberID, followUpJID: String?
@@ -318,6 +334,9 @@ struct TeamProposal: Codable, Equatable {
     var task = ""
     var host = ""
     var members: [Member]
+    /// Project files the host wrote. Members claim tasks from them instead of holding fixed roles.
+    var docs: [String]?
+    var isPool: Bool { docs?.isEmpty == false }
     /// open, started or dismissed.
     var state: String
     var startedJID: String?
@@ -325,7 +344,7 @@ struct TeamProposal: Codable, Equatable {
 
     /// The same wording the engine uses when it starts the round unchanged.
     var prompt: String {
-        var parts = ["按上一轮提出的分工开始协作，成员完成后由你汇总。"]
+        var parts = [isPool ? "按上一轮整理的需求文档和任务清单拆解任务，开始开发。" : "按上一轮提出的分工开始协作，成员完成后由你汇总。"]
         if !task.isEmpty { parts.append("共同目标\n" + task) }
         if !host.isEmpty { parts.append("你自己承担的部分\n" + host) }
         return parts.joined(separator: "\n\n")
@@ -338,6 +357,8 @@ struct RoutePreview: Codable, Equatable {
     var planning = false
     var choose: Int?
     var lead: AgentMember?
+    /// The host turns the documents into a task pool and free seats claim from it.
+    var swarm: Bool?
     var isEmpty: Bool { members.isEmpty && lead == nil }
 }
 
@@ -352,6 +373,7 @@ struct RouteRequest: Encodable {
     var ticket: String
     var sid, prompt, provider, model: String
     var mode: Mode
+    var attachments: [Attachment]
     var members, agentPresets: [AgentMember]
     var modelCatalog: [String: [String]]
 }
@@ -370,6 +392,7 @@ struct Submission: Codable, Identifiable, Equatable {
     var importSource: String?
     var codexAccess: CodexAccess?
     var codexFast: Bool?
+    var codexAccount: String?
     var steerTo: String?
     var consultModel, consultEffort: String?
     var members, agentPresets: [AgentMember]?
@@ -377,13 +400,16 @@ struct Submission: Codable, Identifiable, Equatable {
     var teamFlow: TeamFlow?
     var teamInputs: [String]?
     var verificationCommand: String?
+    var revisionOf, revisionCheck: String?
     var memoryRefs: [MemoryReference]?
     var solo: Bool?
+    var swarm: Bool?
     var proposalSource: String?
     /// The sender lets the host start one suggested round without asking.
     var autoTeam: Bool?
     var goalCommand: String?
     var sessionRefs: [SessionReference]?
+    var projectWorkflows: [ProjectWorkflowInvocation]?
     var agent: String { provider.flatMap { $0.isEmpty ? nil : $0 } ?? "claude" }
     var id: String { jid }
 }
@@ -402,6 +428,10 @@ struct Step: Codable, Identifiable, Equatable {
     var updates: [Step]?
     var updatedAt: TimeInterval?
     var earlierUpdates: Int?
+    // The later turn that still collects this member, and how often its task was claimed.
+    var movedTo, lastFailure: String?
+    var attempts: Int?
+    var isUnclaimed: Bool { state == "busy" && crewStatus == "等待领取" }
     private static let macBookExec = "mcp__liny__macbook_exec"
     var isWaitingForMember: Bool { state == "busy" && (crewStatus == "等待前置任务" || crewStatus == "waiting") }
     var isCommand: Bool { name == "Bash" || name == Self.macBookExec }
@@ -501,6 +531,7 @@ struct CandidateCheck: Codable, Identifiable, Equatable {
     var id, state, command, source, host, output: String
     var started, ended: TimeInterval
     var exitCode: Int?
+    var workflowID, workflowName, requestID: String?
 }
 
 struct GoalRound: Codable, Identifiable, Equatable {
@@ -534,12 +565,18 @@ struct SessionJournal: Codable, Equatable {
     var sources: [String]
 }
 
+struct ProposalScope: Codable {
+    var writeScopes: [String]
+    var dependencies: [Int]
+}
+
 struct WorkControl: Encodable {
     var op, jid, action: String
     var requestID = Identity.new()
     var ticket = Identity.new()
     var memberID, text: String?
     var member: AgentMember?
+    var scopePlan: [ProposalScope]?
 }
 
 struct Turn: Codable, Identifiable, Equatable {
@@ -563,14 +600,17 @@ struct Turn: Codable, Identifiable, Equatable {
     var assignment: String?
     var codexAccess: CodexAccess?
     var codexFast: Bool?
+    var codexAccount: String?
     var codexApproval: CodexApproval?
     var approvalMemberJID: String?
     var teamFlow: TeamFlow?
     var teamInputs, teamMissing, teamInherited: [String]?
     var teamSnapshot: String?
     var verificationCommand: String?
+    var revisionOf, revisionCheck: String?
     var verifications: [CandidateCheck]?
     var memoryRefs: [MemoryReference]?
+    var controlNotice: String?
     var questions: [ModelQuestion]?
     var questionOnly: Bool?
     var responseJID, questionSource: String?
@@ -582,6 +622,16 @@ struct Turn: Codable, Identifiable, Equatable {
     var crewMessages: [CrewMessage]?
     var sessionRefs: [SessionReference]?
     var interrupted: Bool?
+    var swarm: Bool?
+    var lateFrom: String?
+    /// Members moved here from an earlier round. They work outside the conversation's queue.
+    var isDetached: Bool { lateFrom != nil && teamwork == "members" && !done }
+    /// The host can take what is finished while the others keep working in a later round.
+    var canWrap: Bool {
+        guard phase == "run", teamwork == "members", lateFrom == nil, goal == nil, canCancel else { return false }
+        let states = Set(blocks.lazy.filter { $0.kind == "subagent" }.map(\.state))
+        return states.contains("ok") && states.contains("busy")
+    }
     var isTeamSummary: Bool { teamFlow?.hasLead == true && (teamInputs?.count ?? 0) >= (teamFlow == .review ? 2 : 1) }
     var teamStage: String? {
         switch teamFlow {
@@ -612,6 +662,7 @@ struct Turn: Codable, Identifiable, Equatable {
         guard phase == "queued", canPromote == true, recoverable != true,
             (groupID ?? "").isEmpty, (assignment ?? "").isEmpty,
             let target, target.sid == sid, target.project == project, target.jid != jid,
+            target.codexAccount == codexAccount,
             target.acceptsSteering(from: agent, botID: botID, model: model)
         else { return nil }
         return ["op": "promote", "jid": jid, "steerTo": target.jid]
@@ -662,7 +713,7 @@ struct Turn: Codable, Identifiable, Equatable {
         if interrupted == true { return "请求中断，部分改动已保留" }
         if let goal, done || phase == "verify" { return goal.title }
         switch phase {
-        case "done" where needsReply: return "等我回答"
+        case "done" where needsReply, "run" where needsReply: return "等我回答"
         case "waiting":
             if isTeamSummary { return "等待 \(teamInputs?.count ?? 0) 位成员结束后汇总" }
             return teamFlow == .review ? "等待执行结果" : "等待上一步完成"
@@ -675,6 +726,12 @@ struct Turn: Codable, Identifiable, Equatable {
             if teamwork == "plan" { return person + " 正在分工" }
             if teamwork == "members" {
                 let busy = blocks.filter { $0.kind == "subagent" && $0.state == "busy" }
+                if isDetached { return "\(busy.count) 位成员继续执行，可照常发送新任务" }
+                let unclaimed = busy.filter { $0.isUnclaimed }.count
+                if unclaimed > 0 {
+                    let queued = busy.filter { $0.isWaitingForMember }.count
+                    return "\(busy.count - unclaimed - queued) 项进行中，\(unclaimed + queued) 项待领取"
+                }
                 let waiting = busy.filter { $0.isWaitingForMember }.count
                 if waiting > 0 {
                     let working = busy.count - waiting

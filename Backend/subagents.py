@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import posixpath
 import re
 import shutil
 import threading
 import time
 import uuid
+from pathlib import PurePosixPath
 
 import agent_merge
 import agent_routing
@@ -24,7 +26,9 @@ import crew_feed
 import crew_mail
 import frames
 import history_store
+import late_members
 import provider_registry
+import swarm
 
 END = {"done", "error", "cancelled"}
 _WRITE = re.compile(
@@ -80,6 +84,7 @@ def configure(msg):
         _presets=[_member(m) for m in presets],
         _catalog=catalog,
         _legacyConsult="consultModel" in msg and "agentPresets" not in msg,
+        **({"swarm": True} if swarm.requested(msg) else {}),
         # The user saw whom this message would invite and chose to send it to the host alone.
         **({"_solo": True} if msg.get("solo") and not members else {}),
     )
@@ -88,6 +93,8 @@ def configure(msg):
 def candidates(engine, turn):
     if "_members" not in turn or turn.get("_parent") or turn.get("_solo"):
         return [], False
+    if turn.get("swarm"):
+        return [_member(m) for m in swarm.seats(turn, engine.enabled)], True
     with engine.stateLock:
         if turn["_members"]:
             group = [crew.follow_up(engine.turns, turn, member) for member in turn["_members"]]
@@ -169,6 +176,7 @@ def cards(turn, records):
                 "busy",
             ),
             provider=r["member"]["provider"],
+            readOnly=bool(r["member"].get("readOnly", False)),
             **crew.card_fields(r["member"]),
             crewStatus="等待前置任务" if r["member"]["dependencies"] else "准备执行",
             mergeState="none", mergeDetail="", changedPaths=[],
@@ -179,6 +187,8 @@ def cards(turn, records):
 
 def settle(turn, group, planning):
     """Decide whether the host divides the work first. Returns (group, planning, choose)."""
+    if turn.get("swarm"):
+        return group, True, 0
     # A common implementation brief needs distinct work areas. A review may
     # deliberately ask several members to answer the very same question.
     if len(group) > 1:
@@ -234,6 +244,7 @@ def preview(engine, msg):
         planning=planning,
         choose=choose,
         lead=appointed,
+        **({"swarm": True} if turn.get("swarm") else {}),
     )
 
 
@@ -243,6 +254,11 @@ def start(engine, turn, group, planning, **fields):
     crew.ancestors([r["member"] for r in records])
     if planning:
         fields["_planner"] = record(_member(turn))
+        if turn.get("swarm"):
+            # Seats are not participants. The plan creates one record per task.
+            fields["_seats"] = group
+            if turn.get("_planChannel") == "structured":
+                records = []
         if choose:
             fields["_choose"] = choose
     else:
@@ -261,6 +277,8 @@ def start(engine, turn, group, planning, **fields):
 
 
 def requires_queue(engine, turn):
+    if turn.get("swarm"):
+        return True
     if turn.get("_members"):
         # Resolve explicit follow-ups before accepting the request, and persist
         # generated IDs with the queued turn instead of changing them after restart.
@@ -301,7 +319,39 @@ def _shared_history(engine, parent, member):
 
 def task_input(engine, parent, rec, planner, prerequisites, history=None):
     member = rec["member"]
-    if planner:
+    if planner and parent.get("_seats"):
+        text = swarm.plan_prompt(parent["_seats"])
+    elif planner and parent.get("_planChannel") == "structured":
+        roster = [
+            dict(
+                index=i,
+                memberID=r["member"].get("memberID"),
+                name=provider_registry.display_name(r["member"]["provider"]),
+                model=r["member"]["model"],
+                assignment=r["member"]["assignment"],
+                writeScopes=r["member"].get("writeScopes", []),
+            )
+            for i, r in enumerate(parent["_children"])
+        ]
+        select = parent.get("_choose")
+        selection = (
+            f"只给选中的 {select} 位成员分配任务，其余候选不派任务。"
+            if select
+            else "给每位固定席位成员分配任务。"
+        )
+        text = (
+            "你是主持人，现在只制定工作分工，不要开始实现，稍后由你汇总。"
+            "必须调用 submit_plan 工具提交结构化固定席位计划，不要只在回复正文里输出计划。\n"
+            'submit_plan 的 kind 使用 "fixed"；host 写明成员完成后由你承担的整理、整合和验收职责；'
+            "tasks 每项包含：稳定字符串 id、assignment、agent（成员 memberID，或可唯一识别的席位名）、"
+            "scopes（计划修改的项目相对路径数组）、after（前置任务 id 数组，只能指向本计划其他任务，避免循环）、"
+            "read_only（布尔值，评审类任务设为 true）。\n"
+            "不要使用回复中的 JSON 数组或「只读：」文字前缀表示分工；也不要重复提交已生效的计划。"
+            f"{selection}已经给出的分工、依赖和范围保持原样。"
+            "成员在各自的独立副本里工作，没有前置任务的成员同时启动。"
+            "成员名单为 " + json.dumps(roster, ensure_ascii=False)
+        )
+    elif planner:
         roster = [
             dict(
                 index=i,
@@ -354,13 +404,17 @@ def task_input(engine, parent, rec, planner, prerequisites, history=None):
             "\n你的成员 ID 为 " + member["memberID"]
             + "\n你的分工\n" + (member["assignment"] or "独立处理下方用户请求中交给你的部分。")
         )
+        text += swarm.handover(rec)
         if member["writeScopes"]:
             text += "\n计划修改的相对路径\n" + "、".join(member["writeScopes"])
         if warning:
             text += "\n" + warning
         if peers:
             text += "\n其他成员的 ID 与分工，留给他们处理\n" + "\n".join(peers)
-        text += (
+        if parent.get("_orchestrationVersion"):
+            text += "\n有必要时用 send_message 向同组成员提供资料，不再转派。"
+        else:
+            text += (
             "\n如需与本轮其他成员沟通，单独输出一行并换行，不加代码围栏，格式为 "
             'LINY_MESSAGE {"to":"接收方成员ID","text":"协作消息"}。'
             "只能给本轮已有成员传递资料，不可发起新任务。不要等待回信。"
@@ -378,7 +432,11 @@ def task_input(engine, parent, rec, planner, prerequisites, history=None):
 def _mode(parent, member):
     if parent["mode"] == "ask" or (member.get("provider") and provider_registry.get(member["provider"]).modes == ("ask",)):
         return "ask"
-    text = member["assignment"] or parent["prompt"]
+    if member.get("readOnly") is True:
+        return "ask"
+    if member.get("readOnly") is False:
+        return parent["mode"]
+    text = member["assignment"] or parent.get("_sourcePrompt") or parent["prompt"]
     if member["assignment"].lstrip(" 【[（(").startswith("只读"):
         return "ask"
     if _ASK.search(text) and not _WRITE.search(text):
@@ -447,12 +505,14 @@ def _checkpoint(engine, parent, rec):
 
 def _assemble(engine, parent, stage, records, children):
     """Build the host or a dependent worker's own copy, never the user's project."""
-    original = engine.stage(parent) / "original"
+    original = late_members.origin(engine, parent)
+    # Late results join the newest project. Every other copy starts from the shared snapshot.
+    onto = engine.stage(parent) / "original" if parent.get("lateFrom") and stage == engine.stage(parent) else None
     editing = {
         c["jid"]: c for c in children if c["phase"] == "done" and c.get("files")
     }
     if not editing:
-        agent_merge.copy_original(original, stage / "base")
+        agent_merge.copy_original(onto or original, stage / "base")
         return {}
     # A previously completed descendant may still have a valid diff. Keep
     # unavailable ancestors as unsatisfied dependencies to avoid orphan edits.
@@ -467,6 +527,7 @@ def _assemble(engine, parent, stage, records, children):
         original=original,
         baselines={key: editing[key].get("_crewBase") for key in needs},
         dependencies=needs,
+        onto=onto,
     )
     return dict(zip(needs, reports, strict=True))
 
@@ -486,12 +547,16 @@ def _open_child(engine, parent, rec, planner, factory, prerequisites, history=No
         project=parent["project"],
         auto=False,
         mode="ask" if planner else _mode(parent, member),
-        prompt=parent["prompt"],
-        attachments=parent["attachments"],
+        prompt=parent.get("_sourcePrompt", parent["prompt"]),
+        attachments=parent.get("_sourceAttachments", parent["attachments"]),
         memoryRefs=parent.get("memoryRefs", []),
         instruction=task_input(engine, parent, rec, planner, prerequisites, history),
     )
     child = factory(msg, engine.root)
+    if not parent.get("_orchestrationVersion"):
+        child.pop("_orchestrationVersion", None)
+        child.pop("_planChannel", None)
+        child["_legacyProtocol"] = True
     engine.bind_sources(child, parent)
     child.update(
         _parent=parent["jid"],
@@ -678,13 +743,15 @@ def _work(engine, parent, rec, planner, factory, outcomes, prerequisites, histor
             )
     finally:
         with engine.stateLock:
-            engine.child_jobs.pop(rec["jid"], None)
+            jid = (child or {}).get("jid", rec["jid"])
+            engine.child_jobs.pop(jid, None)
             # Shutdown also returns from engine.run, with the worker still
             # resumable. Never turn that return into a failed prerequisite.
             if not engine.close.is_set():
-                outcomes[rec["jid"]] = child
-            engine.interrupt[parent["jid"]].set()
-            engine.interrupt.pop(rec["jid"], None)
+                outcomes[jid] = child
+            # The member may have moved to a later round while it was working.
+            engine.interrupt[(child or {}).get("_parent", parent["jid"])].set()
+            engine.interrupt.pop(jid, None)
 
 
 def _stop(engine, jid):
@@ -754,6 +821,16 @@ def control(engine, msg):
                 raise ValueError("找不到本轮的目标成员。")
             if not crew_mail.enqueue(parent, rid, "host", target, text.strip()):
                 raise ValueError("这条消息的标识已使用。")
+        elif action == "wrap":
+            late_members.check(parent)
+            parent["_wrap"] = True
+            parent.pop("_releaseFailed", None)
+        elif action == "reassign":
+            target = crew.identifier(msg.get("memberID"))
+            rec = next((r for r in roster if r["member"]["memberID"] == target), None)
+            if not parent.get("_seats") or not rec or rec["jid"] not in engine.child_jobs:
+                raise ValueError("这项任务当前没有成员在执行，无需换人。")
+            rec["withdrawn"] = True
         else:
             raise ValueError("未知的协作操作。")
         parent.setdefault("_crewRequests", {})[rid] = payload
@@ -766,9 +843,15 @@ def control(engine, msg):
                 roster.pop()
                 parent["blocks"].pop()
                 crew.refresh_scopes(parent)
+            elif action == "wrap":
+                parent.pop("_wrap", None)
+            elif action == "reassign":
+                rec.pop("withdrawn", None)
             else:
                 parent["crewMessages"].pop()
             raise
+        if action == "reassign":
+            _stop(engine, rec["jid"])
         if crew_mail.pump(engine, parent):
             try:
                 engine.save(parent)
@@ -805,11 +888,18 @@ def _batch(engine, parent, group, planner, factory):
     due = 0.0
     while not engine.close.is_set():
         ready = []
+        if not planner and late_members.due(engine, parent, group, launched, outcomes):
+            if late_members.release(engine, parent, group, launched, outcomes, factory):
+                ids = {}
         with engine.stateLock:
             # An in-flight worker can return as the engine is winding down.
             # Leave the roster and its waiting dependents intact for restore.
             if engine.close.is_set():
                 return None
+            stopping = (engine.stage(parent) / "stop").exists()
+            resolved = False
+            if parent.get("_seats") and not planner and swarm.recycle(parent, group, launched, outcomes, stopping):
+                ids, resolved = {}, True
             if len(ids) != len(group):
                 ids = {r["member"]["memberID"]: r["jid"] for r in group}
                 cards_by_id = {
@@ -818,12 +908,14 @@ def _batch(engine, parent, group, planner, factory):
                 # Topological order lets a cancellation or failure reach every
                 # descendant in this pass, even for a reverse-ordered roster.
                 pending = [(r, deps) for r, deps in crew.order(group) if r["jid"] not in launched]
-            stopping = bool(pending) and (engine.stage(parent) / "stop").exists()
-            waiting = []
-            resolved = False
+            waiting, relaxed = [], False
             for rec, prerequisites in pending:
                 jid, member = rec["jid"], rec["member"]
                 stage = engine.runs / jid
+                if jid in engine.child_jobs:
+                    # Taken over from an earlier round. Its own thread is still collecting it.
+                    waiting.append((rec, prerequisites))
+                    continue
                 if (
                     not planner and not _started(cards_by_id[member["memberID"]])
                     and not (stage / "agent.json").exists()
@@ -835,6 +927,10 @@ def _batch(engine, parent, group, planner, factory):
                             cards_by_id[key]["state"] != "ok" or outcomes[ids[key]].get("_checkpointError")
                         )
                     ]
+                    if failed and not stopped and swarm.relax(parent, rec, failed):
+                        waiting.append((rec, prerequisites))
+                        relaxed = resolved = True
+                        continue
                     if stopped or failed:
                         why = ""
                         if not stopped:
@@ -850,12 +946,25 @@ def _batch(engine, parent, group, planner, factory):
                     if not all(ids[key] in outcomes for key in member["dependencies"]):
                         waiting.append((rec, prerequisites))
                         continue
+                    if parent.get("_seats") and rec.get("seat") is None:
+                        claimed = swarm.claim(parent, group, rec, _mode(parent, member) == "ask")
+                        if claimed is None:
+                            waiting.append((rec, prerequisites))
+                            continue
+                        resolved = True
+                        if not claimed:
+                            outcomes[jid] = _waiting_end(
+                                engine, parent, rec, "所有执行席位都已连续失败，这项任务未派发。", save_parent=False)
+                            launched.add(jid)
+                            continue
                 launched.add(jid)
                 ready.append((rec, prerequisites))
             pending = waiting
+            if relaxed:
+                ids = {}  # Rebuild the order without the edges that were dropped.
             if resolved:
                 _save_progress(engine, parent)
-            if len(outcomes) == len(group):
+            if all(r["jid"] in outcomes for r in group):
                 if not planner:
                     parent["_crewClosing"] = True
                 return [outcomes[r["jid"]] for r in group]
@@ -881,12 +990,471 @@ def _batch(engine, parent, group, planner, factory):
     return None
 
 
+def _plan_receipt(status, call_id, result=None, error=None):
+    return dict(status=status, call_id=call_id, result=result, error=error)
+
+
+def _plan_copy(value):
+    return json.loads(json.dumps(value, ensure_ascii=False))
+
+
+def _binding_value(binding, key, default=None):
+    if isinstance(binding, dict):
+        return binding.get(key, default)
+    return getattr(binding, key, default)
+
+
+def _fixed_scopes(raw, owner):
+    if not isinstance(raw, list):
+        raise ValueError(f"{owner} 的 scopes 必须是项目相对路径数组。")
+    result = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{owner} 的 scopes 含空路径。")
+        text = item.strip()
+        if (
+            text.startswith("/")
+            or "\\" in text
+            or "\x00" in text
+            or ".." in text.split("/")
+            or re.match(r"^[A-Za-z]:", text)
+        ):
+            raise ValueError(f"{owner} 的路径必须是项目内相对路径：{item}。")
+        path = posixpath.normpath(text)
+        if path in {"", ".", ".."} or path.startswith("../") or path.startswith("/"):
+            raise ValueError(f"{owner} 的路径超出项目范围：{item}。")
+        if path not in result:
+            result.append(path)
+    return result
+
+
+def _fixed_host(raw):
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError("计划必须写明主持人的职责（host）。")
+        return text
+    if isinstance(raw, dict):
+        text = raw.get("assignment") or raw.get("responsibility") or raw.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("计划必须写明主持人的职责（host）。")
+        _fixed_scopes(raw.get("scopes", []), "主持人")
+        return text.strip()
+    raise ValueError("计划必须写明主持人的职责（host）。")
+
+
+def _fixed_after(raw, owner):
+    if not isinstance(raw, list):
+        raise ValueError(f"{owner} 的 after 必须是任务 ID 数组。")
+    result = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{owner} 的 after 含空任务 ID。")
+        key = item.strip()
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def _fixed_seats(parent):
+    records = parent.get("_children")
+    if not isinstance(records, list) or not records:
+        raise ValueError("本轮没有可用的固定席位。")
+    seats, by_id, by_provider = [], {}, {}
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict) or not isinstance(rec.get("member"), dict):
+            raise ValueError("固定席位记录无效。")
+        member = crew.ensure_identity(dict(rec["member"]), rec.get("jid"))
+        member_id = member.get("memberID")
+        if not isinstance(member_id, str) or not member_id:
+            raise ValueError("固定席位缺少稳定的成员标识。")
+        if member_id in by_id:
+            raise ValueError(f"固定席位重复：{member_id}。")
+        entry = dict(index=index, jid=rec.get("jid"), memberID=member_id, member=member)
+        seats.append(entry)
+        by_id[member_id] = entry
+        provider = member.get("provider")
+        if isinstance(provider, str):
+            by_provider.setdefault(provider, []).append(entry)
+    return seats, by_id, by_provider
+
+
+def _fixed_seat(agent, by_id, by_provider, seats):
+    if isinstance(agent, bool):
+        return None
+    if isinstance(agent, int):
+        return seats[agent] if 0 <= agent < len(seats) else None
+    if not isinstance(agent, str) or not agent.strip():
+        return None
+    key = agent.strip()
+    if key in by_id:
+        return by_id[key]
+    matches = by_provider.get(key, [])
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"席位名称不唯一：{key}，请使用成员 ID。")
+    return None
+
+
+def _fixed_overlaps(a, b):
+    for x in a:
+        px = PurePosixPath(x)
+        for y in b:
+            py = PurePosixPath(y)
+            if px == py or px.is_relative_to(py) or py.is_relative_to(px):
+                return True
+    return False
+
+
+def _fixed_depends(by_id, start, target):
+    stack, seen = list(by_id[start]["after"]), set()
+    while stack:
+        current = stack.pop()
+        if current == target:
+            return True
+        if current in seen:
+            continue
+        seen.add(current)
+        stack.extend(by_id[current]["after"])
+    return False
+
+
+def _fixed_plan(parent, args):
+    if not isinstance(args, dict):
+        raise ValueError("submit_plan 参数必须是对象。")
+    if args.get("kind") != "fixed":
+        raise ValueError("固定席位计划必须使用 kind=fixed。")
+    host = _fixed_host(args.get("host"))
+    raw_tasks = args.get("tasks")
+    if not isinstance(raw_tasks, list) or not raw_tasks:
+        raise ValueError("固定席位计划必须包含至少一个任务。")
+    seats, by_id_seat, by_provider = _fixed_seats(parent)
+    tasks, by_id, used = [], {}, {}
+    for position, raw in enumerate(raw_tasks):
+        if not isinstance(raw, dict):
+            raise ValueError(f"第 {position + 1} 个任务必须是对象。")
+        for field_name in ("id", "assignment", "agent", "scopes", "after", "read_only"):
+            if field_name not in raw:
+                raise ValueError(f"第 {position + 1} 个任务缺少字段 {field_name}。")
+        task_id = raw.get("id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("每个任务都必须提供非空字符串 id。")
+        task_id = task_id.strip()
+        if task_id in by_id:
+            raise ValueError(f"任务 ID 重复：{task_id}。")
+        assignment = raw.get("assignment")
+        if not isinstance(assignment, str) or not assignment.strip():
+            raise ValueError(f"任务 {task_id} 的 assignment 不能为空。")
+        agent = raw.get("agent")
+        seat = _fixed_seat(agent, by_id_seat, by_provider, seats)
+        if seat is None:
+            raise ValueError(f"未知席位：{agent}。")
+        if seat["memberID"] in used:
+            raise ValueError(f"席位重复分配：{seat['memberID']}。")
+        scopes = _fixed_scopes(raw["scopes"], f"任务 {task_id}")
+        after = _fixed_after(raw["after"], f"任务 {task_id}")
+        read_only = raw["read_only"]
+        if not isinstance(read_only, bool):
+            raise ValueError(f"任务 {task_id} 的 read_only 必须是布尔值。")
+        task = dict(
+            id=task_id,
+            assignment=assignment,
+            agent=seat["memberID"],
+            scopes=scopes,
+            after=after,
+            read_only=read_only,
+        )
+        tasks.append(task)
+        by_id[task_id] = task
+        used[seat["memberID"]] = task_id
+    for task in tasks:
+        for dep in task["after"]:
+            if dep == task["id"]:
+                raise ValueError(f"任务 {task['id']} 不能依赖自身。")
+            if dep not in by_id:
+                raise ValueError(f"任务 {task['id']} 依赖未知任务：{dep}。")
+    visiting, visited = {}, set()
+
+    def visit(task_id):
+        if task_id in visited:
+            return
+        if visiting.get(task_id):
+            raise ValueError(f"任务依赖存在循环：{task_id}。")
+        visiting[task_id] = True
+        for dep in by_id[task_id]["after"]:
+            visit(dep)
+        visiting[task_id] = False
+        visited.add(task_id)
+
+    for task in tasks:
+        visit(task["id"])
+    choose = parent.get("_choose") or 0
+    if choose:
+        if len(tasks) != choose:
+            raise ValueError(f"计划需选择 {choose} 位成员，实际给出了 {len(tasks)} 个任务。")
+    else:
+        missing = [
+            seat["memberID"]
+            for seat in seats
+            if seat["memberID"] not in used and not seat["member"].get("assignment")
+        ]
+        if missing:
+            raise ValueError("固定席位计划未分配这些席位：" + "、".join(missing) + "。")
+    writable = [task for task in tasks if not task["read_only"] and task["scopes"]]
+    for position, task in enumerate(writable):
+        for other in writable[position + 1 :]:
+            if not _fixed_overlaps(task["scopes"], other["scopes"]):
+                continue
+            if _fixed_depends(by_id, task["id"], other["id"]) or _fixed_depends(
+                by_id, other["id"], task["id"]
+            ):
+                continue
+            raise ValueError(
+                f"写入范围重叠且没有先后依赖：{task['id']} 与 {other['id']}。"
+            )
+    return dict(kind="fixed", host=host, tasks=tasks)
+
+
+def _fixed_result(plan):
+    return dict(
+        kind="fixed",
+        host=plan["host"],
+        count=len(plan["tasks"]),
+        tasks=[
+            dict(
+                id=task["id"],
+                agent=task["agent"],
+                assignment=task["assignment"],
+                scopes=list(task["scopes"]),
+                after=list(task["after"]),
+                read_only=task["read_only"],
+            )
+            for task in plan["tasks"]
+        ],
+    )
+
+
+def _fixed_fingerprint(plan):
+    canonical = dict(
+        kind=plan["kind"],
+        host=plan["host"],
+        tasks=[
+            dict(
+                task,
+                scopes=sorted(task["scopes"]),
+                after=sorted(task["after"]),
+            )
+            for task in sorted(plan["tasks"], key=lambda task: task["id"])
+        ],
+    )
+    return json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _fixed_apply(parent, plan):
+    records = parent["_children"]
+    copies = [
+        crew.ensure_identity(dict(record["member"]), record.get("jid"))
+        for record in records
+    ]
+    index_by_member = {member["memberID"]: index for index, member in enumerate(copies)}
+    task_by_member = {task["agent"]: task for task in plan["tasks"]}
+    member_by_task = {task["id"]: task["agent"] for task in plan["tasks"]}
+    assignments, proposals = {}, {}
+    for task in plan["tasks"]:
+        index = index_by_member.get(task["agent"])
+        if index is None:
+            raise ValueError(f"未知席位：{task['agent']}。")
+        assignments[index] = task["assignment"]
+        proposals[index] = dict(
+            dependencies=[member_by_task[dep] for dep in task["after"]],
+            writeScopes=list(task["scopes"]),
+        )
+    selected = crew.planned(
+        records, assignments, proposals, parent.get("_choose") or 0
+    )
+    for record in selected:
+        task = task_by_member.get(record["member"]["memberID"])
+        if task:
+            record["member"]["readOnly"] = bool(task["read_only"])
+            record["member"]["taskID"] = task["id"]
+    if len(selected) and sum(1 for record in selected if record["member"].get("taskID")) != len(
+        plan["tasks"]
+    ):
+        raise ValueError("固定席位计划没有完整映射到成员。")
+    parent["_children"] = selected
+    parent["_hostShare"] = plan["host"]
+
+
+def _plan_parent(engine, parent, binding):
+    if engine is None:
+        engine = _binding_value(binding, "engine") or _binding_value(binding, "_engine")
+    if parent is None:
+        for key in ("turn", "parent", "_turn", "_parent"):
+            candidate = _binding_value(binding, key)
+            if isinstance(candidate, dict) and candidate.get("jid"):
+                parent = candidate
+                break
+    if parent is None and engine is not None:
+        turns = getattr(engine, "turns", None) or {}
+        for key in ("task_id", "parent_id", "session_id", "parent", "turn_id"):
+            value = _binding_value(binding, key)
+            if isinstance(value, str) and value in turns:
+                candidate = turns[value]
+                if isinstance(candidate, dict) and (
+                    "_children" in candidate or "_planner" in candidate
+                ):
+                    parent = candidate
+                    break
+        if parent is None:
+            sid = _binding_value(binding, "session_id")
+            if isinstance(sid, str):
+                matches = [
+                    row
+                    for row in turns.values()
+                    if isinstance(row, dict)
+                    and row.get("sid") == sid
+                    and ("_children" in row or "_planner" in row)
+                ]
+                if len(matches) == 1:
+                    parent = matches[0]
+    return engine, parent
+
+
+def _plan_authorised(parent, binding):
+    role = _binding_value(binding, "role")
+    if role not in {"host", "planner"}:
+        return False, "只有主持人或规划者可以提交固定席位计划。"
+    task_id = _binding_value(binding, "task_id")
+    if isinstance(task_id, str):
+        workers = {
+            record.get("jid")
+            for record in parent.get("_children", [])
+            if isinstance(record, dict)
+        }
+        if task_id in workers:
+            return False, "成员不能提交本轮固定席位计划。"
+    return True, ""
+
+
+def handle(action, args, binding=None, *, engine=None, parent=None):
+    """Structured fixed-seat ``submit_plan`` entry used by the engine control bridge.
+
+    ``args`` is ``{"kind": "fixed", "tasks": [...], "host": "..."}``.  Each task
+    carries a stable string ``id``, ``assignment``, ``agent`` (roster memberID,
+    unique provider name, or roster index), project-relative ``scopes``, task-ID
+    ``after`` dependencies and a boolean ``read_only``.  The whole plan is
+    validated before any child assignment changes; invalid plans dispatch
+    nothing.  The engine provides the identity binding
+    (project_id/session_id/task_id/attempt_id/call_id/role) and passes the
+    parent turn via ``parent`` or ``binding["turn"]``.  Repeated calls with the
+    same call_id return the original receipt; the same call_id with different
+    args is an error.  Re-submitting an accepted plan is a ``duplicate``.
+    """
+    call_id = _binding_value(binding, "call_id")
+    if action != "submit_plan":
+        return _plan_receipt(
+            "error", call_id, None, f"subagents 不支持动作：{action}。"
+        )
+    engine, parent = _plan_parent(engine, parent, binding)
+    if not isinstance(parent, dict):
+        return _plan_receipt(
+            "error", call_id, None, "缺少本轮上下文，无法提交固定席位计划。"
+        )
+    allowed, reason = _plan_authorised(parent, binding)
+    if not allowed:
+        return _plan_receipt("error", call_id, None, reason)
+    try:
+        args_key = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return _plan_receipt(
+            "error", call_id, None, "submit_plan 参数必须是可序列化的 JSON 对象。"
+        )
+    receipts = parent.get("_planReceipts")
+    if not isinstance(receipts, dict):
+        receipts = {}
+        parent["_planReceipts"] = receipts
+    cache_key = None
+    if isinstance(call_id, str) and call_id.strip():
+        cache_key = call_id
+    elif isinstance(call_id, int) and not isinstance(call_id, bool):
+        cache_key = str(call_id)
+    if cache_key is not None and cache_key in receipts:
+        cached = receipts[cache_key]
+        if cached.get("args") != args_key:
+            return _plan_receipt(
+                "error", call_id, None, "同一调用标识不能提交不同参数。"
+            )
+        prior = _plan_copy(cached["receipt"])
+        if prior["status"] == "ok":
+            prior["status"] = "duplicate"
+        return prior
+    try:
+        if not isinstance(args, dict):
+            raise ValueError("submit_plan 参数必须是对象。")
+        plan = _fixed_plan(parent, args)
+        fingerprint = _fixed_fingerprint(plan)
+        accepted = parent.get("_fixedPlan")
+        if isinstance(accepted, dict):
+            accepted_fingerprint = parent.get("_fixedPlanFingerprint") or _fixed_fingerprint(
+                accepted
+            )
+            if accepted_fingerprint == fingerprint:
+                receipt = _plan_receipt(
+                    "duplicate", call_id, _fixed_result(plan), None
+                )
+                if cache_key is not None:
+                    receipts[cache_key] = dict(args=args_key, receipt=_plan_copy(receipt))
+                return receipt
+            raise ValueError("本轮固定席位计划已提交，不能更改。")
+        _fixed_apply(parent, plan)
+        parent["_fixedPlan"] = plan
+        parent["_fixedPlanFingerprint"] = fingerprint
+        parent["_planChannel"] = "structured"
+        parent["_planSubmitted"] = True
+        parent.pop("_planError", None)
+        receipt = _plan_receipt("ok", call_id, _fixed_result(plan), None)
+        if cache_key is not None:
+            receipts[cache_key] = dict(args=args_key, receipt=_plan_copy(receipt))
+        if (
+            engine is not None
+            and callable(getattr(engine, "save", None))
+            and isinstance(getattr(engine, "turns", None), dict)
+            and parent.get("jid") in engine.turns
+        ):
+            engine.save(parent, announce=False)
+        return receipt
+    except ValueError as exc:
+        error = str(exc)
+        if isinstance(args, dict) and args.get("kind") == "fixed":
+            parent["_planChannel"] = "structured"
+            parent["_planSubmitted"] = True
+            if not parent.get("_fixedPlan"):
+                parent["_planError"] = error
+        receipt = _plan_receipt("error", call_id, None, error)
+        if cache_key is not None:
+            receipts[cache_key] = dict(args=args_key, receipt=_plan_copy(receipt))
+        return receipt
+
+
+def submit_plan(args, binding=None, *, engine=None, parent=None):
+    return handle("submit_plan", args, binding, engine=engine, parent=parent)
+
+
 def _assign(parent, answer):
     """Only fill assignments of already resolved members, never manufacture a target."""
     def invalid(reason):
         parent["_planError"] = reason
         return False
 
+    if parent.get("_seats"):
+        try:
+            records, own = swarm.parse(answer, parent["_seats"])
+        except ValueError as exc:
+            return invalid(str(exc))
+        parent.update(_children=records, _hostShare=own)
+        parent.pop("_planError", None)
+        return True
     jobs = parent["_children"]
     if not answer.strip():
         return invalid("主持人没有返回分工。")
@@ -937,6 +1505,10 @@ REVIEW_FALLBACK = "只读：独立阅读需求涉及的现有代码，列出风�
 def _fallback(parent):
     """Keep explicit roles. Only one unassigned writer takes the original request."""
     selection = ""
+    if parent.pop("_seats", None):
+        # Without tasks there is no pool. One member per provider is enough to go on.
+        parent.pop("swarm", None)
+        parent["_children"] = list({r["member"]["provider"]: r for r in reversed(parent["_children"])}.values())[::-1]
     if parent.get("_choose"):
         count = parent["_choose"]
         parent["_children"] = parent["_children"][:count]
@@ -1005,6 +1577,8 @@ def _restore_roster(parent):
     for card in parent["blocks"]:
         if card["kind"] == "subagent" and card["id"] in jobs:
             card.update(crew.card_fields(jobs[card["id"]]))
+            if "readOnly" in jobs[card["id"]]:
+                card["readOnly"] = bool(jobs[card["id"]]["readOnly"])
     crew.refresh_scopes(parent)
 
 
@@ -1012,16 +1586,48 @@ def run(engine, parent, factory):
     with engine.stateLock:
         _restore_roster(parent)
     if parent.get("_planner") and not parent.get("_planned"):
-        plans = _batch(engine, parent, [parent["_planner"]], True, factory)
-        if not plans or (engine.stage(parent) / "stop").exists():
+        structured = (
+            parent.get("_planChannel") == "structured"
+        )
+        if structured and (parent.get("_fixedPlan") or swarm.submitted(parent)):
+            plan = None
+        elif structured and parent.get("_planSubmitted"):
+            with engine.stateLock:
+                parent["_planError"] = parent.get("_planError") or "固定席位计划无效，未派发任务。"
+                parent["_planned"] = True
+                engine.update(parent, "run", _planned=True, teamwork="members")
             return False
-        plan = plans[0]
-        if plan["phase"] != "done" or not _assign(parent, _output(plan)):
-            if plan["phase"] != "done":
-                parent["_planError"] = plan.get("error") or "主持人的分工任务已中断。"
-            parent["_planError"] += "\n" + _fallback(parent)
+        else:
+            plans = _batch(engine, parent, [parent["_planner"]], True, factory)
+            if not plans or (engine.stage(parent) / "stop").exists():
+                return False
+            plan = plans[0]
+            structured = (
+                parent.get("_planChannel") == "structured"
+            )
+            if structured:
+                if not (parent.get("_fixedPlan") or swarm.submitted(parent)):
+                    if plan["phase"] != "done":
+                        parent["_planError"] = (
+                            plan.get("error") or "主持人的分工任务已中断。"
+                        )
+                    elif not parent.get("_planError"):
+                        parent["_planError"] = ("主持人没有提交有效的任务池计划。" if parent.get("_seats")
+                                                else "主持人没有提交有效的固定席位计划。")
+                    with engine.stateLock:
+                        parent["_planned"] = True
+                        engine.update(parent, "run", _planned=True, teamwork="members")
+                    return False
+            elif plan["phase"] != "done" or not _assign(parent, _output(plan)):
+                if plan["phase"] != "done":
+                    parent["_planError"] = plan.get("error") or "主持人的分工任务已中断。"
+                parent["_planError"] += "\n" + _fallback(parent)
         with engine.stateLock:
             parent["blocks"].extend(cards(parent, parent["_children"]))
+            if parent.get("_seats"):
+                for card in parent["blocks"]:
+                    if card["kind"] == "subagent" and not card["dependencies"]:
+                        card["crewStatus"] = swarm.UNCLAIMED
             crew.refresh_scopes(parent)
             engine.update(parent, "run", _planned=True, teamwork="members")
     children = _batch(engine, parent, parent["_children"], False, factory)
@@ -1032,6 +1638,8 @@ def run(engine, parent, factory):
             if card.get("mergeState") == "pending":
                 card.update(mergeState="blocked", mergeDetail="本轮已停止，未并入主持人副本。")
         return False
+    if parent.get("lateFrom"):
+        late_members.rebase(engine, parent)
     _combine(engine, parent, children)
     engine.update(
         parent,
@@ -1059,6 +1667,7 @@ def summary(turn):
             mergeDetail=b.get("mergeDetail", ""),
             changedPaths=b.get("changedPaths", []),
             scopeWarning=b.get("scopeWarning", ""),
+            **({"later": True} if b.get("movedTo") else {}),
         )
         for b in turn["blocks"]
         if b["kind"] == "subagent"
@@ -1072,6 +1681,7 @@ def summary(turn):
         "需要时检查、完善或测试，不重复委派。"
         "用户指定你担任主力，或成员的分工没有覆盖全部需求时，剩下的部分由你在当前副本里亲自完成，再汇总。\n"
     )
+    note += late_members.summary_note(turn) + swarm.summary_note(turn)
     if turn.get("_hostShare"):
         note += "分工时你为自己保留的工作\n" + turn["_hostShare"] + "\n"
     if turn.get("_planError"):
@@ -1085,7 +1695,8 @@ def summary(turn):
 def cleanup(engine, turn):
     stage = engine.stage(turn)
     shutil.rmtree(stage / "original", ignore_errors=True)
-    for rec in [*turn.get("_children", []), turn.get("_planner")]:
+    shutil.rmtree(stage / late_members.ORIGIN, ignore_errors=True)
+    for rec in [*turn.get("_children", []), *turn.get("_retired", []), turn.get("_planner")]:
         if not rec:
             continue
         child_stage = engine.runs / rec["jid"]

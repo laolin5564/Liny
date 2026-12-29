@@ -135,6 +135,9 @@ public final class PhoneLinkTest {
         }) rejects(() -> new PhoneLink.Address(value));
         check(new PhoneLink.Address("liny://[::1]:19028/").direct);
         check(new PhoneLink.Address("https://relay.example/").origin.toASCIIString().equals("https://relay.example"));
+        check(PhoneLink.promptRead("POST", "/prompts") && PhoneLink.promptRead("POST", "/prompt"));
+        check(!PhoneLink.promptRead("GET", "/prompt") && !PhoneLink.promptRead("POST", "/prompt?path=x")
+            && !PhoneLink.promptRead("POST", "/send"));
         rejects(() -> PhoneLink.connect(relay, null));
         for (String url : new String[]{pairing, relay + pairing.substring(pairing.indexOf("/#pair="))}) {
             PhoneLink link = PhoneLink.connect(decoder(url, 640, 360), null);
@@ -149,6 +152,20 @@ public final class PhoneLinkTest {
             JSONObject detail = saved.request("GET", "/session?id=" + sid, new JSONObject());
             JSONArray old = detail.getJSONArray("turns");
             check(old.length() >= 1);
+            check(state.getBoolean("promptTemplates"));
+            for (String scope : new String[]{"", sid}) {
+                JSONObject lookup = new JSONObject().put("pid", pid).put("sid", scope);
+                JSONObject item = saved.request("POST", "/prompts", lookup, new PhoneLink.Read())
+                    .getJSONArray("items").getJSONObject(0);
+                check(item.getString("command").equals("/skill:trip") && !item.has("text"));
+                String argsText = " 海边\n「博物馆」 ";
+                lookup.put("args", argsText).put("id", item.getString("id")).put("version", item.getString("version"));
+                PhoneLink.Read cancelled = new PhoneLink.Read();
+                cancelled.cancel();
+                rejects(() -> saved.request("POST", "/prompt", lookup, cancelled));
+                check(saved.request("POST", "/prompt", lookup, new PhoneLink.Read()).getString("text")
+                    .equals("旅行清单\n" + argsText));
+            }
             JSONObject target = new JSONObject().put("provider", "test-lab").put("model", "lab:8b").put("mode", "ask");
             JSONObject body = new JSONObject().put("sid", sid).put("pid", pid).put("prompt", "running")
                 .put("targets", new JSONArray().put(target)).put("requestID", UUID.randomUUID().toString().replace("-", ""));

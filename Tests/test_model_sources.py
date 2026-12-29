@@ -3,6 +3,7 @@ import contextlib
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,48 @@ class ModelSources(unittest.TestCase):
                 return turn
             return row
 
+    def test_star_notes_project_workflow_with_two_branches(self):
+        """Run the bundled example through the actual HTTP adapter and engine process."""
+        examples = BACKEND.parent / "examples"
+        shutil.copytree(examples / "star-notes", self.project, dirs_exist_ok=True)
+        original = (self.project / "navigation.js").read_bytes()
+        manifest = self.project / ".liny/workflows/navigation.json"
+        flow = {"id": manifest.stem, **json.loads(manifest.read_text(encoding="utf-8"))}
+        skill = (self.project / ".liny/skills/restore/SKILL.md").read_text(encoding="utf-8")
+        task = skill.split("\n---\n", 1)[1].strip()
+        script = """
+            import {createContestServer} from './contest.mjs';
+            const s = createContestServer();
+            s.listen(0,'127.0.0.1',()=>console.log(s.address().port));
+        """
+        with subprocess.Popen(["node", "--input-type=module", "-e", script], cwd=examples,
+                              stdout=subprocess.PIPE, text=True) as server:
+            try:
+                port = int(server.stdout.readline())
+                config = dict(self.source, baseURL=f"http://127.0.0.1:{port}/v1", apiKey="",
+                              models=["notes-a", "notes-b"], stream=True, tools=True)
+                with self.process(config):
+                    source = self.message(model="notes-a", prompt="先讨论返回列表的问题。")
+                    self.send(source)
+                    self.until("turn", source["jid"])
+                    ref = dict(kind="session", sid=self.sid, jid=source["jid"], title="列表状态")
+                    for model, expected, count in [("notes-a", "failed", "2/3"), ("notes-b", "passed", "3/3")]:
+                        job = self.message(sid=uid(), mode="edit", model=model, auto=False, sessionRefs=[ref],
+                                           prompt="技能：restore（项目目录 .liny/skills/restore）\n\n" + task,
+                                           projectWorkflows=[flow])
+                        self.send(job)
+                        result = self.until("turn", job["jid"])
+                        self.assertEqual([f["path"] for f in result["files"]], ["navigation.js"], result["blocks"])
+                        self.assertEqual(result["sessionRefs"][0]["jid"], source["jid"])
+                        self.assertEqual(result["merge"], "preview")
+                        [check] = result["verifications"]
+                        self.assertEqual(check["workflowName"], flow["name"])
+                        self.assertEqual(check["state"], expected, check["output"])
+                        self.assertIn(count, check["output"])
+                        self.assertEqual((self.project / "navigation.js").read_bytes(), original)
+            finally:
+                server.terminate()
+
     def test_managed_engine_directory_chat_reconnect_and_remove(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
         server.record = []
@@ -342,7 +385,10 @@ class ModelSources(unittest.TestCase):
         self.assertEqual([call.args[0]["apiKey"] for call in custom.call_args_list], [self.source["apiKey"]] * 2)
         self.assertEqual([call.args[2]["model"] for call in custom.call_args_list], self.source["models"])
         self.assertNotIn("tools", custom.call_args.args[2])
-        text = str(command.call_args.args[2])
+        request = command.call_args.args[3]["request"]
+        self.assertEqual(request["user"]["text"], "切回甲")
+        self.assertNotIn("首问乙", str(command.call_args.args[2]))
+        text = str(request["context"])
         self.assertNotIn("首问甲", text)
         for missing in ("首问乙", "内置回复", "首问丙", "自定义回复"):
             self.assertEqual(text.count(missing), 1, missing)

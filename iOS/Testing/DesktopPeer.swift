@@ -37,6 +37,15 @@ enum DesktopPeer {
         let desktop = try register("Desktop/Sample")
         let mobile = try register("Phone/Sample")
         let empty = try register("Empty")
+        let sample = root.appendingPathComponent("Phone/Sample/.liny")
+        let template = sample.appendingPathComponent("prompts/phone-review.md")
+        let skill = sample.appendingPathComponent("skills/phone-triage/SKILL.md")
+        for file in [template, skill] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try "---\ndescription: 检查界面\nargument-hint: 文件名\n---\n检查 $1 和 $2"
+            .write(to: template, atomically: true, encoding: .utf8)
+        try "先核对复现步骤。".write(to: skill, atomically: true, encoding: .utf8)
         ws.newConversation(desktop)
         ws.draft.text = "桌面草稿"
         let scratch = try ws.scratch()
@@ -125,10 +134,29 @@ enum DesktopPeer {
             let item = questions.first { $0["jid"] as? String == pendingQuestion.jid }
             precondition(item?["pid"] as? String == "scratch" && item?["project"] as? String == "自由对话")
         }
+        // The same phone wire carries running native questions and completed queue items.
+        var live = pendingQuestion
+        live.jid = Identity.new()
+        live.phase = "run"
+        let choice = ModelQuestion(id: Identity.new(), question: "选一种", options: ["甲", "乙"],
+                                   delivery: "live", allowFreeText: false)
+        let free = ModelQuestion(id: Identity.new(), question: "还有要求吗？", options: [], delivery: "live")
+        live.questions = [choice, free, pendingQuestion.questions!.first!]
+        ws.receive(Event(kind: "turn", turn: live))
+        let liveState = try await ws.mobile(method: "GET", path: "/state", body: [:], device: "test")
+        let liveDetail = try await ws.mobile(method: "GET", path: "/session?id=" + live.sid, body: [:], device: "test")
+        for body in [liveState, (liveDetail["turns"] as! [[String: Any]]).last!] {
+            let cards = (body["questions"] as! [[String: Any]]).filter { $0["jid"] as? String == live.jid }
+            precondition(cards.compactMap { $0["id"] as? String } == [choice.id, free.id])
+            precondition(cards.compactMap { $0["acceptsText"] as? Bool } == [false, true])
+        }
+        live.phase = "done"
+        live.questions = []
+        ws.receive(Event(kind: "turn", turn: live))
         try await verifyDirect(ws, pid: mobile)
         try await verifyRevokedDiff(ws, review: review)
         print(
-            "Mac and iPhone interop passed: pairing, project IDs, unread flags, parallel Bot dispatch, "
+            "Mac and iPhone interop passed: pairing, project IDs, prompts, skills, unread flags, parallel Bot dispatch, "
                 + "presets, custom relay, retry, hosted members, steering, queue promotion, approvals, "
                 + "deduplication, private fields, legacy replies, revocation, goal, sources, member dependencies and merge states"
         )

@@ -14,7 +14,7 @@ public final class DesktopInterop {
         String pid = state.getJSONArray("projects").getJSONObject(0).getString("id");
         JSONObject provider = state.getJSONArray("providers").getJSONObject(0);
         String model = provider.getJSONArray("models").getJSONObject(1).getString("id");
-        if (!model.equals("demo-code") || !provider.getJSONArray("modes").toString().equals("[\"ask\"]")
+        if (!state.getBoolean("promptTemplates") || !model.equals("demo-code") || !provider.getJSONArray("modes").toString().equals("[\"ask\"]")
             || state.toString().contains("synthetic-model-key") || state.toString().contains("127.0.0.1")) {
             throw new AssertionError("Desktop catalog or privacy mismatch");
         }
@@ -22,7 +22,19 @@ public final class DesktopInterop {
             .put("mode", "ask").put("auto", false).put("botID", "").put("effort", "");
         String sid = "";
         for (int round = 1; round <= 2; round++) {
-            JSONObject send = new JSONObject().put("sid", sid).put("pid", pid).put("prompt", "示例消息 " + round)
+            JSONObject lookup = new JSONObject().put("sid", sid).put("pid", pid);
+            JSONArray catalog = phone.request("POST", "/prompts", lookup).getJSONArray("items");
+            String command = round == 1 ? "/check" : "/skill:triage";
+            JSONObject selected = null;
+            for (int i = 0; i < catalog.length(); i++) {
+                JSONObject item = catalog.getJSONObject(i);
+                if (item.getString("command").equals(command)) selected = item;
+            }
+            if (selected == null || selected.has("text")) throw new AssertionError("Unexpected prompt directory");
+            lookup.put("id", selected.getString("id")).put("version", selected.getString("version"))
+                .put("args", round == 1 ? "\"示例 文件.txt\"" : "中文参数");
+            String text = phone.request("POST", "/prompt", lookup).getString("text");
+            JSONObject send = new JSONObject().put("sid", sid).put("pid", pid).put("prompt", text)
                 .put("auto", false).put("requestID", UUID.randomUUID().toString().replace("-", ""))
                 .put("targets", new JSONArray().put(target));
             String next = phone.request("POST", "/send", send).getJSONArray("sids").getString(0);

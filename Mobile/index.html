@@ -9,6 +9,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Liny">
   <meta name="referrer" content="no-referrer">
+  <meta name="liny-version" content="2.2.0">
   <title>Liny</title>
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/app.css">
@@ -51,9 +52,11 @@
       <p id="welcomeBody">正在读取电脑上的对话…</p>
       <button type="button" id="offlineDrafts" class="secondary" hidden>接着写草稿</button>
       <button type="button" id="pairRetry" class="primary" hidden>重新连接</button>
+      <button type="button" id="otherComputers" class="text-action" hidden>全部电脑</button>
       <noscript>请在浏览器中启用 JavaScript，再打开配对链接。</noscript>
     </section>
     <section id="home" hidden>
+      <button type="button" class="text-action cut" id="computers">全部电脑</button>
       <button type="button" class="text-action" id="resumeDrafts" hidden></button>
       <section id="homeDigest" aria-label="近期变化">
         <div class="digest-head">
@@ -111,7 +114,8 @@
         <button type="button" id="project"><span data-icon="folder"></span><span class="cut" id="folder"></span><span data-icon="down" id="folderArrow"></span></button>
         <button type="button" id="settings"><span class="cut" id="mode"></span><span data-icon="sliders"></span></button>
       </div>
-      <div id="extras" role="group" aria-label="目标、引用与协作" hidden>
+      <div id="extras" role="group" aria-label="任务工具" hidden>
+        <button type="button" id="promptOption" aria-haspopup="dialog" hidden>技能与模板</button>
         <button type="button" id="goalOption" aria-pressed="false">目标</button>
         <button type="button" id="refsOption" aria-pressed="false">引用会话</button>
         <button type="button" id="crewOption" aria-pressed="false">邀请协作</button>

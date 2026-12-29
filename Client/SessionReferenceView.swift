@@ -60,7 +60,7 @@ private struct ReferenceBrowserView: View {
             guard !closing, !Task.isCancelled else { return }
             guard
                 let snapshot = await SessionReferenceIndex.prepare(
-                    library: ws.library, turns: ws.turns, current: origin),
+                    library: ws.library, turns: ws.turns, current: origin, selected: chosen),
                 !closing, !Task.isCancelled, ws.sessionReferenceRevision == revision
             else { return }
             index = snapshot

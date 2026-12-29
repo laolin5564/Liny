@@ -75,6 +75,17 @@ enum InboxTests {
     static func testLanes() {
         expect(InboxLane.allCases == [.attention, .running, .unread, .history], "lane priority")
         expect(index([]).items.isEmpty, "empty index")
+        var live = turn("live", "s", phase: "run")
+        live.questions = [
+            ModelQuestion(id: "q1", question: "选择", options: ["甲", "乙"], delivery: "live", allowFreeText: false),
+            ModelQuestion(id: "q2", question: "说明", options: [], delivery: "live", allowFreeText: true),
+            ModelQuestion(id: "q3", question: "稍后", options: [], delivery: "queue"),
+        ]
+        expect(live.title == "等我回答", "live questions show while running")
+        let cards = live.inboxQuestions(pid: "p")
+        expect(cards.map(\.id) == ["q1", "q2"], "deferred questions stay out of live inbox")
+        expect(cards.map(\.acceptsText) == [false, true], "native input policy")
+        expect(cards[1].phoneValue["acceptsText"] as? Bool == true, "phone answer payload")
 
         // An unread conversation proves attention and history rules precede unread.
         let done: [(merge: String, error: String, conflicts: [String], lane: InboxLane, reason: String)] = [

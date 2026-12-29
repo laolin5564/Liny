@@ -157,6 +157,7 @@ class Stream:
         self.prefix = prefix
         self.user_input = False
         self.in_flight = set()
+        self.spoke = None
         self.started = time.monotonic()
         self.result = None
         self.failed = False
@@ -191,6 +192,13 @@ class Stream:
             self.emit(
                 dict(type="system", subtype="init", session_id=sid, model=self.model)
             )
+
+    def busy(self):
+        """Whether a command may be running, which has to settle before a redirect."""
+        if self.spoke is None:
+            return bool(self.in_flight)
+        # Grok does not report its tools. None is running while it is speaking.
+        return time.monotonic() - self.spoke > 0.3
 
     def _assistant(self, key, block):
         self.delta_key = None
@@ -437,7 +445,29 @@ class Stream:
 
     def _grok(self, event):
         kind = event.get("type")
-        if kind in {"system", "init", "session_start"} and event.get("session_id"):
+        if kind in {"text", "thought"}:
+            # A chunk names neither its session nor its message. The first one
+            # proves that the requested session exists. Only new reasoning marks
+            # where the next message starts, and it is never shown.
+            if not self.native:
+                self._init(self.expected)
+            self.user_input = True
+            self.spoke = time.monotonic()
+            text = _text(event.get("data"))
+            if kind == "thought":
+                self.delta_key = None
+            elif self.delta_key or text.strip():
+                self._delta(self.delta_key or f"msg~{len(self.texts)}", text)
+        elif kind == "end":
+            self._init(event.get("sessionId") or self.expected)
+            reason = re.sub(r"[^a-z]", "", _text(event.get("stopReason")).lower())
+            if reason == "cancelled":
+                raise PublicError(
+                    "Grok 想执行一步需要确认的操作，后台运行时无法确认，本轮已停止，未写回。"
+                )
+            if reason in {"", "endturn"}:
+                self._complete(event)
+        elif kind in {"system", "init", "session_start"} and event.get("session_id"):
             self._init(event["session_id"], event.get("model"))
         elif kind in {"assistant", "user", "message"}:
             msg = _obj(event.get("message")) or event

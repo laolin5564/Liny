@@ -20,13 +20,35 @@
       const digest = await crypto.subtle.digest("SHA-256", data);
       return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
     },
+    // Keep the original active slot compatible with older clients. Park the
+    // entire envelope (including receipts and answer IDs) under its own owner.
+    // The previous owner may differ from workOwner after a tab was suspended.
+    park(discard = false) {
+      try {
+        const tab = window.sessionStorage;
+        const key = tab.getItem("minicode.work")?.startsWith("[") ? "minicode.scopedWork" : "minicode.work";
+        const value = tab.getItem(key);
+        const owner = value?.match(/^([0-9a-f]{64}):/)?.[1];
+        if (!owner) return;
+        const archive = "minicode.computerWork." + owner;
+        if (discard && owner === workOwner) tab.removeItem(archive);
+        else tab.setItem(archive, value);
+        tab.removeItem(key);
+      } catch { /* Leave the tagged original intact on storage failure. */ }
+    },
     get(area, key, unavailable = null) {
       try {
         if (key === "cancelled") key += "." + workOwner;
         let value = window[area].getItem("minicode." + key);
         if (key === "work" && value?.startsWith("[")) value = window[area].getItem("minicode.scopedWork");
-        if (key !== "work" || !value) return value;
-        if (!workOwner || !value.startsWith(workOwner + ":")) return null;
+        if (key !== "work") return value;
+        if (!workOwner) return null;
+        if (!value?.startsWith(workOwner + ":")) {
+          if (value) this.park();
+          value = window[area].getItem("minicode.computerWork." + workOwner);
+          if (!value?.startsWith(workOwner + ":")) return null;
+          this.put(area, "work", value.slice(workOwner.length + 1));
+        }
         return value.slice(workOwner.length + 1);
       } catch { return unavailable; }
     },
@@ -40,6 +62,7 @@
         if (key === "work" && window[area].getItem("minicode.work")?.startsWith("[")) key = "scopedWork";
         if (value == null) window[area].removeItem("minicode." + key);
         else window[area].setItem("minicode." + key, value);
+        if (value && (key === "work" || key === "scopedWork")) window[area].removeItem("minicode.computerWork." + workOwner);
         return true;
       } catch { return false; }
     }
@@ -68,6 +91,24 @@
   const api = (() => {
     let token = storage.get("localStorage", "token"), memoryOnly = false;
     let generation = 0;
+    function directory() {
+      try {
+        return JSON.parse(storage.get("localStorage", "computers") || "[]")
+          .filter(row => row?.id && typeof row.token === "string" && row.token);
+      } catch { return []; }
+    }
+    function storeDirectory(rows) {
+      return storage.put("localStorage", "computers", rows.length ? JSON.stringify(rows) : null);
+    }
+    function remember() {
+      if (!storage.owner || !token || memoryOnly || storage.get("localStorage", "token") !== token) return;
+      const rows = directory();
+      if (!rows.some(row => row.token === token)) {
+        const number = rows.reduce((last, row) => Math.max(last, row.number || 0), 0) + 1;
+        storeDirectory([...rows, { id: requestID(), number, token, alias: "" }]);
+      }
+    }
+    remember();
     // iOS can reuse the current Safari tab for a second scanned QR code.
     window.addEventListener("hashchange", () => {
       const next = readPairingCode();
@@ -83,7 +124,7 @@
       generation++;
       token = value;
       memoryOnly = false;
-      storage.put("sessionStorage", "work", null);
+      storage.park(!value);
       unpaired();
       if (token) needsScan = false;
     }
@@ -99,11 +140,18 @@
       const previous = token;
       generation++;
       token = value;
-      storage.put("sessionStorage", "work", null);
+      if (storage.owner) {
+        storage.park(!value);
+        if (!value) {
+          storeDirectory(directory().filter(row => row.token !== previous));
+          if (workOwner) storage.put("sessionStorage", "computerWork." + workOwner, null);
+        }
+      } else storage.put("sessionStorage", "work", null);
       // Another tab may have paired before this tab sees its storage event.
       // The old desktop can retire only its own saved credential.
       if (value == null && storage.owner && storage.get("localStorage", "token") !== previous) return true;
       memoryOnly = !storage.put("localStorage", "token", value);
+      remember();
       return !memoryOnly;
     }
     async function request(path, body, signal) {
@@ -157,6 +205,48 @@
     }
     return {
       connected: () => !!token,
+      pairingChanged: () => storage.owner && !memoryOnly && storage.get("localStorage", "token", token) !== token,
+      computers() {
+        if (!storage.owner) return JSON.parse(window.LinyPhone?.computers?.() || "[]");
+        return directory().map(row => ({ id: row.id, number: row.number, alias: row.alias, active: row.token === token }));
+      },
+      renameComputer(id, alias) {
+        if (!storage.owner) return window.LinyPhone.renameComputer(id, alias);
+        const rows = directory(), row = rows.find(r => r.id === id);
+        if (!row) return false;
+        row.alias = alias;
+        return storeDirectory(rows);
+      },
+      async computerState(id, signal) {
+        const headers = { Accept: "application/json" };
+        if (storage.owner) {
+          const row = directory().find(r => r.id === id);
+          if (!row) throw new RequestError("电脑已移除。");
+          headers.Authorization = "Bearer " + row.token;
+        }
+        // A read-only catalog request must never revoke or mutate another
+        // computer's active connection, or implicitly mark a thread read.
+        const response = await window.miniRequest(storage.owner ? "/state" : "/computer/" + id,
+          { method: "GET", headers, signal, credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer" });
+        if (!response.ok) throw new RequestError("暂时无法连接。");
+        const data = await response.json();
+        if (!Array.isArray(data?.sessions)) throw new RequestError("缺少任务列表。");
+        return data;
+      },
+      selectComputer(id, sid) {
+        if (!storage.owner) {
+          window.androidFlushDraft?.();
+          return window.LinyPhone.selectComputer(id, sid);
+        }
+        const row = directory().find(r => r.id === id);
+        if (!row) return false;
+        replace(row.token);
+        unpaired();
+        needsScan = false;
+        route = sid;
+        wake();
+        return true;
+      },
       resume() {
         // BFCache may restore this entire document before storage events.
         // Retire the old outbox before any state read can release it.
@@ -172,6 +262,7 @@
           route = "";
           history.replaceState(null, "", "/");
         }
+        if (route && !history.state) history.replaceState({ sid: route, owner, fromHome: true }, "", "/");
         loadWork();
       },
       async pair() {
@@ -188,6 +279,8 @@
       diff: (id, path, signal, metadata = false) => request("/diff?id=" + encodeURIComponent(id) +
         "&path=" + encodeURIComponent(path) + (metadata ? "&meta=1" : ""), undefined, signal),
       sources: (id, signal) => request("/sources?id=" + encodeURIComponent(id), undefined, signal),
+      prompts: (body, signal) => request("/prompts", body, signal),
+      prompt: (body, signal) => request("/prompt", body, signal),
       // An older Mac would ignore unknown fields, so new options have their own route.
       send: body => request(imageRequest(body) ? "/send-images" : body.steerTo ? "/compose"
         : ["goalCommand", "sessionRefs", "collaborators"].some(key => key in body) ? "/work" : "/send", body),
@@ -332,6 +425,7 @@
   let serial = 0, timer, syncing = false, repeat = false, failures = 0;
   let toastTimer, sheetVersion = 0, sheetRefresh = null, sheetReturn = null;
   let sheetCommit = null, sheetFocus = null, pollRequest = null, diffRequest = null;
+  let promptRevision = 0, cancelPromptRead = null;
   const controller = () => typeof AbortController !== "undefined" ? new AbortController() : null;
   const operations = new Map(), stepRequests = new Map(), sending = new Set();
   const drafts = new Map(), options = new Map(), queue = new Map(), teams = new Map();
@@ -733,12 +827,14 @@
     }
   }
   function restorePrompt() {
+    promptRevision++;
     const input = $("prompt");
     input.value = drafts.get(route) || "";
     const selection = promptPositions.get(route);
     if (input.value && selection) input.setSelectionRange?.(...selection);
   }
   function capturePrompt() {
+    promptRevision++;
     pendingShortcut = null;
     const input = $("prompt");
     const hadText = !route && !!drafts.get("")?.trim();
@@ -883,6 +979,8 @@
     const result = { provider: t.provider, model: t.model || "", mode: t.mode || "agent", effort: t.effort || "", botID: t.botID || "" };
     if (t.botID && typeof t.auto === "boolean") result.auto = t.auto;
     // Explicit Standard overrides a host whose Codex default is priority.
+    if (t.provider === "codex" && !t.botID && !t.followUpJID && (t.codexAccount || provider(t.provider)?.accounts))
+      result.codexAccount = t.codexAccount || provider(t.provider).defaultAccount || "default";
     if (speedControl(t)) result.codexFast = t.codexFast === true && selectedModel(t)?.supportsFast !== false;
     return result;
   }
@@ -936,7 +1034,7 @@
     const inferred = !previous || previous.inferred === true;
     const requested = inferred ? (pid === "scratch" ? "ask" : "agent") : previous.requestedMode || previous.mode;
     const mode = supportedMode(id, requested);
-    const next = { ...target({ provider: id, model: saved?.model, effort: saved?.effort, codexFast: saved?.codexFast, mode }), inferred };
+    const next = { ...target({ provider: id, model: saved?.model, effort: saved?.effort, codexFast: saved?.codexFast, codexAccount: saved?.codexAccount, mode }), inferred };
     // A capability fallback is temporary. An explicit selection supersedes it.
     if (!inferred && mode !== requested) next.requestedMode = requested;
     return next;
@@ -946,7 +1044,7 @@
     const saved = prefs.savedModels || {};
     for (const t of prefs.targets) {
       if (!t.botID) {
-        saved[targetKey(t)] = { model: t.model, effort: t.effort, codexFast: t.codexFast,
+        saved[targetKey(t)] = { model: t.model, effort: t.effort, codexFast: t.codexFast, codexAccount: t.codexAccount,
           mode: t.requestedMode || t.mode, inferred: t.inferred };
       }
     }
@@ -1034,6 +1132,7 @@
     text("welcomeTitle", title);
     text("welcomeBody", body);
     visible($("pairRetry"), retry);
+    visible($("otherComputers"), api.computers().length > 0);
     offlineAccess(retry);
   }
   function unpaired(reason) {
@@ -1084,6 +1183,7 @@
   let refreshDevicePanel = null;
   function connection(error = "") {
     online = !error;
+    if (error) cancelPromptRead?.(error);
     if (error) finishFileCheck(error);
     if (!online) turnsCursor = null;
     text("linkState", online ? "电脑已连接" : "正在重连");
@@ -1103,6 +1203,7 @@
   }
   function openPanel(title, back = null) {
     retireAnswerSheet();
+    cancelPromptRead?.();
     const version = ++sheetVersion;
     diffRequest?.abort();
     diffRequest = null;
@@ -1133,6 +1234,7 @@
   }
   function closePanel() {
     retireAnswerSheet();
+    cancelPromptRead?.();
     ++sheetVersion;
     diffRequest?.abort();
     diffRequest = sheetRefresh = sheetReturn = sheetCommit = refreshDevicePanel = null;
@@ -1797,7 +1899,7 @@
           ["已完成", "任务失败", "未完成", "待合并"].includes(reason) ? "" : reason].filter(Boolean).join(" · ")
       })), make);
     }
-    return { reset, accept, render, showTime, stamp, checkpoint, get snapshot() { return snapshot; },
+    return { reset, accept, render, showTime, stamp, checkpoint, classify, get snapshot() { return snapshot; },
       toggle() { expanded = !expanded; render(); } };
   })();
 
@@ -2212,6 +2314,104 @@
     if (sheetRefresh) sheetRefresh();
   }
 
+  function computers() {
+    return api.computers().map((row, index) => ({ ...row, name: row.alias || "电脑 " + (row.number || index + 1) }));
+  }
+  function computerLabel() {
+    const active = computers().find(row => row.active);
+    text("computers", active ? "全部电脑 · 当前 " + active.name : "全部电脑");
+  }
+  function computerPanel(filter = "") {
+    const stamp = openPanel("全部电脑");
+    const hosts = computers(), panel = $("panel"), tasks = el("div");
+    const back = () => computerPanel(filter);
+    const signal = (diffRequest = controller())?.signal;
+    const current = () => stamp === sheetVersion && !signal?.aborted;
+    function select(host, sid = "") {
+      if (!current()) return;
+      if (host.active && loaded && online) return sid ? navigate(sid) : closePanel();
+      if (!api.selectComputer(host.id, sid)) tell("未能切换电脑，请刷新后重试。");
+    }
+    function rename(host) {
+      openPanel("电脑备注", back);
+      const field = el("input", "computer-name");
+      field.placeholder = "输入容易辨认的名称";
+      field.setAttribute("aria-label", "电脑备注");
+      field.value = host.alias || "";
+      panel.append(field, button("primary", "", () => {
+        if (!api.renameComputer(host.id, field.value.trim())) return tell("未能保存备注。");
+        computerLabel();
+        back();
+      }, "保存"));
+      field.focus();
+    }
+    function add() {
+      if (window.LinyPhone?.addComputer) {
+        window.androidFlushDraft?.();
+        return window.LinyPhone.addComputer();
+      }
+      openPanel("添加电脑", back);
+      panel.append(note("在另一台电脑打开 Liny 的手机控制，用相机扫码，在同一浏览器打开链接。原配对会保留。网页可汇总同一中继网址下的电脑。"));
+    }
+    function renderTasks() {
+      const rows = [];
+      for (const host of hosts) {
+        if ((filter && host.id !== filter) || !host.data) continue;
+        const data = host.data;
+        const projects = new Map((data.projects || []).map(p => [p.id, p.name]));
+        const asking = new Set((data.questions || []).map(q => q.sid));
+        for (const s of data.sessions) {
+          const reason = s.attentionReason || s.status || "";
+          const pending = asking.has(s.id) || homeDigest.classify(reason);
+          rows.push({ host, s, project: projects.get(s.pid) || "自由对话", reason: asking.has(s.id) ? "待答" : reason,
+            lane: pending ? "待处理" : s.running ? "运行中" : "完成" });
+        }
+      }
+      rows.sort((a, b) => (b.s.updated || 0) - (a.s.updated || 0));
+      tasks.replaceChildren();
+      for (const lane of ["待处理", "运行中", "完成"]) {
+        const group = rows.filter(row => row.lane === lane);
+        if (!group.length) continue;
+        tasks.append(el("h3", "", lane + " · " + group.length));
+        for (const { s, host, project, reason } of group) {
+          tasks.append(button("row computer-task", "", () => select(host, s.id),
+            span("info", span("title", s.title || "未命名对话"),
+              span("description", [host.name, project, reason, s.unread && "未读", host.offline && "离线快照"].filter(Boolean).join(" · "))),
+            icon("right")));
+        }
+      }
+      if (!rows.length) tasks.append(note(hosts.some(h => !h.data && !h.offline) ? "正在读取任务…" : "暂无可显示的任务。"));
+    }
+    async function refresh(host, status) {
+      if (!current()) return;
+      if (!document.hidden) {
+        try {
+          host.data = await api.computerState(host.id, signal);
+          host.offline = false;
+        } catch { host.offline = true; }
+        if (!current()) return;
+        status.textContent = host.offline ? "离线 · 等待重连" : host.data.sessions.length + " 个任务";
+        renderTasks();
+      }
+      setTimeout(() => refresh(host, status), 5000);
+    }
+    panel.append(el("div", "preset-tools",
+      button("text-action", "", add, "添加电脑"), button("text-action", "", back, "刷新")));
+    for (const host of hosts) {
+      const status = span("description", "连接中…");
+      const scoped = host.id === filter;
+      panel.append(el("div", "computer-tools",
+        button("row", "", () => select(host), span("info",
+          span("title", host.name + (host.active ? " · 当前" : "")), status)),
+        button("text-action", "", () => computerPanel(scoped ? "" : host.id), scoped ? "查看全部" : "只看这台"),
+        button("text-action", "", () => rename(host), "备注")));
+      if (host.active && loaded) host.data = state;
+      refresh(host, status);
+    }
+    panel.append(tasks);
+    renderTasks();
+  }
+
   function devicePanel() {
     openPanel("连接与智能体");
     const panel = $("panel");
@@ -2550,7 +2750,10 @@
       // Keep an unlisted saved model until the user switches away.
       legacy = model.lastChild.childElementCount > choices.length ? model.lastChild.lastChild : null;
     }
-    return [model, effort, speed].filter(Boolean);
+    const account = p?.accounts?.length && !t.botID && !t.followUpJID
+      ? selectField("账号", p.accounts.map(a => [a.id, a.title]), t.codexAccount || p.defaultAccount || "default",
+          value => { t.codexAccount = value; }, done) : null;
+    return [account, model, effort, speed].filter(Boolean);
   }
   function settingsPanel() {
     const prefs = config();
@@ -2728,11 +2931,15 @@
     }
     const members = extra?.members || [];
     const asked = members.find(m => m.followUpJID);
-    visible($("extras"), liny2() || !!extra);
+    const workTools = liny2() || !!extra;
+    visible($("extras"), workTools || state.promptTemplates === true);
+    visible($("promptOption"), state.promptTemplates === true);
+    $("promptOption").disabled = locked;
     text("goalOption", extra?.goal ? "目标 · 已设置" : "目标");
     text("refsOption", extra?.refs ? "引用 " + extra.refs.length : "引用会话");
     text("crewOption", asked ? "追问 " + agentName(asked.provider) : members.length ? "协作 " + members.length : "邀请协作");
     for (const [id, on] of [["goalOption", !!extra?.goal], ["refsOption", !!extra?.refs], ["crewOption", !!members.length]]) {
+      visible($(id), workTools);
       pressed($(id), on);
       $(id).disabled = locked;
     }
@@ -2948,6 +3155,12 @@
         jumpTarget = target;
         renderTurns();
       }, info, icon("right")));
+      const plan = [m.planStage && "阶段 " + m.planStage, m.attempt && "第 " + m.attempt + " 次",
+        m.executionHost, m.revisionOf && "续改自 " + m.revisionOf.slice(0, 8)].filter(Boolean);
+      if (plan.length) section.append(el("p", "meta", plan.join(" · ")));
+      if (m.affectedBy?.length) section.append(el("p", "caution", "受影响 · " + m.affectedBy.join("、")));
+      if (m.previousInputs?.length) section.append(el("p", "meta", "沿用旧版 · " + m.previousInputs.join("、")));
+      if (m.changedFiles?.length) section.append(el("p", "meta", "改动 · " + m.changedFiles.join("、")));
       if (m.issue) section.append(el("p", "error", m.issue));
       if (m.verification) {
         const [label, tone] = checkStatus(m.verification);
@@ -2958,10 +3171,45 @@
       }
       if (m.collect) section.append(stepButton("继续收取原任务", { id: m.id, action: "recover" },
         () => live(m)?.collect === true, m.label));
-      if (m.rerun) section.append(stepButton(m.rerun, { id: m.id, action: "retryTeam" }, () => {
+      if (m.rerun) section.append(stepButton(m.rerun === "重跑候选" ? "从头重做" : m.rerun, { id: m.id, action: "retryTeam" }, () => {
         const next = live(m);
         return next?.rerun === m.rerun && sameData(next.inputVersions, m.inputVersions);
       }, m.label));
+      if (m.canRevise && state.orchestration === true) {
+        if (m.revisionCheckID) section.append(stepButton("仅重测", {
+          id: m.id, action: "retestDelivery", checkID: m.revisionCheckID
+        }, () => live(m)?.canRevise && live(m)?.revisionCheckID === m.revisionCheckID, m.label));
+        const draft = prior?.revision?.draft;
+        const body = draft && draft.checkID === m.revisionCheckID ? draft : {
+          id: m.id, action: "reviseDelivery", requestID: requestID(), text: draft?.text || "", handoff: draft?.handoff || "", checkID: m.revisionCheckID
+        };
+        if (body.notes) body.notes = body.notes.filter(label => m.revisionNotes?.includes(label));
+        const targets = [["", "原成员 · " + m.name], ...(m.revisionTargets || []).map(id => [id, "转交 · " + agentName(id)])];
+        const form = el("details", "", el("summary", "", "退回续改"),
+          note("基于交付 " + m.id.slice(0, 8) + " 的副本修正，保留旧版，手动合并。" +
+            (m.revisionCheckID ? "带入最近验收记录，修改后重测。" : "")),
+          selectField("交给", targets, body.handoff, value => { body.handoff = value; }, () => {}),
+          textArea("需要修正的问题", body.text, "说明问题或补充要求", value => { body.text = value; }),
+          stepButton("发送续改", body, () => live(m)?.canRevise && live(m)?.revisionCheckID === body.checkID, m.label));
+        if (m.revisionNotes?.length) {
+          const notes = el("div");
+          for (const label of m.revisionNotes) {
+            const toggle = el("input", "switch");
+            toggle.type = "checkbox";
+            toggle.checked = !!body.notes?.includes(label);
+            toggle.addEventListener("change", () => {
+              body.notes = (body.notes || []).filter(value => value !== label);
+              if (toggle.checked) body.notes.push(label);
+            });
+            notes.append(el("label", "field", span("", label), toggle));
+          }
+          form.insertBefore(notes, form.lastChild);
+        }
+        form.open = !!prior?.revision?.open;
+        form.draft = body;
+        section.revision = form;
+        section.append(form);
+      }
       const details = [m.assignment && "分工 · " + m.assignment, m.preview, m.timing,
         m.usage && (m.attempts > 1 ? m.attempts + " 次用量合计 · " : "用量 · ") + m.usage].filter(Boolean);
       if (details.length) {
@@ -2984,7 +3232,9 @@
         return names?.length ? prefix + names.join("、") : "";
       };
       reconcile(list, team.members.map(member => ({ id: member.id, member,
-        busy: stepRequests.has(stepKey({ id: member.id, action: member.collect ? "recover" : "retryTeam" })) || operations.has(member.id),
+        busy: stepRequests.has(stepKey({ id: member.id, action: member.collect ? "recover" : "retryTeam" })) ||
+          stepRequests.has(stepKey({ id: member.id, action: "reviseDelivery" })) ||
+          stepRequests.has(stepKey({ id: member.id, action: "retestDelivery" })) || operations.has(member.id),
         before: labels(member.inputSIDs, "前序 · "), missing: labels(member.missingSIDs, "本次缺少 · ")
       })), memberRow, row => row);
     };
@@ -4457,13 +4707,178 @@
     return "";
   }
   function memberBody(m, mode) {
-    const row = { ...target({ provider: m.provider, model: m.model, effort: m.effort, codexFast: m.codexFast, mode }), memberID: m.memberID };
+    const row = { ...target({ provider: m.provider, model: m.model, effort: m.effort, codexFast: m.codexFast, codexAccount: m.codexAccount, mode }), memberID: m.memberID };
     if (m.assignment?.trim()) row.assignment = m.assignment.trim();
     if (m.dependencies?.length) row.dependencies = [...m.dependencies];
     const scopes = scopeList(m.scopes);
     if (scopes.length) row.writeScopes = scopes;
     if (m.followUpJID) row.followUpJID = m.followUpJID;
     return row;
+  }
+  // Both requests are side-effect free. Keep them out of the send queue and
+  // invalidate late responses even on WebViews that cannot abort transport.
+  function promptPanel() {
+    if (!loaded || state.promptTemplates !== true || queue.has(route)) return;
+    finishPrompt();
+    const field = $("prompt"), draft = field.value, revision = promptRevision;
+    const prefs = config(), sid = route, pid = prefs?.pid;
+    if (!pid) return;
+    const slash = /^(\/[^\s/\\]*)(?:[ \t]([^\r\n]*))?$/.exec(draft);
+    const panel = $("panel"), parameters = new Map();
+    let items, query = "", limit = 40, scroll = 0;
+    const kind = item => item.kind === "skill" ? "技能" : "模板";
+
+    function show(title, back) {
+      const version = openPanel(title, back);
+      text("close", "取消");
+      const current = () => {
+        if (sheetVersion !== version) return false;
+        // Another tab can replace the pairing before the storage event arrives.
+        if (api.pairingChanged()) { api.resume(); return false; }
+        if (state.promptTemplates === true && sid === route && options.get(sid) === prefs && prefs.pid === pid
+            && (pid === "scratch" || project(pid)) && (!sid || (session(sid)?.pid === pid && (!detail || detail.session.pid === pid)))
+            && !queue.has(sid) && revision === promptRevision && field.value === draft) return true;
+        closePanel();
+        tell("项目、会话或草稿已更新，请重新选择技能与模板。");
+        return false;
+      };
+      sheetRefresh = current;
+      return current;
+    }
+    async function read(current, request, receive, failed) {
+      if (!current()) return;
+      cancelPromptRead?.();
+      if (!networkAvailable()) return failed(offlineNotice);
+      const transport = controller();
+      const cancel = message => {
+        cancelPromptRead = null;
+        transport?.abort();
+        if (message && current()) failed(message);
+      };
+      cancelPromptRead = cancel;
+      try {
+        const data = await request(transport?.signal);
+        if (cancelPromptRead === cancel && current()) receive(data);
+      } catch (error) {
+        if (cancelPromptRead === cancel && current()) failed(error.message);
+      } finally {
+        if (cancelPromptRead === cancel) cancelPromptRead = null;
+      }
+    }
+
+    function catalog(autoSelect = false) {
+      const current = show("技能与模板");
+      const search = el("input"), status = note(""), list = el("div");
+      search.type = "search";
+      search.placeholder = "搜索名称、用途或来源";
+      search.setAttribute("aria-label", "搜索技能与模板");
+      search.value = query;
+      status.setAttribute("role", "status");
+      const more = button("secondary", "", () => { limit += 40; paint(); }, "显示更多");
+      const refresh = button("text-action", "刷新目录", () => load(false), "刷新");
+      const paint = () => {
+        if (!items) return;
+        const term = query.trim().toLocaleLowerCase();
+        const found = items.filter(item => [item.command, item.description, item.hint, item.source, kind(item)]
+          .some(value => value.toLocaleLowerCase().includes(term)));
+        status.textContent = !items.length ? "这台电脑还没有可用的技能或模板。"
+          : !found.length ? "没有匹配的技能或模板，请换个关键词。"
+          : projectName(pid) + " · " + found.length + " 项";
+        list.replaceChildren(...found.slice(0, limit).map(item => {
+          const info = span("info", span("title", item.command));
+          if (item.description) info.append(span("description", item.description));
+          info.append(span("description", item.source));
+          return button("row", "", () => {
+            if (!current()) return;
+            scroll = panel.scrollTop;
+            edit(item);
+          }, span("prompt-kind", kind(item)), info, icon("right"));
+        }));
+        visible(more, found.length > limit);
+      };
+      function load(first) {
+        items = null;
+        list.replaceChildren();
+        visible(more, false);
+        status.textContent = "正在从电脑读取目录…";
+        read(current, signal => api.prompts({ pid, sid }, signal), data => {
+          if (!Array.isArray(data.items) || !data.items.every(item => item && ["skill", "prompt"].includes(item.kind)
+              && ["id", "version", "command", "description", "hint", "source"].every(key => typeof item[key] === "string")
+              && item.id && item.version && item.command.startsWith("/"))) {
+            throw new RequestError("目录不完整，请刷新重试。");
+          }
+          items = data.items;
+          if (first && autoSelect && slash) {
+            const exact = items.filter(item => item.command === slash[1]);
+            if (exact.length === 1) return edit(exact[0]);
+            if (slash[1] !== "/" && items.some(item => item.command.startsWith(slash[1]))) search.value = query = slash[1];
+          }
+          paint();
+        }, message => { status.textContent = message; });
+      }
+      search.addEventListener("input", () => {
+        autoSelect = false;
+        query = search.value;
+        limit = 40;
+        paint();
+      });
+      panel.append(el("div", "prompt-catalog", el("div", "search", icon("search"), search), refresh),
+        status, list, more);
+      if (!items) return load(autoSelect);
+      paint();
+      panel.scrollTop = scroll;
+    }
+
+    function edit(item) {
+      const replace = slash && (slash[1] === item.command || draft === "/");
+      const args = el("textarea", "ask-input");
+      args.rows = 3;
+      args.setAttribute("aria-label", "参数");
+      args.placeholder = item.hint ? "输入参数" : "可留空";
+      args.value = parameters.get(item.command) ?? (replace ? slash[2] || "" : "");
+      const back = refresh => {
+        if (!current()) return;
+        parameters.set(item.command, args.value);
+        if (refresh) items = null;
+        catalog();
+      };
+      const current = show(item.command, () => back(false));
+      const hint = draft && !replace ? "内容会追加到现有草稿末尾，发送前可以编辑。" : "填入后可以编辑，点发送才会发出。";
+      const status = note(hint);
+      status.setAttribute("role", "status");
+      const update = button("text-action", "", () => back(true), "刷新目录");
+      visible(update, false);
+      const fill = button("primary", "", () => {
+        if (!current() || fill.disabled) return;
+        const value = args.value;
+        fill.disabled = true;
+        status.textContent = "正在从电脑展开…";
+        read(current, signal => api.prompt({ pid, sid, id: item.id, version: item.version, args: value }, signal), data => {
+          if (typeof data.text !== "string" || !data.text.trim()) throw new RequestError("未收到展开内容，请重试。");
+          if (value !== args.value) return changed();
+          closePanel();
+          field.value = draft && !replace ? draft + "\n\n" + data.text : data.text;
+          field.setSelectionRange?.(field.value.length, field.value.length);
+          capturePrompt();
+          field.focus({ preventScroll: true });
+        }, message => {
+          fill.disabled = false;
+          status.textContent = message;
+          visible(update, true);
+        });
+      }, "填入草稿");
+      function changed() {
+        if (!current()) return;
+        cancelPromptRead?.();
+        fill.disabled = false;
+        status.textContent = hint;
+      }
+      args.addEventListener("input", changed);
+      panel.append(note(kind(item) + " · " + item.source), el("p", "description", item.description),
+        el("label", "stack prompt-args", span("", item.hint ? "参数 · " + item.hint : "参数（可选）"), args),
+        status, el("div", "ask-submit", update, fill));
+    }
+    catalog(true);
   }
   function extrasPanel() {
     openPanel("目标、引用与协作");
@@ -4754,7 +5169,13 @@
     const issue = named({ failed: "联合验收未通过", error: "未能执行联合验收", interrupted: "联合验收中断" }, step.checkState);
     if ((step.checkDetail || issue) && step.checkState !== "none") card.append(
       el("p", issue ? "caution" : "meta", step.checkDetail || issue));
-    if (step.scopeWarning) card.append(el("p", "caution", step.scopeWarning));
+    if (step.scopeWarning) card.append(el("p", "caution", step.scopeWarning.replace(/^工作范围重叠，/, "预计重叠，")));
+    if (step.changedPaths?.length) {
+      const peers = memberSteps(t).filter(other => other.id !== step.id);
+      const same = new Set(peers.flatMap(peer => peer.changedPaths || []).map(name => name.normalize().toLowerCase()));
+      const overlap = step.changedPaths.filter(name => same.has(name.normalize().toLowerCase()));
+      if (overlap.length) card.append(el("p", "meta", "实际重叠 · " + overlap.join("、")));
+    }
     const failed = step.state === "error" && !conflict;
     card.member = { key, id: step.id, body, expand, reply: !failed && step.detail };
     article.cards.push(card.member);
@@ -4835,17 +5256,47 @@
     }
     return fields;
   }
+  function scopeSummary(rows) {
+    const byID = new Map(rows.map(m => [m.memberID, m]));
+    const writers = [], lines = [];
+    for (const m of rows) {
+      if (m.readOnly || /^[\s【[（(]*只读/.test(m.assignment || "")) continue;
+      const waits = new Set(m.dependencies);
+      for (const id of waits) for (const parent of byID.get(id)?.dependencies || []) waits.add(parent);
+      const paths = scopeList(m.scopes).filter(validScope).map(name => ({
+        name, parts: name.normalize().toLowerCase().split("/").filter(part => part && part !== ".")
+      }));
+      if (!paths.length) lines.push("未声明范围 · " + m.label);
+      for (const other of writers) {
+        if (waits.has(other.id) || other.waits.has(m.memberID)) continue;
+        const shared = new Set();
+        for (const left of other.paths) for (const right of paths) {
+          const [a, b] = left.parts.length < right.parts.length ? [left, right] : [right, left];
+          if (a.parts.every((part, i) => b.parts[i] === part)) shared.add(b.name);
+        }
+        for (const path of shared) lines.push("预计重叠 · " + path + "　" + other.label + "、" + m.label);
+      }
+      writers.push({ paths, waits, label: m.label, id: m.memberID });
+    }
+    return lines.join("\n");
+  }
   function crewPanel() {
     openPanel("本轮协作");
     const panel = $("panel");
-    const saveScopes = () => editExtra(() => {}, true);
     function paint() {
       const members = extras.get(route)?.members || [];
       const asked = members.some(m => m.followUpJID);
       const label = m => "成员 " + (members.indexOf(m) + 1) + " · " + agentName(m.provider);
       const host = config()?.targets[0];
+      const advisory = el("p", "caution");
+      const preview = () => {
+        advisory.textContent = host?.mode === "ask" ? "" : scopeSummary(members.map(m => ({ ...m, label: label(m) })));
+        visible(advisory, !!advisory.textContent);
+      };
+      const saveScopes = () => { editExtra(() => {}, true); preview(); };
       const rows = new Map(members.map(m => [m.memberID, { member: m, waiters: [] }]));
       function updateDependencies() {
+        preview();
         // A member cannot wait on anyone who already depends on it, even indirectly.
         for (const { member, waiters } of rows.values()) {
           const required = new Set(member.dependencies);
@@ -4860,6 +5311,7 @@
       }
       panel.replaceChildren(note(asked ? "只向原成员追问，会带上其原答复。" :
         (host ? targetName(host) + " 主持并汇总。" : "") + "成员沿用主持人的工作模式和合并偏好。"));
+      if (!asked) panel.append(advisory);
       for (const m of members) {
         panel.append(el("div", "ref-row", el("h3", "row", label(m)), button("text-action", "移除 " + label(m), () => {
           editExtra(value => {
@@ -5100,6 +5552,39 @@
     const rows = proposalMembers(t);
     return liny2() && rows.length && rows.every(m => m.enabled !== false);
   }
+  function proposalScopes(t) {
+    const members = proposalMembers(t);
+    const rows = t.teamProposal.scopePlan.map((row, index) => ({
+      ...row, memberID: index, label: (index + 1) + " · " + agentName(members[index].provider),
+      scopes: row.writeScopes.join("\n")
+    }));
+    openPanel("调整工作范围与顺序");
+    const panel = $("panel"), advisory = el("p", "caution");
+    const preview = () => { advisory.textContent = scopeSummary(rows) || "范围已分开，可直接执行。"; };
+    panel.append(advisory);
+    for (const m of rows) {
+      panel.append(textArea(m.label, m.scopes, "每行一个相对路径", value => { m.scopes = value; preview(); }));
+      for (const peer of rows) if (peer !== m) {
+        const toggle = el("input", "switch");
+        toggle.type = "checkbox";
+        toggle.checked = m.dependencies.includes(peer.memberID);
+        toggle.addEventListener("change", () => {
+          m.dependencies = m.dependencies.filter(id => id !== peer.memberID);
+          if (toggle.checked) m.dependencies.push(peer.memberID);
+          preview();
+        });
+        panel.append(el("label", "field", span("", "等待 " + peer.label), toggle));
+      }
+    }
+    panel.append(button("secondary", "", () => {
+      if (!sameData(liveTurn(t.id)?.teamProposal, t.teamProposal)) return tell("分工已变化，请刷新。");
+      const scopePlan = rows.map(m => ({ writeScopes: scopeList(m.scopes), dependencies: m.dependencies }));
+      if (scopePlan.some(row => !row.writeScopes.every(validScope))) return tell("请使用项目内的相对路径。");
+      closePanel();
+      runCommand(t.id, "startTeam", { scopePlan });
+    }, "按调整后的分工开始"));
+    preview();
+  }
   function proposalCard(t) {
     const members = proposalMembers(t);
     const names = list => [...new Set(list.map(m => agentName(m.provider)))].join("、");
@@ -5118,8 +5603,13 @@
     if (entry?.body && !busy && !entry.accepted) {
       card.append(el("p", "meta", "暂未收到电脑的确认。重新连上后可点「重试开始协作」，沿用同一个请求。"));
     }
-    card.append(el("p", "meta", "按回复里的分工派发，完成后由 " + (t.botName || agentName(t.provider)) + " 汇总。要改成员或分工请在电脑上点「调整」。"),
-      el("div", "actions", start));
+    const actions = el("div", "actions", start);
+    if (t.teamProposal.writePlan) card.append(el("p", "caution", t.teamProposal.writePlan));
+    if (!entry?.body && t.teamProposal.scopePlan?.length === members.length) {
+      actions.append(button("text-action", "", () => proposalScopes(t), "调整范围与顺序"));
+    }
+    card.append(el("p", "meta", "按回复里的分工派发，完成后由 " + (t.botName || agentName(t.provider)) + " 汇总。"),
+      actions);
     return card;
   }
   function goalCard(t) {
@@ -5584,7 +6074,7 @@
       loaded = true;
       failures = 0;
       connection();
-      if (first) restorePrompt();
+      if (first) { restorePrompt(); computerLabel(); }
       if (first && !route && activeReading && !$("sheet").open) {
         // Android has no history after a fresh WebView. Check both IDs in
         // /state before opening anything that could mark messages as read.
@@ -6053,6 +6543,7 @@
       provider, saveWork, retiredImages, renderComposer: () => { renderComposer(); renderDraftShortcut(); }, requestID, tell, openPanel, active: () => loaded
     });
     $("connection").addEventListener("click", devicePanel);
+    for (const id of ["computers", "otherComputers"]) $(id).addEventListener("click", () => computerPanel());
     $("retry").addEventListener("click", wake);
     $("pairRetry").addEventListener("click", wake);
     $("digestAll").addEventListener("click", homeDigest.toggle);
@@ -6100,6 +6591,7 @@
     $("target").addEventListener("click", destinationPanel);
     $("settings").addEventListener("click", settingsPanel);
     $("project").addEventListener("click", projectPanel);
+    $("promptOption").addEventListener("click", promptPanel);
     $("goalOption").addEventListener("click", goalPanel);
     $("refsOption").addEventListener("click", () => refsPanel());
     $("crewOption").addEventListener("click", crewPanel);

@@ -3,10 +3,14 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Backend"))
+import context_journal
 
 SCRIPT = Path(__file__).resolve().parents[1] / "Backend/remote/history.pl"
 
@@ -137,24 +141,28 @@ class ClaudeHistory(unittest.TestCase):
             frame("assistant", [block("不可见", isVisible=False)]),
             frame("assistant", "thinking: private"),
             frame("assistant", "<|channel|>analysis"),
-            frame("user", "<developer>隐藏内容</developer>"),
-            frame("user", "下面是原会话的聊天记录，供理解上下文。"),
-            frame("user", ("X" * 64 + "\n") * 4),
+            frame("user", "<developer>隐藏内容</developer>", source="developer"),
+            frame("user", "下面是原会话的聊天记录，供理解上下文。", source="history"),
+            frame("user", ("X" * 64 + "\n") * 4, encoding="base64"),
             frame(
                 "assistant",
                 [block("<analysis>未结束<analysis>内部</analysis>隐藏</analysis>")],
             ),
-            frame("user", "<local-command-caveat>说明</local-command-caveat>"),
+            frame("user", "<local-command-caveat>说明</local-command-caveat>", isMeta=True),
             frame(
                 "user",
                 "<command-name>/clear</command-name><command-args>参数</command-args>",
+                isMeta=True,
             ),
-            frame("user", "[Request interrupted by user for tool use]"),
+            frame("user", "[Request interrupted by user for tool use]", isSynthetic=True),
             frame(
-                "user", "This session is being continued from a previous conversation."
+                "user", "This session is being continued from a previous conversation.",
+                origin="internal_continuation",
             ),
-            frame("user", "# AGENTS.md instructions for /example"),
-            frame("user", "role=worker\n任务系统简报"),
+            frame("user", "# AGENTS.md instructions for /example", source="instructions"),
+            frame("user", "role=worker\n任务系统简报", source="assignment"),
+            frame("user", "引用", inputSource="session_ref"),
+            frame("user", "工具返回", tool_use_id="tu-1"),
             b"not json",
         )
         self.assertEqual(self.history(), [])
@@ -164,12 +172,12 @@ class ClaudeHistory(unittest.TestCase):
             frame(
                 "user",
                 [
-                    block("自定义 Bot 的角色指令"),
+                    block("自定义 Bot 的角色指令", source="instructions"),
                     {
                         "type": "image",
                         "source": {"type": "base64", "data": "X" * 100000},
                     },
-                    block("附上的文本文件 example.md\n文件内容\n（文件结束）"),
+                    block("附上的文本文件 example.md\n文件内容\n（文件结束）", source="attachment"),
                     block("请查看这张图片"),
                 ],
                 cwd=f"/home/demo/.local/share/minicode/v1/sessions/{self.sid.replace('-', '')}/workspace",
@@ -187,9 +195,10 @@ class ClaudeHistory(unittest.TestCase):
             frame(
                 "user",
                 [
-                    block("<system-reminder>系统提示</system-reminder>\n再核对一下"),
+                    block("<system-reminder>系统提示</system-reminder>", isMeta=True),
+                    block("再核对一下"),
                     {"type": "document", "source": {"type": "text", "text": "文档"}},
-                    block("附上的文本文件 demo.txt\n第二个附件"),
+                    block("附上的文本文件 demo.txt\n第二个附件", source="attachment"),
                     block("谢谢"),
                 ],
             ),
@@ -197,9 +206,11 @@ class ClaudeHistory(unittest.TestCase):
         self.assertEqual(
             self.history(),
             [
-                {"role": "user", "text": "请查看这张图片"},
+                {"role": "user", "text": "请查看这张图片",
+                 "attachments": [{"kind": "image", "name": "图片附件"}]},
                 {"role": "assistant", "text": "在这里。\n\n此处继续。"},
-                {"role": "user", "text": "再核对一下\n\n谢谢"},
+                {"role": "user", "text": "再核对一下\n\n谢谢",
+                 "attachments": [{"kind": "file", "name": "文件附件"}]},
             ],
         )
 
@@ -290,3 +301,155 @@ class ClaudeHistory(unittest.TestCase):
                 self.assertEqual(
                     [r["text"] for r in self.history()], ["当前问题", "当前答复"]
                 )
+
+    def test_mixed_legacy_and_clean_turns_with_internal_tool_ref_and_replay(self):
+        liny_cwd = f"/home/demo/.local/share/minicode/v1/sessions/{self.sid.replace('-', '')}/workspace"
+        file = self.write(
+            # 1. Legacy Liny frame: role prompt + image + text attachment + real prompt
+            frame(
+                "user",
+                [
+                    block("当前目录是 Liny 的本轮独立副本。请用中文回答。"),
+                    {"type": "image", "source": {"type": "base64", "data": "A" * 512}},
+                    block("附上的文本文件 notes.md\n旧附件正文\n（文件结束）"),
+                    block("旧会话目标：整理配置。"),
+                ],
+                uuid="legacy-u1",
+                parentUuid=None,
+                cwd=liny_cwd,
+            ),
+            frame("assistant", "已整理旧配置。", uuid="legacy-a1", parentUuid="legacy-u1", mid="m1"),
+            # 2. New clean frame: pure user input without legacy prefix
+            frame("user", "推送上线吧", uuid="new-u2", parentUuid="legacy-a1", cwd="/work/project"),
+            # Exact replay of user frame must not duplicate
+            frame("user", "推送上线吧", uuid="new-u2", parentUuid="legacy-a1", cwd="/work/project"),
+            # 3. Internal continuation, tool receipt and quoted reference frames must not enter index
+            frame("user", "内部续跑：更正：继续检查", uuid="int-1", parentUuid="new-u2", isInternal=True),
+            frame("user", "压缩摘要：更正：改为旧方案", uuid="cmp-1", parentUuid="int-1", isCompactSummary=True),
+            frame(
+                "user",
+                [{"type": "tool_result", "tool_use_id": "tu-1", "content": [block("工具回执：ok")]}],
+                toolUseResult={"status": "ok"},
+                uuid="tool-1",
+                parentUuid="cmp-1",
+            ),
+            frame(
+                "user",
+                [
+                    block("引用的会话片段：更正：端口用 9999", source="session_ref"),
+                    block("内部委托：仅负责测试", visibility="internal"),
+                    {"type": "image", "source": {"type": "base64", "data": "B" * 512}},
+                    block("请结合截图核对发布清单。"),
+                ],
+                uuid="new-u3",
+                parentUuid="tool-1",
+                cwd="/work/project",
+            ),
+            # 4. Chunked + replayed assistant reply with same message id
+            frame("assistant", [block("核对中")], uuid="new-a3a", parentUuid="new-u3", mid="m3"),
+            frame("assistant", [block("核对中，清单已确认。")], uuid="new-a3b", parentUuid="new-a3a", mid="m3"),
+            frame("assistant", [block("核对中，清单已确认。")], uuid="new-a3b", parentUuid="new-a3a", mid="m3"),
+        )
+        original = file.read_bytes()
+        messages = self.history()
+        self.assertEqual(
+            messages,
+            [
+                # No source tags on the old blocks. Do not guess where the prompt began.
+                {"role": "user", "text": "当前目录是 Liny 的本轮独立副本。请用中文回答。\n\n"
+                 "附上的文本文件 notes.md\n旧附件正文\n（文件结束）\n\n旧会话目标：整理配置。",
+                 "attachments": [{"kind": "image", "name": "图片附件"}]},
+                {"role": "assistant", "text": "已整理旧配置。"},
+                {"role": "user", "text": "推送上线吧"},
+                {"role": "user", "text": "请结合截图核对发布清单。",
+                 "attachments": [{"kind": "image", "name": "图片附件"}]},
+                {"role": "assistant", "text": "核对中，清单已确认。"},
+            ],
+        )
+        self.assertEqual(file.read_bytes(), original)
+        self.assertEqual(list(self.home.iterdir()), [self.home / ".claude"])
+
+        # Feed parsed Claude history + structured non-user records into context_journal.compact
+        combined = [
+            *messages,
+            {"role": "user", "source": "internal_continuation", "text": "更正：内部续跑不能算用户发言。"},
+            {"role": "user", "source": "tool_receipt", "call_id": "c1", "status": "ok", "text": "更正：工具回执。"},
+            {"role": "user", "source": "session_ref", "text": "更正：引用里的旧规则。"},
+        ]
+        compacted = context_journal.compact(combined, 10000)
+        parsed = [json.loads(line) for line in compacted.splitlines()]
+        self.assertEqual(parsed, messages)
+
+    def test_legitimate_protocol_text_and_multiline_messages_survive_unchanged(self):
+        legit = [
+            "role=worker\n\n  保留这一行  \n",
+            "附上的文本文件如何命名？",
+            "当前目录是 Liny 的本轮独立副本。为什么？",
+            "项目中的文件或文件夹：docs/README.md",
+            "下面是原会话的聊天记录，供理解上下文。",
+            "  <developer>示例</developer>\n\n  ",
+            'LINY_QUESTION {"question":"示例问题，不代表真实提问"}',
+            'LINY_MESSAGE {"to":"worker-1","text":"正文里讨论协议"}',
+            "你是本次对话的主持人，请说明为什么不能按前缀裁剪。",
+            "本轮分工：请不要删除这行标题\n第二行讨论 当前目录是 Liny 的本轮独立副本。与 role=worker。",
+        ]
+        items = []
+        parent = None
+        for idx, text in enumerate(legit, 1):
+            uid = f"u-{idx}"
+            aid = f"a-{idx}"
+            items.append(frame("user", text, uuid=uid, parentUuid=parent, cwd="/work/project"))
+            items.append(frame("assistant", f"收到第 {idx} 条。", uuid=aid, parentUuid=uid, mid=f"m-{idx}"))
+            parent = aid
+        file = self.write(*items)
+        original = file.read_bytes()
+        messages = self.history()
+        self.assertEqual([m["text"] for m in messages if m["role"] == "user"], legit)
+        self.assertEqual(len(messages), 2 * len(legit))
+        self.assertEqual(file.read_bytes(), original)
+
+    def test_liny_cwd_keeps_all_user_segments_and_attachment_only_turns(self):
+        cwd = f"/home/demo/.local/share/minicode/v1/sessions/{self.sid.replace('-', '')}/workspace"
+        file = self.write(
+            frame("user", [block("  A", source="user"), block("B\n "), block("内部", source="system")],
+                  cwd=cwd, uuid="u1"),
+            frame("user", [{"type": "image", "filename": "/private/shot.png",
+                            "source": {"type": "base64", "data": "SECRET"}}], cwd=cwd, uuid="u2"),
+            frame("user", "重复投递", uuid="u2"),
+        )
+        original = file.read_bytes()
+        rows = self.history()
+        self.assertEqual(rows, [
+            {"role": "user", "text": "  A\n\nB\n "},
+            {"role": "user", "text": "", "attachments": [{"kind": "image", "name": "shot.png"}]},
+        ])
+        self.assertEqual(file.read_bytes(), original)
+        self.assertEqual([json.loads(x) for x in context_journal.lines(rows)], rows)
+
+    def test_compressed_claude_history_keeps_opening_correction_and_latest(self):
+        items = []
+        parent = None
+        filler = "这里是合成的长段落背景说明。" * 40
+        for idx in range(1, 15):
+            uid = f"u-{idx}"
+            aid = f"a-{idx}"
+            if idx == 1:
+                text = "最初目标：核对历史导入。\n" + filler
+            elif idx == 4:
+                text = "更正：导出编码统一使用 UTF-8。\n" + filler
+            elif idx == 14:
+                text = "最后要求：输出验收摘要。"
+            else:
+                text = f"第 {idx} 轮正常追问。\n" + filler
+            items.append(frame("user", text, uuid=uid, parentUuid=parent, cwd="/work/project"))
+            items.append(frame("assistant", f"第 {idx} 轮回复。\n" + filler, uuid=aid, parentUuid=uid, mid=f"m-{idx}"))
+            parent = aid
+        file = self.write(*items)
+        original = file.read_bytes()
+        messages = self.history()
+        self.assertEqual(len(messages), 28)
+        compacted = context_journal.compact(messages, 3000)
+        self.assertLessEqual(len(compacted), 3000)
+        for expected in ("最初目标：核对历史导入。", "导出编码统一使用 UTF-8", "最后要求：输出验收摘要。"):
+            self.assertIn(expected, compacted)
+        self.assertEqual(file.read_bytes(), original)

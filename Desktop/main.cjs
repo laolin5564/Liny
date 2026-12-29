@@ -1,14 +1,17 @@
 'use strict';
-const {app, BrowserWindow, Menu, shell, ipcMain, dialog, safeStorage, nativeTheme, session} = require('electron');
+const {app, BrowserWindow, Menu, shell, clipboard, ipcMain, dialog, safeStorage, nativeTheme, session} = require('electron');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {Workspace} = require('./lib/workspace.cjs');
 const {Phone} = require('./lib/phone.cjs');
 const {search} = require('./lib/search.cjs');
+const {promptTemplates} = require('./lib/prompt-templates.cjs');
+const {Studio}=require('./lib/studio.cjs');
 const official = require('./lib/official.cjs');
 
 const page=path.join(__dirname,'renderer','index.html');
-let window,ws,phone,pending,fetching,searching,previewing,closing=false;
+const promptDefaults=path.join(__dirname,app.isPackaged ? 'PromptDefaults' : '../Resources/PromptDefaults');
+let studio,window,ws,phone,pending,fetching,searching,previewing,closing=false;
 function changed() {
   if (pending) return;
   pending=setTimeout(()=>{
@@ -19,6 +22,8 @@ function changed() {
 
 async function dispatch(command, arg = {}) {
   switch(command) {
+    case 'pasteTerminal': return clipboard.readText();
+    case 'studio': return studio.dispatch(arg);
     case 'state': {
       const result=ws.desktopState(arg);
       if (result.partial) return result;
@@ -34,11 +39,28 @@ async function dispatch(command, arg = {}) {
       finally { if (searching===job) searching=null; }
     }
     case 'select': return ws.select(arg.id);
+    case 'tree': return ws.tree(arg.sid);
+    case 'treeRounds': return ws.treeRounds(arg.sid);
+    case 'branch': return ws.branch(arg);
+    case 'detachBranch': return ws.detachBranch(arg.sid);
     case 'session': return ws.updateSession(arg.id,arg.change);
     case 'project': {
       const result=await dialog.showOpenDialog(window,{title:'打开项目文件夹',properties:['openDirectory']});
       if (result.canceled || !result.filePaths.length) return null;
       return ws.addProject(result.filePaths[0]);
+    }
+    case 'repoFolder': {
+      const result=await dialog.showOpenDialog(window,{title:'加入联合工作区仓库',properties:['openDirectory']});
+      if (result.canceled || !result.filePaths.length) return null;
+      return result.filePaths[0];
+    }
+    case 'repos': return ws.repos(arg);
+    case 'workflow': {
+      const result=await ws.workflow(arg);
+      if (arg.op!=='folder') return result;
+      const error=await shell.openPath(result);
+      if (error) throw Error(error);
+      return;
     }
     case 'showProject': {
       const project=ws.data.projects.find(p=>p.id===arg.id);
@@ -46,6 +68,16 @@ async function dispatch(command, arg = {}) {
       return;
     }
     case 'refresh': { void ws.refresh(); return; }
+    case 'accountFolder': {
+      const result=await dialog.showOpenDialog(window,{title:'选择 Codex 配置目录',
+        properties:['openDirectory','createDirectory','promptToCreate','showHiddenFiles','dontAddToRecent']});
+      return result.canceled ? null : result.filePaths[0] || null;
+    }
+    case 'accountAdd': return ws.addAccount({title:arg.title,home:arg.home});
+    case 'accountRename': return ws.renameAccount(arg.id,arg.title);
+    case 'accountDefault': return ws.setDefaultAccount(arg.id);
+    case 'accountRemove': return ws.removeAccount(arg.id);
+    case 'accountRefresh': { void ws.probe(arg.id); return; }
     case 'toggle': return ws.toggle(arg.id,!!arg.enabled);
     case 'save': return ws.put(arg.source,arg.id);
     case 'remove': return ws.remove(arg.id);
@@ -55,9 +87,11 @@ async function dispatch(command, arg = {}) {
       return ws.directory(arg.source,arg.id,fetching.signal);
     }
     case 'cancelModels': fetching?.abort();return;
+    case 'promptTemplates': return promptTemplates(ws.data.projects,arg,undefined,promptDefaults);
     case 'send': return ws.submit(arg);
     case 'action': return ws.action(arg.id,arg.action);
     case 'diff': {
+      if(arg.independent)return ws.files.diff(ws.findTurn(arg.id).turn,arg.path);
       previewing?.abort();
       const job=new AbortController();
       previewing=job;
@@ -106,8 +140,11 @@ async function boot() {
     respond(permission==='clipboard-sanitized-write');
   });
   Menu.setApplicationMenu(null);
-  ws=new Workspace({root:app.getPath('userData'),safeStorage,official,changed});
+  ws=new Workspace({root:app.getPath('userData'),safeStorage,official,changed,promptDefaults});
   await ws.store.ready;
+  studio=new Studio(ws, event=>{
+    if(window && !window.isDestroyed()) window.webContents.send('terminal',event);
+  });
   nativeTheme.themeSource=ws.data.theme;
   phone=new Phone(ws);
   ipcMain.handle('liny',async(event,command,arg)=>{
@@ -129,6 +166,7 @@ async function boot() {
     fetching?.abort();
     searching?.abort();
     previewing?.abort();
+    studio.close();
     phone.stop();
     ws.close().finally(()=>app.quit());
   });

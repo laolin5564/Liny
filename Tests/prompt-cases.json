@@ -1,0 +1,17 @@
+[
+  {"template":"只检查 $1。其余 ${@:2}","args":"\"桌面 客户端\" 接口 并发","expected":"只检查 桌面 客户端。其余 接口 并发"},
+  {"template":"检查 ${1:-本轮改动}，重点 ${2:-兼容性}","args":"","expected":"检查 本轮改动，重点 兼容性"},
+  {"template":"$1 / $2 / $3","args":"don't 'say it' \"a \\\"quote\\\"\"","expected":"don't / say it / a \"quote\""},
+  {"template":"$@|$ARGUMENTS|${@:-无}|${@:2:1}","args":"a b c","expected":"a b c|a b c|a b c|b"},
+  {"template":"$1 $2 ${3:-默认} $10","args":"'$2' 文件 \"\" d e f g h i j","expected":"$2 文件 默认 j"},
+  {"template":"${@:-默认任务}|${@:2:3}|$2","args":"","expected":"默认任务||"},
+  {"template":"核对 ${HOME} 和 $(pwd)。","args":"\"保留 原文\"","expected":"核对 ${HOME} 和 $(pwd)。\n\n\"保留 原文\""},
+  {"template":"$1 $2","args":"‘中文’ C:\\work\\a","expected":"‘中文’ C:\\work\\a"},
+  {"template":"检查 $1 与 $2","args":"\"未闭合 文件","expected":"检查 \"未闭合 与 文件"},
+  {"template":"给$ARGUMENTS写交接，保留 $ARGUMENTS_RAW。","args":"新成员","expected":"给新成员写交接，保留 $ARGUMENTS_RAW。"},
+  {"template":"不包含参数。","args":"","expected":"不包含参数。"},
+  {"template":"读取 $1","args":"\"\\\\home\\shared folder\\路径\"","expected":"读取 \\\\home\\shared folder\\路径"},
+  {"template":"$1 / $2","args":"'带\\'引号' \"白 色\"","expected":"带'引号 / 白 色"},
+  {"template":"保留 ${@:0} 和 $0，取 ${@:1:0}。","args":"1 2","expected":"保留 ${@:0} 和 $0，取 。"},
+  {"template":"$1 $2","args":"\"hello\"x world","expected":"\"hello\"x world"}
+]

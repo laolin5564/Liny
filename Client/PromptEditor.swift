@@ -51,6 +51,19 @@ extension EnvironmentValues {
 /// The parent owns the placeholder and attachments. Use .id(sessionID) to give
 /// each draft its own editor even when two conversations contain identical text.
 struct PromptEditor: NSViewRepresentable {
+    enum CompletionKey { case up, down, fill, dismiss }
+
+    /// SwiftUI buttons and the text view use the same undoable edit.
+    @MainActor final class CompletionTarget {
+        fileprivate weak var view: PromptTextView?
+        var revision: UInt64? { view?.revision }
+
+        @discardableResult
+        func insert(_ text: String, replacing draft: String) -> Bool {
+            view?.insertCompletion(text, replacing: draft) == true
+        }
+    }
+
     /// Shared by one home editor's Return action, send button and draft binding.
     /// Never follow a selection change alone, including a notification click.
     @MainActor
@@ -73,6 +86,8 @@ struct PromptEditor: NSViewRepresentable {
     var onFiles: ([URL]) -> Void
     var onQueue: (() -> Void)?
     var onReference: (() -> Void)?
+    var completionTarget: CompletionTarget?
+    var onCompletionKey: ((CompletionKey) -> Bool)?
     var onFocusChange: ((Bool) -> Void)?
     var compact = false
     var projectPath: String?
@@ -102,6 +117,7 @@ final class PromptTextView: NSTextView {
     private var restoring: PromptPositions.Mark?
     private let draftUndo = UndoManager()
     private var replacingDraft = false
+    fileprivate private(set) var revision: UInt64 = 0
     private var lastText = ""
     private var draftLength = 0
     private var cachedSignature: Int?
@@ -198,6 +214,7 @@ final class PromptTextView: NSTextView {
         if let editor, editor.compact != next.compact { revealSelection = true }
         editor = next
         next.handoff?.editor = self
+        next.completionTarget?.view = self
         syncDraft(next.text)
         if firstBinding || awaitingFocus || revealSelection { scheduleLayout() }
         if firstBinding {
@@ -256,6 +273,7 @@ final class PromptTextView: NSTextView {
     }
 
     private func recordDraft(_ text: String, length: Int) {
+        revision &+= 1
         lastText = text
         draftLength = length
         cachedSignature = nil
@@ -460,6 +478,22 @@ final class PromptTextView: NSTextView {
         return Self.referenceBoundaries.contains(previous)
     }
 
+    fileprivate func insertCompletion(_ text: String, replacing draft: String) -> Bool {
+        guard let editor, !covered, !editingComposition, !hasMarkedText(),
+              Self.sameDraft(lastText, draft), Self.sameDraft(editor.text, draft) else { return false }
+        // The private draft manager can group two distinct actions in one run loop
+        // pass, e.g. a keyboard completion immediately followed by an AX press.
+        breakUndoCoalescing()
+        if draftUndo.groupsByEvent && draftUndo.groupingLevel == 1 {
+            draftUndo.endUndoGrouping()
+            draftUndo.beginUndoGrouping()
+        }
+        insertText(text, replacementRange: NSRange(location: 0, length: draftLength))
+        breakUndoCoalescing()
+        window?.makeFirstResponder(self)
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         if event === confirmedReturn { return }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
@@ -469,6 +503,20 @@ final class PromptTextView: NSTextView {
             if isReturn { confirmedReturn = event }
             super.keyDown(with: event)
             return
+        }
+        if !covered, let completion = editor?.onCompletionKey,
+            event.modifierFlags.intersection([.command, .control, .shift, .option]).isEmpty,
+            lastText.first == "/",
+            selectedRange().length == 0 || (event.keyCode == 48 && selectedRange().length == draftLength)
+        {
+            let key: PromptEditor.CompletionKey? = switch event.keyCode {
+            case 126: .up
+            case 125: .down
+            case 48: .fill
+            case 53: .dismiss
+            default: nil
+            }
+            if let key, completion(key) { return }
         }
         // Trigger only at a word boundary. Keep mail addresses, paste and IME input intact.
         if event.characters == "@", let open = editor?.onReference,

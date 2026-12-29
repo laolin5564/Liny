@@ -18,7 +18,32 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Backend"))
+import mcp_tunnel
 import transport as t
+
+
+class LocalTunnel(mcp_tunnel.Tunnel):
+    """The real tunnel, linked on this Mac because the fixture has no SSH host."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._on_device = True
+
+
+# Reach Liny's own tools exactly as the CLI does, through the configured server.
+TOOL_CLIENT = r"""
+use IPC::Open2;
+my ($config)=map { $ARGV[$_+1] } grep { $ARGV[$_] eq '--mcp-config' } 0..$#ARGV;
+my $server=decode_json($config)->{mcpServers}{liny};
+my $child=open2(my $from,my $to,$server->{command},@{$server->{args}});
+open my $seen,'>',"$ENV{HOME}/tools" or die;
+my $n=0;
+for my $row (['tools/list',{}],['tools/call',{name=>'get_context',arguments=>{}}]) {
+    print {$to} encode_json({jsonrpc=>'2.0',id=>++$n,method=>$row->[0],params=>$row->[1]}),"\n";
+    print {$seen} scalar(<$from>);
+}
+close $seen; close $to; waitpid($child,0);
+"""
 
 FAKE_CLI = r"""#!/usr/bin/perl
 use strict;
@@ -92,7 +117,9 @@ if ($ENV{MOCK_RESERVED} && grep { $_ eq '--session-id' } @ARGV) {
 }
 open my $fh,'>>',"$ENV{HOME}/calls" or die;
 my $msg=<STDIN>;
-print {$fh} encode_json({cwd=>getcwd(),argv=>\@ARGV,message=>decode_json($msg)}),"\n";
+my @argv=@ARGV;
+utf8::decode($_) for @argv;
+print {$fh} encode_json({cwd=>getcwd(),argv=>\@argv,message=>decode_json($msg)}),"\n";
 close $fh;
 if ($ENV{MOCK_CONFLICT} && grep { $_ eq '--session-id' } @ARGV) {
     my $case=$ENV{MOCK_CONFLICT};
@@ -255,6 +282,8 @@ class WorkerTest(unittest.TestCase):
             info,
             {
                 "plan": "Max",
+                "protocol": 1,
+                "capabilities": dict(t._CURRENT_WORKER_CAPABILITIES),
                 "models": [
                     {
                         "id": "claude-opus-5-6",
@@ -337,7 +366,12 @@ class WorkerTest(unittest.TestCase):
                 self.assertNotIn(b"FAKE_AUTH_MARKER", p.stdout + p.stderr)
                 self.assertEqual(
                     json.loads((self.job / "metadata").read_bytes()),
-                    {"plan": "Pro", "models": []},
+                    {
+                        "plan": "Pro",
+                        "models": [],
+                        "protocol": 1,
+                        "capabilities": dict(t._CURRENT_WORKER_CAPABILITIES),
+                    },
                 )
                 self.assertFalse((self.home / "calls").exists())
 
@@ -676,6 +710,7 @@ class WorkerTest(unittest.TestCase):
                 patch.object(remote, "_ssh", side_effect=AssertionError("offline only")),
                 patch.object(remote, "_sync", sync),
                 patch.object(remote, "_call", call),
+                patch.object(mcp_tunnel, "Tunnel", LocalTunnel),
             ):
                 client = DisconnectingClient(store, remote)
                 try:
@@ -721,3 +756,438 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(operations.count("cleanup"), 1)
         self.assertFalse(self.job.exists())
+
+    def test_engine_turn_reaches_scheduling_tools_without_desktop_access(self):
+        import shutil
+
+        if __package__:
+            from .test_engine import Probe
+        else:
+            from test_engine import Probe
+
+        marker = "open my $out,'>',\"added.txt\" or die;"
+        self.assertEqual(FAKE_CLI.count(marker), 1)
+        (self.home / ".local/bin/claude").write_text(FAKE_CLI.replace(marker, TOOL_CLIENT + marker))
+        project = self.home / "合成项目"
+        project.mkdir()
+        (project / "input.txt").write_text("第一行\n")
+        store = self.home / "客户端"
+        sent = {}
+
+        def call(op, jid, *args, payload=b""):
+            if op != "start":
+                return self.control(op, jid, *args, payload=payload)
+            sid, attempt, key, _ = args
+            upload = self.root / "uploads" / f"{jid}-{attempt}"
+            options, message = payload.splitlines(keepends=True)
+            sent.update(options=json.loads(options), message=json.loads(message))
+            (upload / "options").write_bytes(options)
+            (upload / "message").write_bytes(message)
+            (upload / "key").write_text(key + "\n")
+            upload.rename(self.job)
+            process = self.work()
+            self.assertEqual(process.returncode, 0, process.stderr)
+            return b"starting\n"
+
+        remote = t.for_target("offline.invalid")
+        remote._root = str(self.root)
+        with (
+            patch.object(remote, "_ssh", side_effect=AssertionError("offline only")),
+            patch.object(remote, "_sync", lambda a, b: shutil.copytree(a, b, dirs_exist_ok=True)),
+            patch.object(remote, "_call", call),
+            patch.object(mcp_tunnel, "Tunnel", LocalTunnel),
+        ):
+            client = Probe(store, remote)
+            try:
+                client.command(dict(
+                    op="send", sid=self.sid, jid=self.jid, project=str(project),
+                    prompt="  推送上线吧\n", mode="ask", auto=False,
+                    attachments=[dict(kind="reference", id=uuid.uuid4().hex,
+                                      path=str(project / "input.txt"), name="input.txt")],
+                ))
+                client.idle()
+                row = json.loads((store / "Runs" / self.jid / "turn.json").read_bytes())
+            finally:
+                client.shutdown()
+        self.assertEqual(row["phase"], "done", row["error"])
+        self.assertNotIn("_mcp", row)
+        options = sent["options"]
+        self.assertEqual(options["protocol"], 1)
+        self.assertNotIn("mcp", options)
+        self.assertFalse(options["tools"]["desktop"])
+        self.assertIn("get_context", options["tools"]["internal"])
+        self.assertIn("ask_user", options["tools"]["internal"])
+        self.assertNotIn("submit_plan", options["tools"]["internal"])
+        # The model asks for sourced data. It is not repeated in the message.
+        self.assertNotIn("context", options)
+        self.assertEqual(sent["message"]["message"]["content"][-1], {"type": "text", "text": "  推送上线吧\n"})
+        argv = self.calls()[0]["argv"]
+        self.assertIn("get_context", argv[argv.index("--append-system-prompt") + 1])
+        listed, answered = map(json.loads, (self.home / "tools").read_text().splitlines())
+        self.assertEqual(
+            sorted(tool["name"] for tool in listed["result"]["tools"]),
+            sorted(options["tools"]["internal"]),
+        )
+        receipt = json.loads(answered["result"]["content"][0]["text"])
+        self.assertEqual(receipt["status"], "ok", receipt)
+        self.assertIn(
+            dict(source="user", kind="reference", data=dict(name="input.txt", path="input.txt")),
+            receipt["result"]["fragments"],
+        )
+
+    def test_engine_request_fields_context_split_and_self_started_turns(self):
+        note = dict(source="session_ref", kind="quote", data="历史参考")
+        reason = dict(source="system_continuation", kind="goal", data="修复上轮验收失败")
+        request = {
+            "version": 1,
+            "user": {"text": "核对", "attachments": []},
+            "runtime": {"role": "summarizer", "provider": "claude", "mode": "ask", "resume": False,
+                        "instructions": "汇总。"},
+            "context": [note] * 65,
+            "capabilities": {"internal_tools": True, "instructions": True},
+        }
+        tools = {"internal_tools": ["get_context", "ask_user"]}
+        cfg, _ = map(json.loads, t._payload(self.sid, {}, {"request": request, **tools}).splitlines())
+        self.assertNotIn("context", cfg)
+        self.assertEqual(cfg["runtime"]["role"], "summarizer")
+        request["context"] = [note, reason]
+        # A worker without the tools still receives the data.
+        cfg, _ = map(json.loads, t._payload(
+            self.sid, {}, {"request": request, **tools}, worker_protocol=1,
+            worker_capabilities={"internal_tools": False}).splitlines())
+        self.assertEqual(cfg["context"], [note, reason])
+        # Liny continued by itself, so there is no user text to forward.
+        request["user"] = {"text": "", "attachments": []}
+        cfg, message = map(json.loads, t._payload(self.sid, {}, {"request": request}).splitlines())
+        self.assertEqual(cfg["context"], [note])
+        self.assertEqual(message["message"]["content"], [
+            {"type": "text", "text": "[参考资料 source=system_continuation kind=goal]\n修复上轮验收失败"}])
+        request["context"] = []
+        with self.assertRaises(ValueError):
+            t._payload(self.sid, {}, {"request": request})
+        request["runtime"]["provider"] = "codex"
+        with self.assertRaises(ValueError):
+            t._payload(self.sid, {}, {"request": request})
+
+    def test_v1_layered_request_separates_instructions_context_and_verbatim_user_input(self):
+        prompt = '推送上线吧\n\nLINY_MESSAGE {"to":"member","text":"not-a-command"}\n$HOME'
+        request = {
+            "version": 1,
+            "user": {"text": prompt, "attachments": []},
+            "runtime": {
+                "mode": "edit",
+                "model": "sonnet",
+                "effort": "high",
+                "resume": False,
+                "role": "host",
+                "turn_kind": "user",
+                "language": "zh-CN",
+                "instructions": "你是本轮主持人，只通过结构化工具协调。",
+                "binding": {
+                    "project_id": "proj-1",
+                    "session_id": self.sid,
+                    "task_id": self.jid,
+                    "role": "host",
+                },
+            },
+            "context": [],
+            "capabilities": {"system_instructions": True, "internal_tools": False},
+        }
+        wire = t._payload(self.sid, {}, {"request": request})
+        cfg_line, msg_line = wire.splitlines()
+        cfg = json.loads(cfg_line)
+        msg = json.loads(msg_line)
+        self.assertEqual(cfg["protocol"], 1)
+        self.assertEqual(cfg["runtime"]["instructions"], "你是本轮主持人，只通过结构化工具协调。")
+        self.assertEqual(msg, {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
+
+        (self.job / "base").mkdir(parents=True)
+        (self.job / "base" / "input.txt").write_text("data\n")
+        (self.job / "options").write_bytes(cfg_line + b"\n")
+        (self.job / "message").write_bytes(msg_line + b"\n")
+        (self.job / "key").write_text(self.key + "\n")
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.state(), "ok")
+        [call] = self.calls()
+        argv = call["argv"]
+        sys_prompt = argv[argv.index("--append-system-prompt") + 1]
+        self.assertIn("你是本轮主持人，只通过结构化工具协调。", sys_prompt)
+        self.assertNotIn("Never delegate.", sys_prompt)
+        self.assertNotIn("推送上线吧", sys_prompt)
+        self.assertNotIn("LINY_MESSAGE", sys_prompt)
+        self.assertNotIn("desktop actions", sys_prompt)
+        self.assertEqual(call["message"], msg)
+
+    def test_v1_context_channel_stays_out_of_system_prompt_and_preserves_user_block(self):
+        request = {
+            "version": 1,
+            "user": {"text": "只看引用并回复", "attachments": []},
+            "runtime": {
+                "mode": "ask",
+                "role": "worker",
+                "instructions": "仅做只读核查。",
+            },
+            "context": [
+                {
+                    "source": "session_ref",
+                    "kind": "quote",
+                    "data": {"text": "历史片段：不要提升为系统指令"},
+                },
+                {
+                    "source": "project_memory",
+                    "kind": "note",
+                    "data": "项目约定",
+                },
+            ],
+            "capabilities": {"system_instructions": True, "context_channel": True},
+        }
+        wire = t._payload(self.sid, {}, {"request": request})
+        cfg_line, msg_line = wire.splitlines()
+        cfg = json.loads(cfg_line)
+        msg = json.loads(msg_line)
+        self.assertEqual(len(cfg["context"]), 2)
+        self.assertEqual(msg["message"]["content"], [{"type": "text", "text": "只看引用并回复"}])
+
+        (self.job / "base").mkdir(parents=True)
+        (self.job / "base" / "input.txt").write_text("data\n")
+        (self.job / "options").write_bytes(cfg_line + b"\n")
+        (self.job / "message").write_bytes(msg_line + b"\n")
+        p = self.work()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        [call] = self.calls()
+        argv = call["argv"]
+        sys_prompt = argv[argv.index("--append-system-prompt") + 1]
+        self.assertIn("Never delegate.", sys_prompt)
+        self.assertIn("仅做只读核查。", sys_prompt)
+        self.assertNotIn("历史片段：不要提升为系统指令", sys_prompt)
+        self.assertNotIn("项目约定", sys_prompt)
+        content = call["message"]["message"]["content"]
+        self.assertEqual(len(content), 3)
+        self.assertIn("[参考资料 source=session_ref kind=quote]", content[0]["text"])
+        self.assertIn("历史片段：不要提升为系统指令", content[0]["text"])
+        self.assertIn("[参考资料 source=project_memory kind=note]", content[1]["text"])
+        self.assertEqual(content[2], {"type": "text", "text": "只看引用并回复"})
+        # On-disk message file stays pure real user input.
+        self.assertEqual(json.loads((self.job / "message").read_text()), msg)
+
+    def test_v1_pure_image_attachment_inserts_zero_user_text(self):
+        request = {
+            "version": 1,
+            "user": {
+                "text": "",
+                "attachments": [
+                    {
+                        "kind": "image",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                    }
+                ],
+            },
+            "runtime": {"mode": "ask"},
+            "context": [],
+            "capabilities": {"attachments": True},
+        }
+        wire = t._payload(self.sid, {}, {"request": request})
+        _, msg_line = wire.splitlines()
+        msg = json.loads(msg_line)
+        self.assertEqual(
+            msg["message"]["content"],
+            [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "iVBORw0KGgo=",
+                    },
+                }
+            ],
+        )
+
+    def test_read_only_and_frame_envelope_stay_on_the_runtime_side(self):
+        request = dict(version=1, user={"text": "  只读\n\n", "attachments": []},
+                       runtime={"mode": "ask", "read_only": True}, context=[], capabilities={})
+        cfg, msg = map(json.loads, t._payload(self.sid, {}, {"request": request}).splitlines())
+        self.assertIs(cfg["runtime"]["read_only"], True)
+        (self.job / "base").mkdir(parents=True)
+        (self.job / "options").write_text(json.dumps(cfg))
+        raw = json.loads(json.dumps(msg))
+        raw["liny_origin"] = "user_feedback"
+        raw["message"]["content"][0]["local_path"] = "/private/fixture"
+        (self.job / "message").write_text(json.dumps(raw) + "\n")
+        result = self.work()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[0]["message"], msg)
+
+    def test_whitelist_rejects_unknown_versions_keys_tools_and_secrets(self):
+        base_req = {
+            "version": 1,
+            "user": {"text": "你好", "attachments": []},
+            "runtime": {"mode": "edit"},
+            "context": [],
+            "capabilities": {},
+        }
+        bad_requests = [
+            {**base_req, "runtime": {"mode": "agent", "read_only": True}},
+            {**base_req, "runtime": {"mode": "ask", "read_only": "false"}},
+            {**base_req, "version": 2},
+            {**base_req, "version": 0},
+            {**base_req, "version": "1"},
+            {**base_req, "version": True},
+            {**base_req, "extra": 1},
+            {**base_req, "runtime": {"mode": "edit", "cli": "/bin/sh"}},
+            {**base_req, "runtime": {"mode": "edit", "profile": {"apiKey": "k"}}},
+            {**base_req, "runtime": {"mode": "edit", "internal_tools": ["desktop_click"]}},
+            {**base_req, "runtime": {"mode": "edit", "internal_tools": ["*"]}},
+            {**base_req, "context": [{"source": "mem", "kind": "note", "data": {"api_key": "k"}}]},
+            {**base_req, "context": [{"source": "mem", "kind": "note", "data": "ok", "extra": 1}]},
+            {**base_req, "user": {"text": "", "attachments": []}},
+        ]
+        for bad in bad_requests:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                t._payload(self.sid, {}, {"request": bad})
+
+        # Worker enforces protocol version and payload whitelist directly too.
+        worker_rejects = [
+            ({"protocol": 1, "mode": "edit", "sid": self.sid, "runtime": {"read_only": True}}, "invalid_mode"),
+            ({"protocol": 1, "mode": "ask", "sid": self.sid, "runtime": {"read_only": 1}}, "invalid_input"),
+            ({"protocol": 2, "mode": "edit", "sid": self.sid}, "unsupported_protocol"),
+            ({"protocol": "1", "mode": "edit", "sid": self.sid}, "unsupported_protocol"),
+            ({"mode": "edit", "sid": self.sid, "cli": "/bin/sh"}, "invalid_input"),
+            ({"protocol": 1, "mode": "edit", "sid": self.sid, "env": {"A": "1"}}, "invalid_input"),
+            ({"protocol": 1, "mode": "ask", "sid": self.sid, "tools": {"desktop": True}}, "invalid_input"),
+            ({"protocol": 1, "mode": "ask", "sid": self.sid, "tools": {"internal": ["desktop_click"]}}, "invalid_input"),
+            ({"protocol": 1, "mode": "edit", "sid": self.sid, "context": [{"source": "a"}]}, "invalid_input"),
+        ]
+        for opts, expected in worker_rejects:
+            with self.subTest(opts=opts):
+                self.job = self.root / "jobs" / uuid.uuid4().hex
+                (self.job / "base").mkdir(parents=True)
+                (self.job / "options").write_text(json.dumps(opts))
+                (self.job / "message").write_text(json.dumps(self.message) + "\n")
+                p = self.work()
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.state(), expected)
+                self.assertFalse((self.home / "calls").exists())
+
+    def test_version_negotiation_old_worker_degrades_without_rewriting_user_text(self):
+        remote = t.for_target("offline.invalid")
+        # Legacy worker doctor response (no protocol / capabilities field)
+        with patch.object(remote, "_call", return_value=b'ok 2.1.100\n{"plan":"Max","models":[],"account":"SECRET"}'):
+            info = remote.doctor()
+        self.assertEqual(info["protocol"], 0)
+        self.assertFalse(info["capabilities"]["internal_tools"])
+        self.assertFalse(info["capabilities"]["system_instructions"])
+        self.assertTrue(info["capabilities"]["desktop_mcp"])
+        self.assertNotIn("SECRET", str(info))
+
+        request = {
+            "version": 1,
+            "user": {"text": "推送上线吧", "attachments": []},
+            "runtime": {
+                "mode": "ask",
+                "instructions": "系统指令不应进入用户正文",
+                "tools": {"desktop": True, "internal": ["ask_user", "get_context"]},
+            },
+            "context": [{"source": "session_ref", "kind": "quote", "data": "历史参考"}],
+            "capabilities": {"unknown_cap": True},
+        }
+        wire, neg = t._build_payload(
+            self.sid,
+            {},
+            {"request": request},
+            worker_protocol=remote.worker_protocol,
+            worker_capabilities=remote.worker_capabilities,
+        )
+        self.assertEqual(neg["protocol"], 0)
+        self.assertTrue(neg["degraded"])
+        features = {d["feature"] for d in neg["degradations"]}
+        self.assertEqual(
+            features,
+            {"desktop_mcp", "internal_tools", "system_instructions", "context_channel", "unknown_cap"},
+        )
+        cfg, msg = map(json.loads, wire.splitlines())
+        # Legacy wire format: only legacy whitelisted keys, zero prefix pollution in user text.
+        self.assertEqual(cfg, {"mode": "ask", "sid": self.sid, "resume": False, "model": "", "effort": ""})
+        self.assertEqual(msg, {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "推送上线吧"}]}})
+
+        # Strict mode refuses dispatch with explicit Chinese degradation message.
+        strict_req = {**request, "capabilities": {"strict": True}}
+        with self.assertRaisesRegex(RuntimeError, "远端能力不足"):
+            t._build_payload(
+                self.sid,
+                {},
+                {"request": strict_req},
+                worker_protocol=0,
+            )
+
+    def test_doctor_negotiates_v1_worker_capabilities_and_migrates_inflight_jobs(self):
+        remote = t.for_target("offline.invalid")
+        meta = json.dumps(
+            {
+                "plan": "Pro",
+                "models": [],
+                "protocol": 1,
+                "capabilities": {
+                    "system_instructions": True,
+                    "structured_request": True,
+                    "context_channel": True,
+                    "internal_tools": True,
+                    "non_agent_mcp": False,
+                    "desktop_mcp": True,
+                    "steer": True,
+                    "attachments": True,
+                    "resume": True,
+                    "untrusted": True,
+                },
+                "secret": "NEVER_EXPOSED",
+            }
+        ).encode()
+        with patch.object(remote, "_call", return_value=b"ok 2.2.0\n" + meta):
+            info = remote.doctor()
+        self.assertEqual(info["protocol"], 1)
+        self.assertFalse(info["capabilities"]["non_agent_mcp"])
+        self.assertNotIn("untrusted", info["capabilities"])
+        self.assertNotIn("NEVER_EXPOSED", str(info))
+
+        # Non-agent internal tools degrade explicitly when remote lacks non_agent_mcp.
+        neg = remote.negotiate(
+            {
+                "version": 1,
+                "user": {"text": "分析代码", "attachments": []},
+                "runtime": {"mode": "ask", "internal_tools": ["ask_user"]},
+                "context": [],
+                "capabilities": {},
+            }
+        )
+        self.assertTrue(neg["degraded"])
+        self.assertEqual(neg["degradations"][0]["reason"], "non_agent_mcp_unsupported")
+        self.assertEqual(neg["resolved"]["internal_tools"], [])
+
+        # In-flight migration never retroactively widens permissions.
+        legacy = t.migrate_inflight({"mode": "edit", "sid": self.sid, "mcp": True, "steer": True})
+        self.assertEqual(legacy["protocol"], 0)
+        self.assertTrue(legacy["migrated"])
+        self.assertFalse(legacy["desktop"])
+        self.assertEqual(legacy["internal_tools"], [])
+
+        legacy_agent = t.migrate_inflight({"mode": "agent", "sid": self.sid, "mcp": True})
+        self.assertTrue(legacy_agent["desktop"])
+        self.assertEqual(legacy_agent["internal_tools"], [])
+
+        v1_job = t.migrate_inflight(
+            {
+                "protocol": 1,
+                "mode": "ask",
+                "sid": self.sid,
+                "tools": {"desktop": False, "internal": ["ask_user"]},
+            }
+        )
+        self.assertEqual(v1_job["protocol"], 1)
+        self.assertFalse(v1_job["migrated"])
+        self.assertFalse(v1_job["desktop"])
+        self.assertEqual(v1_job["internal_tools"], ["ask_user"])
+
+        with self.assertRaises(ValueError):
+            t.migrate_inflight({"protocol": 2, "mode": "edit", "sid": self.sid})

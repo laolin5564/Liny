@@ -4,6 +4,42 @@ import XCTest
 @testable import Liny
 
 final class ProtocolTests: XCTestCase {
+    func testPromptCommandPreservesArgumentsAndNonCommandText() throws {
+        let json = #"""
+            {"id":"opaque","version":"v1","command":"/skill:triage","description":"排查",
+             "hint":"模块","source":"项目 · .liny/skills/triage/SKILL.md","kind":"skill"}
+            """#
+        let skill = try JSONDecoder().decode(PhonePrompt.self, from: Data(json.utf8))
+        XCTAssertEqual(skill.kind, .skill)
+        let raw = "\"A B\"  中文 👋🏻\t1  "
+        let input = PhonePromptInput("/Skill:Tr\t" + raw)
+        XCTAssertEqual(input.prefix, "/Skill:Tr")
+        XCTAssertEqual(input.arguments, raw)
+        XCTAssertEqual(input.inserting("正文", for: skill), "正文")
+        for text in ["", "/", "/skill:triage 模块"] {
+            XCTAssertEqual(PhonePromptInput(text).inserting("正文", for: skill), "正文")
+        }
+        for text in ["已有说明 👨‍💻", "/Users/sample/test", "/review 另一命令", "/skill:triage\n保留这行", " /skill:tri"] {
+            XCTAssertEqual(PhonePromptInput(text).inserting("正文", for: skill), text + "\n\n正文")
+        }
+    }
+
+    func testPromptCapabilityRequiresFlagIncludingDuringIncrementalPoll() throws {
+        var initial = catalog([])
+        let legacy = try JSONDecoder().decode(Catalog.self, from: JSONEncoder().encode(initial))
+        XCTAssertNil(legacy.promptTemplates)
+        initial.providersTag = String(repeating: "a", count: 32)
+        let known = try XCTUnwrap(KnownProviders(initial))
+        var update = initial
+        update.providers = []
+        update.providersUnchanged = true
+        update.promptTemplates = true
+        let wire = try JSONDecoder().decode(Catalog.self, from: JSONEncoder().encode(update))
+        XCTAssertEqual(try wire.resolved(known: known).promptTemplates, true)
+        update.promptTemplates = false
+        XCTAssertEqual(try update.resolved(known: known).promptTemplates, false)
+    }
+
     func testQuestionResponseHasExactlyOneIntentAndAnOpaqueID() throws {
         let json = """
             {"id":"provider:7a","jid":"one","sid":"s","pid":"p","member":"示例","project":"笔记","groupID":"g",

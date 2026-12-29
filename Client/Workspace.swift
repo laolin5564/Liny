@@ -508,7 +508,7 @@ final class Workspace: ObservableObject {
     // can request a new view, including changes to earlier or reordered turns.
     private var phoneTags: [String: (pid: String, details: Bool, enabled: [String], tag: String, prefix: String?)] = [:]
     private var phoneProviderSnapshot: (
-        agents: [AgentInfo], capabilities: [AgentCapabilities], custom: String, tag: String
+        agents: [AgentInfo], capabilities: [AgentCapabilities], custom: String, profiles: [CodexProfile], account: String?, tag: String
     )?
 
     func phoneProvidersTag(_ agents: [AgentInfo]) -> String {
@@ -517,12 +517,12 @@ final class Workspace: ObservableObject {
         let capabilities = agents.map(\.capabilities)
         let custom = library.customModel.trimmed
         if let prior = phoneProviderSnapshot, prior.agents == agents, prior.capabilities == capabilities,
-            prior.custom == custom
+            prior.custom == custom, prior.profiles == activeProfiles, prior.account == library.defaultCodexAccount
         {
             return prior.tag
         }
         let tag = Identity.new()
-        phoneProviderSnapshot = (agents, capabilities, custom, tag)
+        phoneProviderSnapshot = (agents, capabilities, custom, activeProfiles, library.defaultCodexAccount, tag)
         return tag
     }
 
@@ -571,6 +571,7 @@ final class Workspace: ObservableObject {
     @Published var usageOpen = false
     @Published var boardOpen = false
     @Published var worktreesOpen = false
+    @Published var repoWorkspacesOpen = false
     @Published var discoveryOpen = false
     @Published var discovery = DiscoveryIndex()
     var discoveryQuery = ""
@@ -584,9 +585,13 @@ final class Workspace: ObservableObject {
     @Published var tasksOpen = false
     @Published var routinesOpen = false
     @Published var shortcutsOpen = false
+    @Published var updateOpen = false
     var routineTimer: Timer?
     @Published var renameID: String?
     @Published var localAgents = [String: AgentInfo]()
+    @Published var profileInfo = [String: AgentInfo]()
+    @Published var profileQuota = [String: QuotaSnapshot]()
+    @Published var profileStatus = [String: String]()
     @Published var agentChecks = Set<String>()
     @Published var hasDeepSeekKey = false
     @Published var deepSeekKeyError: String?
@@ -894,6 +899,12 @@ final class Workspace: ObservableObject {
             if let check = event.toolCheck { tools.receive(check, ticket: event.ticket) }
         case "quota":
             if let snapshot = event.quota, isEnabled(snapshot.provider) { quotas.receive(snapshot) }
+        case "codexProfile":
+            if let id = event.ticket, activeProfiles.contains(where: { $0.id == id }) {
+                profileInfo[id] = event.providerInfo
+                profileQuota[id] = event.quota
+                profileStatus[id] = event.message ?? event.providerInfo?.loginLabel ?? "未确认"
+            }
         case "provider":
             defer { preferSignedInClient() }
             if let agent = event.providerInfo, isEnabled(agent.id) {
@@ -930,6 +941,11 @@ final class Workspace: ObservableObject {
             tell(event.message ?? "无法完成操作")
         case "local":
             if let jid = event.jid { localOps[jid] = event.action?.isEmpty == true ? nil : event.action }
+        case "editorCopy":
+            guard event.ticket == library.selected else { return }
+            if let path = event.path {
+                NotificationCenter.default.post(name: Notification.Name("LinyOpenEditor"), object: URL(fileURLWithPath: path))
+            } else { tell(event.message ?? "无法打开候选副本。") }
         case "diff":
             if let id = event.jid, let path = event.path {
                 pendingDiff.removeValue(forKey: PendingPhoneDiff.key(id, path))?.finish(event.text)
@@ -1160,7 +1176,7 @@ final class Workspace: ObservableObject {
                 id: id, pid: pid, updated: t.started,
                 options: Options(
                     mode: t.mode, model: t.model, effort: t.effort, auto: t.auto, provider: t.provider, botID: t.botID,
-                    codexAccess: t.codexAccess, codexFast: t.codexFast)
+                    codexAccess: t.codexAccess, codexFast: t.codexFast, codexAccount: t.codexAccount)
             )
             library.sessions.append(entry)
             sessionPositions[id] = library.sessions.count - 1
@@ -1307,11 +1323,17 @@ final class Workspace: ObservableObject {
     func hasRunningTurn(in id: String) -> Bool { runningBySession[id] != nil }
     func runningTurn(in id: String) -> Turn? {
         guard let rows = runningBySession[id] else { return nil }
-        return rows.first { $0.phase != "queued" } ?? rows.first
+        // Detached members do not occupy the conversation. They only come first to ask for approval.
+        if let asking = rows.first(where: { $0.isDetached && $0.pendingApproval != nil }) { return asking }
+        return rows.first { $0.phase != "queued" && !$0.isDetached } ?? rows.first { !$0.isDetached } ?? rows.first
     }
+    /// A new message has to wait for the current one.
+    func isQueueing(in id: String) -> Bool { runningBySession[id]?.contains { !$0.isDetached } ?? false }
+    var queueing: Bool { library.selected.map { isQueueing(in: $0) } ?? false }
     var currentRunning: Turn? { library.selected.flatMap { runningTurn(in: $0) } }
     var steeringTarget: String? {
         guard let run = currentRunning, isEnabled(options.agent),
+            run.codexAccount == options.accountID,
             run.acceptsSteering(from: options.agent, botID: options.botID, model: requestModel(options)),
             !invitesCollaboration
         else { return nil }
@@ -1459,7 +1481,7 @@ final class Workspace: ObservableObject {
         let members = request.members?.map {
             DraftMember(id: $0.memberID ?? Identity.new(),
                 options: Options(mode: request.mode, model: $0.model, effort: $0.effort, auto: false,
-                    provider: $0.provider, codexAccess: $0.codexAccess, codexFast: $0.codexFast),
+                    provider: $0.provider, codexAccess: $0.codexAccess, codexFast: $0.codexFast, codexAccount: $0.codexAccount),
                 assignment: $0.assignment,
                 dependencies: $0.dependencies, writeScopes: $0.writeScopes, followUpJID: $0.followUpJID)
         }
@@ -1469,7 +1491,7 @@ final class Workspace: ObservableObject {
             mode: request.mode, model: request.model, effort: request.effort, auto: request.auto,
             provider: request.provider, botID: request.botID,
             codexAccess: request.codexAccess ?? library.sessions[i].options.codexAccess,
-            codexFast: request.codexFast ?? library.sessions[i].options.codexFast)
+            codexFast: request.codexFast ?? library.sessions[i].options.codexFast, codexAccount: request.codexAccount)
         library.pending.removeAll { $0.id == request.id }
         focusID += 1
         save()
@@ -1604,6 +1626,7 @@ final class Workspace: ObservableObject {
         if initial.botID == nil {
             if library.selected != nil {
                 initial.codexFast = nil
+                initial.codexAccount = library.defaultCodexAccount
             } else if initial.codexFast != nil {
                 library.defaults.codexFast = nil
             }
@@ -1980,6 +2003,7 @@ final class Workspace: ObservableObject {
                 return
             }
             cmd.proposalSource = source
+            if history.first(where: { $0.jid == source })?.teamProposal?.isPool == true { cmd.swarm = true }
         }
         if library.autoTeam == true, draftMembers.isEmpty, draft.solo != true, steerTo == nil { cmd.autoTeam = true }
         cmd.steerTo = steerTo

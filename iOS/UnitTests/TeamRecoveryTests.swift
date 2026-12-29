@@ -141,3 +141,60 @@ extension TeamRecoveryTests {
         XCTAssertNil(legacy.dependencyNote(for: legacy.members[1]))
     }
 }
+
+extension TeamRecoveryTests {
+    func testRevisionBindsToTheDisplayedAttemptAndCheck() throws {
+        let team = try group("""
+            {"sid":"a","id":"ja","stage":"实现","name":"甲","status":"已完成","running":false,
+             "delivered":true,"changedFiles":["A"],"planStage":1},
+            {"sid":"b","id":"jb","stage":"复核","name":"乙","status":"已完成","running":false,
+             "delivered":true,"changedFiles":["A","B"],"executionHost":"测试主机","revisionTargets":["codex"],"revisionNotes":["A"],
+             "inputSIDs":["a"],"canRevise":true,"revisionCheckID":"latest","previousInputs":["甲"],
+             "affectedBy":["丙"],"attempt":2,"planStage":2}
+            """)
+        let b = team.members[1]
+        XCTAssertEqual(TurnAction.retestDelivery(checkID: "latest").payload(id: b.id),
+                       ["id": .text("jb"), "action": .text("retestDelivery"), "checkID": .text("latest")])
+        XCTAssertEqual(team.stages, [1, 2])
+        XCTAssertEqual(team.overlappingFiles["A"]?.count, 2)
+        XCTAssertNil(team.overlappingFiles["B"])
+        XCTAssertEqual(team.executionDetails(b), ["测试主机 · 第 2 次", "前置成员 · 实现 · 甲", "沿用旧版结果 · 甲", "受影响 · 丙"])
+        let action = try XCTUnwrap(team.revision(for: b, text: "修改", handoff: "codex", checkID: "prior", notes: ["A"]))("r")
+        XCTAssertEqual(action.payload(id: b.id), ["id": .text("jb"), "action": .text("reviseDelivery"),
+            "requestID": .text("r"), "handoff": .text("codex"), "checkID": .text("prior"), "text": .text("修改"), "notes": .notes(["A"])])
+        XCTAssertNil(team.revision(for: b, text: "修改", handoff: "disabled", checkID: nil))
+        let advanced = try group("""
+            {"sid":"b","id":"next","stage":"复核","name":"乙","status":"已完成","running":false,
+             "delivered":true,"canRevise":true}
+            """)
+        XCTAssertNil(advanced.revision(for: b, text: "修改", handoff: "", checkID: "latest"))
+    }
+
+    func testScopePlanWarnsOnlyOnIndependentWritesAndSendsUpdatedIndices() throws {
+        let bytes = Data("""
+            {"members":[{"provider":"a"},{"provider":"b"},{"provider":"c"},{"provider":"d"}],
+             "scopePlan":[{"dependencies":[],"writeScopes":["./Src//UI"]},
+                          {"dependencies":[],"writeScopes":["src/ui/A.swift","Src/UIkit"]},
+                          {"dependencies":[],"writeScopes":["Src"],"readOnly":true},
+                          {"dependencies":[],"writeScopes":[]}]}
+            """.utf8)
+        let proposal = try JSONDecoder().decode(PhoneTeamProposal.self, from: bytes)
+        var rows = try XCTUnwrap(proposal.targets)
+        XCTAssertEqual(Target.writeOverlaps(rows), [.init(first: 0, second: 1, paths: ["src/ui/A.swift"])])
+        rows[1].assignment = "【只读】复核"
+        XCTAssertTrue(Target.writeOverlaps(rows).isEmpty)
+        rows[1].assignment = "修改"
+        rows[1].dependencies = ["3"]
+        rows[3].dependencies = ["0"]
+        XCTAssertTrue(Target.writeOverlaps(rows).isEmpty)
+        XCTAssertNil(Target.crewProblem(rows))
+        let action = TurnAction.startTeam(requestID: "r", scopePlan: PhoneTeamProposal.plan(rows))
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(action.payload(id: "job"))) as? [String: Any])
+        XCTAssertEqual(value["action"] as? String, "startTeam")
+        let scopes = try XCTUnwrap(value["scopePlan"] as? [[String: Any]])
+        XCTAssertEqual(scopes[1]["dependencies"] as? [Int], [3])
+        XCTAssertEqual(scopes[3]["dependencies"] as? [Int], [0])
+        XCTAssertEqual(scopes[0]["writeScopes"] as? [String], ["./Src//UI"])
+        XCTAssertNil(TurnAction.startTeam(requestID: "r", scopePlan: nil).payload(id: "job")["scopePlan"])
+    }
+}

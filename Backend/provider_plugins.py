@@ -77,6 +77,7 @@ def _grok():
         account=cli._grok_account,
         command=cli._grok_command,
         injection=mcp_inject.GROK,
+        reply_env="GROK_MAX_MCP_OUTPUT_BYTES",
     )
 
 
@@ -105,7 +106,7 @@ def _deepseek_quota(*, key):
 
 
 def install():
-    from provider_registry import EFFORTS, Provider, register
+    from provider_registry import CAPABILITIES_VERSION, EFFORTS, Provider, register
 
     shared = dict(tools=True, mcp=True, resume=True, steering=True, usage=True)
     cli = dict(transport="cli", probe=cli_probe, run=cli_run, **shared)
@@ -121,6 +122,16 @@ def install():
         read_quota=_mini_quota,
         quota_source="Claude Code",
         model_context=(("*[1m]", 131_072),),
+        capabilities={
+            "version": CAPABILITIES_VERSION,
+            "instructions": "system",
+            "ask": "queue",
+            "internal_tools": "mcp",
+            "task_channel": "structured",
+            "attachments": "images",
+            "resume": True,
+            "steering": True,
+        },
         **shared,
     ))
     register(Provider(
@@ -133,6 +144,16 @@ def install():
         efforts=EFFORTS,
         read_quota=_codex_quota,
         quota_source="本机 · Codex CLI",
+        capabilities={
+            "version": CAPABILITIES_VERSION,
+            "instructions": "developer",
+            "ask": "native",
+            "internal_tools": "mcp",
+            "task_channel": "structured",
+            "attachments": "images",
+            "resume": True,
+            "steering": True,
+        },
         **cli,
     ))
     register(Provider(
@@ -146,6 +167,16 @@ def install():
         efforts=("none", "low", "medium", "high", "xhigh", "max"),
         read_quota=_agy_quota,
         quota_source="本机 · Antigravity CLI",
+        capabilities={
+            "version": CAPABILITIES_VERSION,
+            "instructions": "system",
+            "ask": "queue",
+            "internal_tools": "mcp",
+            "task_channel": "structured",
+            "attachments": "images",
+            "resume": True,
+            "steering": True,
+        },
         **cli,
     ))
     register(Provider(
@@ -159,6 +190,16 @@ def install():
         read_quota=_grok_quota,
         quota_source="本机 · Grok Build",
         default_off=True,
+        capabilities={
+            "version": CAPABILITIES_VERSION,
+            "instructions": "system",
+            "ask": "queue",
+            "internal_tools": "mcp",
+            "task_channel": "structured",
+            "attachments": "none",
+            "resume": True,
+            "steering": True,
+        },
         **cli,
     ))
     register(Provider(
@@ -174,5 +215,15 @@ def install():
         read_quota=_deepseek_quota,
         quota_source="DeepSeek 官方 API",
         default_off=True,
+        capabilities={
+            "version": CAPABILITIES_VERSION,
+            "instructions": "system",
+            "ask": "queue",
+            "internal_tools": "native",
+            "task_channel": "structured",
+            "attachments": "images",
+            "resume": True,
+            "steering": True,
+        },
         **shared,
     ))

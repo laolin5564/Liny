@@ -36,6 +36,8 @@ function insert(sid, prompt, target, running = false) {
 }
 const existing = id();
 insert(existing, "整理旅行清单", options);
+const template = { id: id(), version: id(), kind: "skill", command: "/skill:trip",
+  source: "项目 · .liny/skills/trip/SKILL.md", description: "制定旅行清单", hint: "目的地" };
 function serve({ method, path, body }, envelope, secret) {
   const url = new URL(path, "https://unit.invalid");
   switch (method + " " + url.pathname) {
@@ -57,9 +59,19 @@ function serve({ method, path, body }, envelope, secret) {
       return { code: nextPair.toString("base64url") };
     case "GET /state":
       return { projects: [project], sessions: [...threads.values()].reverse().map(t => t.session),
-        providers: [provider], bots: [], selected: existing, liny2: true, questions: [], teamPresets: [] };
+        providers: [provider], bots: [], selected: existing, liny2: true, promptTemplates: true, questions: [], teamPresets: [] };
     case "GET /session": return threads.get(url.searchParams.get("id"));
     case "GET /diff": return { text: "长消息".repeat(48000) };
+    case "POST /prompts":
+    case "POST /prompt":
+      assert.equal(secret, device);
+      assert.equal(body.pid, project.id);
+      assert.ok(body.sid === "" || threads.has(body.sid));
+      assert.ok(!("requestID" in body));
+      if (path === "/prompts") return { items: [template] };
+      assert.equal(body.id, template.id);
+      assert.equal(body.version, template.version);
+      return { text: "旅行清单\n" + body.args };
     case "POST /send":
     case "POST /work": {
       const { requestID, sid, pid, prompt, targets } = body;

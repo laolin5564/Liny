@@ -862,26 +862,34 @@ private struct TranscriptStack: View, Equatable {
 
     var body: some View {
         let split = tracking.viewport.tailIndex(in: sections)
-        // The live reply can be hundreds of times taller than a typical turn.
-        // Don't let that one height change estimates for the entire history:
-        // seeking across the transcript can otherwise lay out thousands of rows.
+        // A very tall reply followed by a 17pt spacer can make LazyVStack
+        // repeatedly correct its estimate backwards from the bottom anchor.
+        // Measure the opening turn and end marker directly. Keep their parents
+        // stable as turns arrive, without eagerly mounting an unbounded history.
+        let tail = sections[split...]
+        let direct = 4
         VStack(alignment: .leading, spacing: 12) {
-            if split > 0 || origin != nil {
+            if origin != nil || split > direct {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     history
                     turns(sections[..<split])
                 }
+            } else {
+                turns(sections[..<split])
             }
-            LazyVStack(alignment: .leading, spacing: 12) {
-                turns(sections[split...])
-                ForEach(outbox, id: \.transcriptID) { request in
-                    OutboxItem(request: request, column: column).padding(.top, 16)
-                        .transcriptAnchor(request.transcriptID, tracking)
+            turns(tail.prefix(direct))
+            if tail.count > direct {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    turns(tail.dropFirst(direct))
                 }
-                Color.clear.frame(height: 17)
-                    .background { TranscriptEndMarker(viewport: tracking.viewport) }
-                    .id(TranscriptID.end)
             }
+            ForEach(outbox, id: \.transcriptID) { request in
+                OutboxItem(request: request, column: column).padding(.top, 16)
+                    .transcriptAnchor(request.transcriptID, tracking)
+            }
+            Color.clear.frame(height: 17)
+                .background { TranscriptEndMarker(viewport: tracking.viewport) }
+                .id(TranscriptID.end)
         }
     }
 }
@@ -1127,6 +1135,9 @@ private struct TurnHeader: View {
                 Text(t.person).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     .truncationMode(.middle).layoutPriority(1).help(t.person)
                 if hosting { Text("主持").foregroundStyle(Ink.muted).fixedSize() }
+                if t.agent == "codex", t.codexAccount != nil || ws.activeProfiles.count > 1 {
+                    Text(ws.accountTitle(t.codexAccount)).lineLimit(1).foregroundStyle(Ink.muted)
+                }
                 if t.agent == "codex", t.codexFast == true {
                     Image(systemName: "bolt.fill").foregroundStyle(Ink.fast)
                         .help("本轮已请求快速模式").accessibilityLabel("快速模式")
@@ -1160,6 +1171,34 @@ private struct TurnHeader: View {
     }
 }
 
+private struct ConversationBranchActions: View {
+    let ws: Workspace
+    let turn: Turn
+
+    var body: some View {
+        if turn.canBranchConversation {
+            Button("从这轮分支") { ws.branchConversation(from: turn) }
+                .help("另开对话，发送时引用截至这轮的快照。文件以项目当前内容为准。")
+                .accessibilityIdentifier("turn.branch." + turn.id)
+            let children = ws.conversationBranches(from: turn)
+            if !children.isEmpty {
+                Menu("已有分支（\(children.count)）") {
+                    ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
+                        let draft = String(child.draft.text.prefix(120)).trimmed
+                        let title = child.label.isEmpty ? (draft.isEmpty ? "未发送的草稿" : "草稿 · " + draft.shortened) : child.title
+                        Button("\(index + 1) · \(title)") {
+                            guard ws.library.selected == turn.sid,
+                                ws.conversationBranches(from: turn).contains(where: { $0.id == child.id })
+                            else { return }
+                            ws.select(child.id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct TurnFooter: View {
     let ws: Workspace
     let t: Turn
@@ -1178,7 +1217,10 @@ private struct TurnFooter: View {
                 }.foregroundStyle(Ink.muted).font(.system(size: 12))
             }
             if !t.files.isEmpty { ChangeSummary(turn: t) }
-            if t.done && t.needsReply {
+            if let notice = t.controlNotice, !notice.isEmpty {
+                Text(notice).font(.caption).foregroundStyle(Ink.muted)
+            }
+            if t.needsReply && t.pendingApproval == nil {
                 ForEach(t.inboxQuestions(pid: ws.current?.pid ?? ""), id: \.questionCardKey) { question in
                     QuestionCard(item: question)
                 }
@@ -1296,6 +1338,7 @@ private struct TurnFooter: View {
                     Button("以这条消息新建对话") {
                         if ws.library.selected == t.sid { ws.reuse(t, newThread: true) }
                     }
+                    ConversationBranchActions(ws: ws, turn: t)
                 }
         }
     }
@@ -1422,6 +1465,7 @@ private struct UserMessage: View {
         }
         Button("放回输入框") { reuse() }
         Button("以这条消息新建对话") { reuse(newThread: true) }
+        if steering == nil { ConversationBranchActions(ws: ws, turn: t) }
         if let reply {
             Button("跳到本轮最后一段回复") { jumpToReply(reply) }
         }
@@ -1503,6 +1547,8 @@ private struct GuestReply: View {
         return legacy ? name : turn.memberTitle(item, name: name)
     }
     private func status(_ guest: String, conflict: Bool) -> String {
+        if item.isUnclaimed { return "任务待领取" }
+        if item.movedTo != nil { return "\(guest) 继续执行，结果稍后交回" }
         if item.isWaitingForMember { return "\(guest) 等待前置任务" }
         if conflict { return "\(guest) 已回复 · 合并有冲突" }
         return switch item.state {
@@ -1533,7 +1579,7 @@ private struct GuestReply: View {
                 Text(status).font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(item.state == "error" ? Ink.amber : Ink.text)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true).layoutPriority(1)
-                if item.isWaitingForMember {
+                if item.isWaitingForMember || item.isUnclaimed || item.movedTo != nil {
                     Image(systemName: "clock").foregroundStyle(Ink.muted)
                 } else if item.state == "busy" {
                     Waiting(size: 10)

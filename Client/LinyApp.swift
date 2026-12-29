@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         Workspace.shared.boot()
+        if let message = AppUpdater.shared.launched() { Workspace.shared.tell(message) }
+        AppUpdater.shared.start()
         NSApp.activate(ignoringOtherApps: true)
     }
     func applicationDidBecomeActive(_ notification: Notification) { Workspace.shared.resume() }
@@ -56,6 +58,14 @@ struct LinyApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1210, height: 810)
         .commands {
+            CommandGroup(after: .appInfo) {
+                if AppUpdater.shared.enabled {
+                    Button("检查更新…") {
+                        ws.updateOpen = true
+                        AppUpdater.shared.check()
+                    }
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新对话") { ws.newConversation() }.keyboardShortcut("n")
                 Button("导入项目与会话…") { ws.showDiscovery() }

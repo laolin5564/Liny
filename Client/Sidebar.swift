@@ -299,6 +299,12 @@ private final class SidebarIndex {
 struct Sidebar: View {
     @EnvironmentObject private var ws: Workspace
     @FocusState private var searching: Bool
+    private struct TreeTarget: Identifiable {
+        let project: Project
+        var initialSelection: String?
+        var id: String { project.id }
+    }
+    @State private var tree: TreeTarget?
     @State private var recentLimits: [Project.ID: Int] = [:]
     private let pageSize = 5
     private struct SearchRequest: Equatable {
@@ -318,6 +324,9 @@ struct Sidebar: View {
 
     var body: some View {
         ScrollViewReader { reader in sidebar(reader) }
+            .sheet(item: $tree) { target in
+                ConversationTreeView(ws: ws, project: target.project, initialSelection: target.initialSelection)
+            }
     }
 
     private func sidebar(_ reader: ScrollViewProxy) -> some View {
@@ -637,9 +646,10 @@ struct Sidebar: View {
                 let recentCount = items.count - pinnedCount
                 let limit = recentLimits[project.id] ?? pageSize
                 let visibleCount = pinnedCount + limit
-                FolderHeader(ws: ws, project: project, current: project.id == currentProject, items: items) {
-                    openUnread(in: project.id)
-                }.equatable().id(project.id)
+                FolderHeader(
+                    ws: ws, project: project, current: project.id == currentProject, items: items,
+                    openUnread: { openUnread(in: project.id) }, openTree: { tree = TreeTarget(project: project) }
+                ).equatable().id(project.id)
                     .onChange(of: project.folded ? 0 : recentCount, initial: true) { _, count in
                         if count < limit && limit > pageSize {
                             recentLimits[project.id] = count > pageSize ? count : nil
@@ -647,8 +657,10 @@ struct Sidebar: View {
                     }
                 if !project.folded {
                     ForEach(items.prefix(visibleCount)) { session in
-                        SessionRow(ws: ws, item: SidebarLabel(session, in: ws, index: index), scroll: $scroll)
-                            .equatable().id(session.id)
+                        SessionRow(ws: ws, item: SidebarLabel(session, in: ws, index: index), scroll: $scroll) {
+                            let id = ws.selectedProjectRowID == session.id ? ws.library.selected : session.id
+                            tree = TreeTarget(project: project, initialSelection: id)
+                        }.equatable().id(session.id)
                     }
                     if let location, location.project.id == project.id, location.index >= visibleCount {
                         // Keep the normal page intact when a tab or search opens an older conversation.
@@ -803,6 +815,7 @@ struct Sidebar: View {
         let connected = agents.lazy.filter(\.available).count
         let status = agents.isEmpty ? "未启用智能体" : "\(connected)/\(agents.count) 已连接"
         return VStack(spacing: 5) {
+            UpdateNotice(updater: .shared) { ws.updateOpen = true }
             Button {
                 ws.archivedOpen = true
             } label: {
@@ -874,6 +887,7 @@ private struct FolderHeader: View, Equatable {
     let current: Bool
     let items: [Conversation]
     let openUnread: () -> Void
+    let openTree: () -> Void
     @State private var hover = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -919,6 +933,9 @@ private struct FolderHeader: View, Equatable {
                     .accessibilityValue("\(project.name)，\(unread) 个未读对话")
                     .help("打开首个未读对话，共 \(unread) 个，小组按一个对话计")
             }
+            IconAction("arrow.triangle.branch", "会话树", size: 13, length: 24, action: openTree)
+                .accessibilityIdentifier("sidebar.tree." + project.id)
+                .opacity(hover ? 1 : 0.82)
             IconAction("plus", "在此项目新建对话", size: 12, length: 24) { ws.newConversation(project.id) }
                 .opacity(hover ? 1 : 0.82)
         }.padding(.trailing, 5)
@@ -931,6 +948,7 @@ private struct FolderHeader: View, Equatable {
             .help(project.path)
             .contextMenu {
                 Button("新对话") { ws.newConversation(project.id) }
+                Button("会话树", action: openTree)
                 Button("在 Cursor 中打开") { ws.openInCursor(project.url) }
                 Button("在 Finder 中显示") { ws.reveal(project.url) }
                 Button("复制项目路径") { ws.copy(project.path) }
@@ -996,6 +1014,7 @@ private struct SessionRow: View, Equatable {
     let ws: Workspace
     let item: SidebarLabel
     @Binding var scroll: SidebarScroll
+    let openTree: () -> Void
     @State private var over = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -1114,6 +1133,7 @@ private struct SessionRow: View, Equatable {
                 Button("整组标为已读") { ws.markTeamRead(team) }
             }
         }
+        Button("会话树", action: openTree)
         Button("重新命名") { ws.renameID = item.id }
         Button(pinTitle) { ws.toggleProjectPin(item.id) }
         if let team = item.team {

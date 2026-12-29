@@ -2,16 +2,25 @@
 """Sign Liny inside out and check that macOS can recognise the next build."""
 
 import argparse
+import contextlib
 import plistlib
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 CODESIGN = "/usr/bin/codesign"
+SECURITY = "/usr/bin/security"
 BUNDLE = "cn.laolin.minicode"
 PIN = Path.home() / ".config/liny/local-signing.sha1"
+# Certificate of the Mac packages on GitHub. Installed copies only update to builds signed
+# with it, so replacing it cuts all of them off. The key itself never enters the source.
+PUBLIC = "05d67e677785b12fafaee193e7ac90fdfe661a3b"
+PUBLIC_KEY = Path.home() / ".config/liny/public-signing"
+STYLES = ("release", "public", "community", "debug")
+ADHOC = ("community", "debug")
 PARTS = (
     ("Contents/Helpers/LinyVision", ".vision"),
     ("Contents/Helpers/MiniEngine", ".worker"),
@@ -19,7 +28,9 @@ PARTS = (
 )
 
 
-def identity():
+def identity(style="release"):
+    if style == "public":
+        return PUBLIC
     try:
         value = PIN.read_text().strip().lower()
     except OSError as exc:
@@ -36,8 +47,38 @@ def codesign(*args):
     return result.stderr + result.stdout
 
 
-def bundle_id(app, debug):
-    expected = BUNDLE + (".qa" if debug else "")
+def security(command):
+    # Arguments are visible to every local process, so passwords go through stdin.
+    result = subprocess.run([SECURITY, "-i"], input=command + "\n", capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError("公开版签名身份无法打开。" + result.stderr.strip())
+
+
+@contextlib.contextmanager
+def signer(style):
+    """Signing options for codesign. The public key only sits in a keychain while it is in use."""
+    if style != "public":
+        yield ("--sign", "-" if style in ADHOC else identity())
+        return
+    try:
+        password = (PUBLIC_KEY / "password").read_text().strip()
+    except OSError as exc:
+        raise ValueError(f"缺少公开版签名身份，请从备份恢复 {PUBLIC_KEY}。") from exc
+    with tempfile.TemporaryDirectory(prefix="liny-sign-") as folder:
+        chain = Path(folder) / "signing.keychain-db"
+        lock = secrets.token_hex(24)
+        security(f'create-keychain -p {lock} "{chain}"')
+        try:
+            security(f'import "{PUBLIC_KEY / "identity.p12"}" -k "{chain}" -P {password} -T {CODESIGN}')
+            # Without this, macOS asks for a password before codesign may use the key.
+            security(f'set-key-partition-list -S apple-tool:,apple: -s -k {lock} "{chain}"')
+            yield ("--keychain", chain, "--sign", PUBLIC)
+        finally:
+            security(f'delete-keychain "{chain}"')
+
+
+def bundle_id(app, style):
+    expected = BUNDLE + (".qa" if style == "debug" else "")
     with (app / "Contents/Info.plist").open("rb") as stream:
         actual = plistlib.load(stream).get("CFBundleIdentifier")
     if actual != expected:
@@ -45,20 +86,19 @@ def bundle_id(app, debug):
     return expected
 
 
-def sign(app, debug=False, *, community=False):
-    prefix = bundle_id(app, debug)
-    signer = "-" if debug or community else identity()
-    for path, suffix in PARTS:
-        codesign(
-            "--force",
-            "--sign",
-            signer,
-            "--timestamp=none",
-            "--identifier",
-            prefix + suffix,
-            app / path,
-        )
-    verify(app, debug, community=community)
+def sign(app, style="release"):
+    prefix = bundle_id(app, style)
+    with signer(style) as options:
+        for path, suffix in PARTS:
+            codesign(
+                "--force",
+                *options,
+                "--timestamp=none",
+                "--identifier",
+                prefix + suffix,
+                app / path,
+            )
+    verify(app, style)
 
 
 def requirement(part):
@@ -93,12 +133,12 @@ def verify_contents(app):
             codesign("--verify", "--deep", "--strict", clean)
 
 
-def verify(app, debug=False, *, community=False):
-    prefix = bundle_id(app, debug)
+def verify(app, style="release"):
+    prefix = bundle_id(app, style)
     verify_contents(app)
-    if debug or community:
+    if style in ADHOC:
         return
-    pin = identity()
+    pin = identity(style)
     for path, suffix in PARTS:
         item = app / path
         # Signature integrity alone also passes for ad hoc builds. Check both
@@ -111,9 +151,9 @@ def verify(app, debug=False, *, community=False):
             )
 
 
-def compare(previous, current):
-    verify(previous)
-    verify(current)
+def compare(previous, current, style="release"):
+    verify(previous, style)
+    verify(current, style)
     for path, suffix in PARTS:
         old, new = previous / path, current / path
         codesign("--verify", "-R=" + requirement(old), new)
@@ -122,24 +162,22 @@ def compare(previous, current):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Liny 本机签名和更新校验")
+    parser = argparse.ArgumentParser(description="Liny 签名和更新校验")
     parser.add_argument("operation", choices=("sign", "verify", "compare"))
     parser.add_argument("app", type=Path)
     parser.add_argument("update", type=Path, nargs="?")
-    style = parser.add_mutually_exclusive_group()
-    style.add_argument("--debug", action="store_true")
-    style.add_argument("--community", action="store_true")
+    parser.add_argument("--style", choices=STYLES, default="release")
     args = parser.parse_args()
     try:
         if args.operation == "compare":
-            if args.debug or args.community or not args.update:
-                parser.error("compare 需要两个正式版应用路径。")
-            compare(args.app, args.update)
+            if args.style in ADHOC or not args.update:
+                parser.error("compare 需要两个固定签名的应用路径。")
+            compare(args.app, args.update, args.style)
         else:
             if args.update:
                 parser.error("仅 compare 支持第二个路径。")
             action = sign if args.operation == "sign" else verify
-            action(args.app, args.debug, community=args.community)
+            action(args.app, args.style)
     except (ValueError, OSError, plistlib.InvalidFileException) as exc:
         sys.exit(f"Liny 签名检查失败。{exc}")
 

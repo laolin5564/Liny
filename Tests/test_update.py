@@ -28,7 +28,8 @@ class PublishTests(unittest.TestCase):
         self.info = {"CFBundleVersion": "37", "CFBundleShortVersionString": "2.3.0",
                      "LSMinimumSystemVersion": "14.0", "LinyUpdateURL": URL}
         self.enterContext(patch.object(update, "CONFIG", self.config))
-        self.enterContext(patch.object(update, "inspect", lambda archive, url: self.info))
+        self.inspected = []
+        self.enterContext(patch.object(update, "inspect", lambda *args: self.inspected.append(args) or self.info))
         self.enterContext(patch.object(update, "fetch", self.fetch))
         self.real_run = subprocess.run
         self.enterContext(patch.object(update.subprocess, "run", self.ssh))
@@ -89,6 +90,22 @@ class PublishTests(unittest.TestCase):
             update.store("nas", path, "archive", "a" * 64, "none", "now", b"cut")
         self.assertEqual(self.live()["build"], "37")
         self.assertEqual(len(list(self.public.iterdir())), 2)
+
+    def test_github_manifest_needs_no_server_and_names_its_own_release(self):
+        self.config.unlink()
+        archive = self.root / "Liny-2.3.0-macOS-arm64.zip"
+        archive.write_bytes(b"public archive")
+        release = update.github(archive, " 说明 \n")
+        self.assertEqual(self.inspected, [(archive, update.address("public"), "public")])
+        self.assertEqual(release["url"], "https://github.com/laolin5564/Liny/releases/download/v2.3.0/" + archive.name)
+        self.assertEqual((release["build"], release["size"], release["notes"]), ("37", 14, "说明"))
+        self.assertEqual(release["sha256"], hashlib.sha256(b"public archive").hexdigest())
+        self.assertRegex(release["desktop"], r"^\d+\.\d+\.\d+$")
+        with patch.object(update, "fetch", lambda url: update.encode(release)):
+            with self.assertRaisesRegex(ValueError, "构建号须更大"):
+                update.github(archive, "说明")
+            self.info["CFBundleVersion"] = "38"
+            self.assertEqual(update.github(archive, "说明")["build"], "38")
 
     def test_config_requires_a_plain_https_address(self):
         self.assertEqual(update.config()[0], URL)

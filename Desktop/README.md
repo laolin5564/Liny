@@ -6,20 +6,24 @@
 
 ## 选择安装包
 
-| 电脑 | 2.2.1 安装包 | 如何打开 |
+| 电脑 | 2.2.2 安装包 | 如何打开 |
 | --- | --- | --- |
-| Windows x64 或 ARM64 | `Liny-2.2.1-Windows-架构-setup.exe` | 按系统架构选择，运行安装器后从开始菜单打开。装在当前用户目录，卸载保留资料库。 |
-| Windows 免安装 | `Liny-2.2.1-Windows-架构-portable.zip` | 解压整个文件夹，再双击 `Liny.exe`。免安装版和安装版共用当前用户的资料库。 |
-| Ubuntu 或 Debian | `liny_2.2.1_amd64.deb` 或 `liny_2.2.1_arm64.deb` | 在下载目录运行下方命令。可在应用程序菜单或终端中启动。 |
-| 其他 glibc Linux 桌面 | `Liny-2.2.1-Linux-架构.tar.gz` | 解压后运行 `./Liny/liny`。系统要有 GTK、NSS 等图形运行库，且允许 Chromium 使用用户命名空间。 |
+| Windows x64 或 ARM64 | `Liny-2.2.2-Windows-架构-setup.exe` | 按系统架构选择，运行安装器后从开始菜单打开。装在当前用户目录，卸载保留资料库。 |
+| Windows 免安装 | `Liny-2.2.2-Windows-架构-portable.zip` | 解压整个文件夹，再双击 `Liny.exe`。免安装版和安装版共用当前用户的资料库。 |
+| Ubuntu 或 Debian | `liny_2.2.2_amd64.deb` 或 `liny_2.2.2_arm64.deb` | 在下载目录运行下方命令。可在应用程序菜单或终端中启动。 |
+| 其他 glibc Linux 桌面 | `Liny-2.2.2-Linux-架构.tar.gz` | 解压后运行 `./Liny/liny`。系统要有 GTK、NSS 等图形运行库，且允许 Chromium 使用用户命名空间。 |
 
 ```sh
 dpkg --print-architecture
-sudo apt install "./liny_2.2.1_$(dpkg --print-architecture).deb"
+sudo apt install "./liny_2.2.2_$(dpkg --print-architecture).deb"
 liny
 ```
 
 常见 Intel、AMD 64 位电脑对应 x64 或 amd64。ARM 电脑对应 arm64。Ubuntu 优先用 deb 包，它会声明依赖并安装 Chromium 沙箱辅助程序。Windows 包没有 Authenticode 签名。可用 PowerShell 的 `Get-FileHash` 或 Linux 的 `sha256sum` 核对分发目录中的 `SHA256SUMS`。
+
+有新版本时，侧栏底部会出现「有新版本」，点一下在浏览器中打开下载页。直接安装新版即可，会话和设置会保留。免安装版先退出 Liny，再用新文件夹替换旧文件夹。
+
+安装包启动后每 6 小时向 GitHub 查询一次新版本，不发送项目和账号信息。在「模型与设置 → 通用设置」可以关闭自动检查，也可以随时手动检查。
 
 ## 从第一个模型开始
 

@@ -1,5 +1,5 @@
 'use strict';
-const {app, BrowserWindow, Menu, shell, clipboard, ipcMain, dialog, safeStorage, nativeTheme, session} = require('electron');
+const {app, BrowserWindow, Menu, shell, clipboard, ipcMain, dialog, safeStorage, nativeTheme, net, session} = require('electron');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 const {Workspace} = require('./lib/workspace.cjs');
@@ -7,11 +7,12 @@ const {Phone} = require('./lib/phone.cjs');
 const {search} = require('./lib/search.cjs');
 const {promptTemplates} = require('./lib/prompt-templates.cjs');
 const {Studio}=require('./lib/studio.cjs');
+const {Updates,RELEASES}=require('./lib/updates.cjs');
 const official = require('./lib/official.cjs');
 
 const page=path.join(__dirname,'renderer','index.html');
 const promptDefaults=path.join(__dirname,app.isPackaged ? 'PromptDefaults' : '../Resources/PromptDefaults');
-let studio,window,ws,phone,pending,fetching,searching,previewing,closing=false;
+let studio,window,ws,phone,updates,pending,fetching,searching,previewing,closing=false;
 function changed() {
   if (pending) return;
   pending=setTimeout(()=>{
@@ -27,7 +28,7 @@ async function dispatch(command, arg = {}) {
     case 'state': {
       const result=ws.desktopState(arg);
       if (result.partial) return result;
-      return {...result,phone:phone.info(),version:app.getVersion(),platform:process.platform};
+      return {...result,phone:phone.info(),update:updates.info(),version:app.getVersion(),platform:process.platform};
     }
     case 'search': {
       searching?.abort();
@@ -105,6 +106,12 @@ async function dispatch(command, arg = {}) {
       nativeTheme.themeSource=ws.data.theme;
       return;
     case 'showData': await shell.openPath(ws.store.root);return;
+    case 'updateCheck': return updates.check();
+    case 'updateAutomatic': return ws.setUpdateChecks(arg.on);
+    case 'updatePage':
+      try { await shell.openExternal(RELEASES); }
+      catch { throw Error('无法打开浏览器，请访问 '+RELEASES); }
+      return;
     case 'phoneConfigure': return phone.configure(arg);
     case 'phoneRelay': return phone.setupRelay(arg.token,arg.address);
     case 'pair': return phone.pair();
@@ -147,6 +154,8 @@ async function boot() {
   });
   nativeTheme.themeSource=ws.data.theme;
   phone=new Phone(ws);
+  updates=new Updates({version:app.getVersion(),fetch:(...request)=>net.fetch(...request),
+    automatic:()=>ws.data.updateChecks,changed:()=>ws.emit(false)});
   ipcMain.handle('liny',async(event,command,arg)=>{
     try {
       if (event.sender !== window?.webContents || event.senderFrame!==window.webContents.mainFrame ||
@@ -158,6 +167,7 @@ async function boot() {
   });
   openWindow();
   void ws.refresh();
+  if (app.isPackaged) updates.start();
   void phone.start().catch(()=>{phone.error='请检查原连接地址和系统权限。';ws.emit(false);});
   app.on('before-quit',event=>{
     if (closing) return;
@@ -167,6 +177,7 @@ async function boot() {
     searching?.abort();
     previewing?.abort();
     studio.close();
+    updates.stop();
     phone.stop();
     ws.close().finally(()=>app.quit());
   });

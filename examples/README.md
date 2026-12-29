@@ -1,6 +1,6 @@
 # 让 Liny 把 Hello 改成中文
 
-[下载演示包](https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Demo.zip) · [桌面安装包](https://github.com/laolin5564/Liny/releases/tag/v2.2.1) · [English](#english)
+[下载演示包](https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Demo.zip) · [桌面安装包](https://github.com/laolin5564/Liny/releases/tag/v2.2.2) · [English](#english)
 
 演示用两个名字模拟两种模型。回复来自本地脚本，文件操作由你安装的 Liny 执行。你能在编辑器里观察合并前后的文件内容，也能在 [demo.mjs](demo.mjs) 里看到每个工具调用是怎么提出的。
 

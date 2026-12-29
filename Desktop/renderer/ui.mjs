@@ -2,7 +2,7 @@ import {createElement, GitBranch, Search, Settings2, Smartphone, SquarePen, Fold
   FolderOpen, Blocks, Box, ChevronDown, UsersRound, Square, ArrowUp, Plus, X, Check, MoreHorizontal, Pin,
   ArrowLeft, RefreshCw, Server, Cpu, Monitor, ChevronRight, MessageSquare, Copy, Pencil, Trash2, Archive,
   Terminal, Unplug, ScanLine, Globe, FileCode2, Undo2, AlertCircle, CheckCircle2, LoaderCircle, Wifi, ShieldCheck,
-  Sun, Moon, Laptop, ArrowDown, BookOpen, Folder, Activity, CircleHelp, Circle, BadgeCheck, Save, ClipboardCopy, Zap} from 'lucide';
+  Sun, Moon, Laptop, ArrowDown, BookOpen, Folder, Activity, CircleHelp, Circle, BadgeCheck, Save, ClipboardCopy, Zap, Download} from 'lucide';
 import {renderMarkdown} from './markdown.mjs';
 import DOMPurify from 'dompurify';
 import {Drafts} from './drafts.mjs';
@@ -53,7 +53,7 @@ const icons = {GitBranch, Search, Settings2, Smartphone, SquarePen, FolderPlus, 
   FolderOpen, Blocks, Box, ChevronDown, UsersRound, Square, ArrowUp, Plus, X, Check, MoreHorizontal, Pin,
   ArrowLeft, RefreshCw, Server, Cpu, Monitor, ChevronRight, MessageSquare, Copy, Pencil, Trash2, Archive,
   Terminal, Unplug, ScanLine, Globe, FileCode2, Undo2, AlertCircle, CheckCircle2, LoaderCircle, Wifi, ShieldCheck,
-  Sun, Moon, Laptop, ArrowDown, BookOpen, Folder, Activity, CircleHelp, Circle, BadgeCheck, Save, ClipboardCopy, Zap};
+  Sun, Moon, Laptop, ArrowDown, BookOpen, Folder, Activity, CircleHelp, Circle, BadgeCheck, Save, ClipboardCopy, Zap, Download};
 const icon = (name,size=17) => createElement(icons[name],{width:size,height:size,'stroke-width':1.85,'aria-hidden':'true'});
 const $ = id=>scope.getElementById(id);
 for (const target of scope.querySelectorAll('[data-icon]')) target.prepend(icon(target.dataset.icon.split('-')
@@ -385,6 +385,7 @@ async function refreshAll() {
     }
     if (page==='models' && $('dialog').open) renderSettings();
     if (page==='phone' && $('dialog').open) phoneStatus();
+    if (page==='general' && $('dialog').open) updateStatus();
     if (page==='find' && $('dialog').open) updateFind?.();
   } while (dirty);
 }
@@ -639,6 +640,8 @@ function render() {
     enabled().some(p=>p.available)?'直接开始对话，或打开项目让模型读取和修改代码。':'连接已登录的客户端，或添加自己的模型 API。';
   const device=S.phone;
   $('phone-status').className=device.online?'unread':'';
+  $('update').hidden=!S.update.latest;
+  $('update-version').textContent=S.update.latest;
   const error=!row?(enabled().length?'请选择一个模型':'连接模型后就可以发送消息'):!row.enabled?'请选择已启用的服务':row.kind==='cli' && !row.available?row.message:'';
   const full=mode==='agent' && picks.some(p=>isCodex(p.provider));
   $('hint').textContent=error || (!folder ? '自由对话不关联本机项目' : mode==='ask'?'问答模式不合并文件':mode==='edit'?'在副本中编辑项目文件':'开发模式可执行本机命令') + (full?' · Codex 完全权限':'');
@@ -1190,6 +1193,18 @@ function settings(section='models') {
   open('dialog',wrap);
   renderSettings();
 }
+// Only this text changes while the page is open. The other controls keep their focus.
+function updateStatus() {
+  const {phase,latest}=S.update,note=$('update-note'),button=$('update-action');
+  if (!note) return;
+  note.textContent=phase==='checking'?'正在检查更新…':phase==='failed'?'无法连接 GitHub，请检查网络后重试。':
+    latest?'Liny '+latest+' 可以更新，当前版本 '+S.version+'。下载安装后，会话和设置会保留。':
+    phase==='current'?'已是最新版本。':'当前版本 '+S.version+'。';
+  const title=latest?'打开下载页':phase==='checking'?'检查中…':'检查更新';
+  button.textContent=button.title=title;
+  button.setAttribute('aria-label',title);
+  button.disabled=!latest && phase==='checking';
+}
 function renderSettings() {
   const pane=$('settings-body');
   if (!pane) return;
@@ -1205,15 +1220,22 @@ function renderSettings() {
         notify(error);
       }
     };
+    const note=el('p','muted'),release=btn('soft','检查更新',()=>call(S.update.latest?'updatePage':'updateCheck'));
+    note.id='update-note';note.setAttribute('role','status');release.id='update-action';
+    const checks=toggle(S.update.automatic,'自动检查更新',on=>call('updateAutomatic',{on}));
     pane.replaceChildren(el('h2','','通用设置'),field('外观',choice),
       el('section','block',el('strong','','本机资料'),el('p','muted','项目列表、会话、设置和用于撤回的文件保存在这台电脑。'),
         btn('soft','打开资料库',()=>call('showData'),icon('FolderOpen'),'打开资料库')),
+      el('section','block',el('div','row',el('strong','grow','软件更新'),release),note,
+        el('label','row',el('span','grow','自动检查更新'),checks),
+        el('small','','启动后每 6 小时向 GitHub 查询一次新版本，不发送项目和账号信息。')),
       el('section','block',el('strong','','快捷键'),
         ...[['新建对话','Ctrl + N'],['打开项目','Ctrl + O'],['搜索全部对话','Ctrl + F / Ctrl + K'],
           ['查找当前对话','Ctrl + Shift + F'],['手机控制','Ctrl + Shift + M'],
           ['模型与设置','Ctrl + ,'],['切换侧栏','Ctrl + B'],['输入换行','Shift + Enter']].map(([name,key])=>
           el('div','row',el('span','grow',name),el('kbd','',key)))),
       el('small','muted','Liny '+S.version+'  ·  '+(S.platform==='win32'?'Windows':'Linux')+'  ·  MIT License'));
+    updateStatus();
     return;
   }
   const position=pane.scrollTop;
@@ -1786,6 +1808,7 @@ go('new',()=>changeSession(''));
 go('folder',addProject);go('choose-folder',addProject);
 go('location',()=>call('showProject',{id:project}));
 go('settings',()=>settings());go('model-settings',()=>settings());go('choose-model',()=>settings());
+go('update',()=>call('updatePage'));
 go('phones',()=>settings('phone'));go('team',()=>picker(true));go('target',()=>!picks.length && !enabled().some(p=>p.available)?settings():picker());
 go('codex-fast',()=>{
   if (!picks.some(fastFor)) return;

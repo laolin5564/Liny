@@ -1,5 +1,6 @@
 #!/bin/bash
-# Usage: tools/build.sh <output directory> [community|release|debug]
+# Usage: tools/build.sh <output directory> [community|public|release|debug]
+# release updates from the private server, public from GitHub. Each needs its own signing identity.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo="$PWD"
@@ -9,13 +10,13 @@ if [[ -z "$style" ]]; then
   if [[ -f "$HOME/.config/liny/local-signing.sha1" ]]; then style=release; else style=community; fi
 fi
 case "$style" in
-  community|debug|release) ;;
-  *) echo '请选择 community、release 或 debug。' >&2; exit 2 ;;
+  community|public|debug|release) ;;
+  *) echo '请选择 community、public、release 或 debug。' >&2; exit 2 ;;
 esac
 cache="${MINICODE_BUILD_CACHE:-$repo/.build}"
-# Without the address this release could never receive the next one. Fail before the long build.
+# Without the address this build could never receive the next one. Fail before the long build.
 updates=""
-if [[ "$style" == release ]]; then updates="$(python3 -B tools/update.py address)"; fi
+if [[ "$style" == release || "$style" == public ]]; then updates="$(python3 -B tools/update.py address "$style")"; fi
 mkdir -p "$target" "$cache"
 target="$(cd "$target" && pwd)"
 cache="$(cd "$cache" && pwd)"
@@ -41,12 +42,9 @@ if [[ "$style" == release ]]; then
 fi
 name=Liny
 options=(-O -whole-module-optimization)
-signOptions=()
-if [[ "$style" == "community" ]]; then signOptions=(--community); fi
 if [[ "$style" == "debug" ]]; then
   options=(-Onone -D DEBUG)
   name=LinyQA
-  signOptions=(--debug)
 fi
 app="$tmp/$name.app"
 mkdir -p "$app/Contents"/{MacOS,Resources,Helpers}
@@ -67,7 +65,7 @@ if [[ ! -f "$cache/AppIcon.icns" || tools/icon.swift -nt "$cache/AppIcon.icns" ]
 fi
 cp -X "$cache/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 # Source distributions use the built-in SF Symbols. Private builds may supply their own artwork.
-if [[ "$style" != community ]]; then
+if [[ "$style" == release || "$style" == debug ]]; then
   for image in Resources/QuotaLogos/Quota*.{svg,png}; do
     if [[ -f "$image" ]]; then cp -X "$image" "$app/Contents/Resources/"; fi
   done
@@ -102,14 +100,14 @@ if [[ "$style" == release ]]; then
 else
   compile_client
 fi
-python3 -B tools/signing.py sign "$app" ${signOptions[@]+"${signOptions[@]}"}
+python3 -B tools/signing.py sign "$app" --style "$style"
 if [[ -e "$target/$name.app" ]]; then
   existing=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/$name.app/Contents/Info.plist")
   fresh=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")
   [[ "$existing" == "$fresh" && "$existing" == cn.laolin.minicode* ]] || { echo '输出位置已有不同的应用。'; exit 1; }
   mv "$target/$name.app" "$tmp/old.app"
 fi
-if ! ditto --norsrc --noextattr "$app" "$target/$name.app" || ! python3 -B tools/signing.py verify "$target/$name.app" ${signOptions[@]+"${signOptions[@]}"}; then
+if ! ditto --norsrc --noextattr "$app" "$target/$name.app" || ! python3 -B tools/signing.py verify "$target/$name.app" --style "$style"; then
   if [[ -d "$tmp/old.app" ]]; then
     [[ ! -e "$target/$name.app" ]] || mv "$target/$name.app" "$tmp/incomplete.app"
     mv "$tmp/old.app" "$target/$name.app"
@@ -120,4 +118,7 @@ if [[ "$style" == release ]]; then
   cp "$tmp/build-inputs.sha256" "$tmp/full.log" "$target/"
 fi
 echo "Built $target/$name.app"
-if [[ -n "$updates" ]]; then echo "归档后用 tools/update.py publish 发布到更新服务器，步骤见 docs/Update.md。"; fi
+case "$style" in
+  release) echo "归档后用 tools/update.py publish 发布到更新服务器。" ;;
+  public) echo "归档后用 tools/update.py github 生成 latest.json，和安装包一起附到 GitHub 发布页。" ;;
+esac

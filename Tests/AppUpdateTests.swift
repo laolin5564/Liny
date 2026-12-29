@@ -5,6 +5,7 @@ import Security
 @main
 struct AppUpdateTests {
     static let app = "cn.laolin.minicode"
+    static let feed = URL(string: "https://example.test/app/latest/")!
 
     static func main() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("liny-update-\(UUID().uuidString)")
@@ -40,19 +41,31 @@ struct AppUpdateTests {
     }
 
     static func testManifest() throws {
-        let release = try UpdateRelease.read(manifest(), app: app)
-        precondition(release.file == String(repeating: "a", count: 64) + ".zip" && release.published == nil)
+        let release = try UpdateRelease.read(manifest(), app: app, feed: feed)
+        let file = String(repeating: "a", count: 64) + ".zip"
+        precondition(release.file == file && release.published == nil)
+        precondition(release.archive(from: feed).absoluteString == "https://example.test/app/latest/\(file)")
+        // Releases on GitHub name their own archive. Fields for other platforms are ignored.
+        let link = "https://example.test/app/v2.3.0/Liny-2.3.0-macOS-arm64.zip"
+        let hosted = try UpdateRelease.read(manifest { $0["url"] = link; $0["desktop"] = "2.3.0" }, app: app, feed: feed)
+        precondition(hosted.archive(from: feed).absoluteString == link && hosted.file == file)
         let broken: [(inout [String: Any]) -> Void] = [
             { $0["app"] = "other" }, { $0["build"] = "new" }, { $0["size"] = 0 }, { $0["size"] = 3_000_000_000 },
             { $0["sha256"] = "../" + String(repeating: "a", count: 61) }, { $0["sha256"] = "aa" },
             { $0["notes"] = nil }, { $0["minimumSystem"] = "" },
+            { $0["url"] = "http://example.test/Liny.zip" }, { $0["url"] = "https://other.test/Liny.zip" },
+            { $0["url"] = "https://example.test:8443/Liny.zip" }, { $0["url"] = "https://a:b@example.test/Liny.zip" },
+            { $0["url"] = "Liny.zip" }, { $0["url"] = "file:///tmp/Liny.zip" },
         ]
-        for change in broken { precondition(fails { _ = try UpdateRelease.read(manifest(change), app: app) }) }
-        precondition(fails { _ = try UpdateRelease.read(Data("<html>".utf8), app: app) })
+        for change in broken {
+            precondition(fails { _ = try UpdateRelease.read(manifest(change), app: app, feed: feed) })
+        }
+        precondition(fails { _ = try UpdateRelease.read(Data("<html>".utf8), app: app, feed: feed) })
     }
 
     static func testAddress() {
         precondition(AppUpdater.feed("https://example.test:18443/updates/") != nil)
+        precondition(AppUpdater.feed("https://github.com/laolin5564/Liny/releases/latest/download/") != nil)
         precondition(AppUpdater.feed("http://localhost:8000/") != nil)
         for value in [nil, "", "http://example.test/", "https://example.test/updates", "https://a:b@example.test/",
             "https://example.test/?a/", "file:///tmp/"] as [String?]
@@ -86,7 +99,7 @@ struct AppUpdateTests {
         let zip = folder.appendingPathComponent("Liny.zip")
         precondition(run("/usr/bin/ditto", "-c", "-k", "--keepParent", source.path, zip.path) == 0)
         var release = try UpdateRelease.read(
-            manifest { $0["sha256"] = try! UpdateFiles.digest(zip) }, app: app)
+            manifest { $0["sha256"] = try! UpdateFiles.digest(zip) }, app: app, feed: feed)
         let rule = "identifier \"\(app)\""
 
         let staged = try files.stage(zip, release: release, requirement: rule)

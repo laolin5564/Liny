@@ -244,6 +244,7 @@ class Workspace {
     if (!['system','light','dark'].includes(theme)) throw Error('无法识别这个外观选项。');
     this.saveFields([this.data,{theme}]);
   }
+  setUpdateChecks(on) { this.saveFields([this.data,{updateChecks:!!on}]); }
   emit(save=true, stream=null) {
     if (save) {
       this.store.save();

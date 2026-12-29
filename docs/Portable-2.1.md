@@ -47,7 +47,14 @@
 - 桌面应用标识 `cn.laolin.minicode`、iPhone 应用标识 `cn.laolin.minicode.ios`、桌面资料库 `~/Library/Application Support/MiniCode` 和 Claude 目录 `~/.local/share/minicode/v1` 保持不变。退出旧版本再打开新版。
 - 新资料库默认使用本机 Claude。旧资料库缺少执行位置时，优先采用 `LINY_CLAUDE_HOST` 或本地 `~/.config/liny/claude-host` 中的原 SSH 地址。没有地址时显示「待设置」。可直接在界面指定原主机。SSH 别名的连接参数由 `~/.ssh/config` 管理。
 - Mac 保留原 `PhoneLink.json` 的配对记录。仅存设备令牌、没有中继地址的旧版 iPhone，在「更改连接地址」粘贴原地址或再次扫码。原设备验证成功时，保留原配对和待确认请求。仅更换网络或中继时也可这样操作。解除配对会清除 iPhone 上的待确认请求和草稿。新配对无法查询原设备的回执。
-- 本机自签版本可继续用相同的本机签名身份和 `~/.config/liny/local-signing.sha1`。显式选择 `release` 时要求本机持有对应身份，并在 `~/.config/liny/update.json` 填好[更新服务器](../tools/update.py)。`community` 不需要这份文件。签名变化可能触发 macOS 重新授权。`debug` 生成独立应用标识的 LinyQA。
+- GitHub 上的 Mac 包从 2.2.2 起使用同一张自签证书，没有 Apple 公证。把 Liny 拖到「应用程序」再打开，若被系统拦下，到「系统设置 → 隐私与安全性」点「仍要打开」。之后在应用内更新，不用再确认。
+- 从更早的临时签名版升级时，需要手动安装一次 2.2.2 或更新的版本。签名变化后，macOS 可能要求重新授权「屏幕与系统音频录制」「辅助功能」和钥匙串，以后的更新会沿用授权。
+
+想核对安装包是否由本项目签名，运行下面的命令，通过时显示「一致」。
+
+```sh
+codesign --verify --deep --strict -R='certificate root = H"05d67e677785b12fafaee193e7ac90fdfe661a3b"' /Applications/Liny.app && echo 一致
+```
 
 ### 2.2 接续旧记录
 
@@ -67,6 +74,17 @@ LINY_TEST_ENGINE="$PWD/.dist/community/Liny.app/Contents/Helpers/MiniEngine" ./t
 ./tools/archive.sh "$PWD/.dist/community/Liny.app" "$PWD/.dist/Liny-macOS.zip" community
 python3 tools/export_source.py
 ```
+
+`tools/build.sh` 有四种构建方式。
+
+| 方式 | 签名 | 应用内更新 |
+| --- | --- | --- |
+| `community` | 临时签名，任何人都能构建 | 没有 |
+| `public` | 发布到 GitHub 的包，需要维护者持有的[公开签名身份](../tools/signing.py) | 从 GitHub 发布页更新 |
+| `release` | 自己电脑上的签名身份，指纹写在 `~/.config/liny/local-signing.sha1` | 从 `~/.config/liny/update.json` 里的[自建服务器](../tools/update.py)更新 |
+| `debug` | 临时签名，生成独立应用标识的 LinyQA | 没有 |
+
+应用只接受与自己签名相同的新版本。`public` 和 `release` 的包不能互相更新，换用另一种时要手动安装。
 
 | 命令 | 验证内容 |
 | --- | --- |

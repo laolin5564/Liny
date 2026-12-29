@@ -144,7 +144,7 @@ class Store {
     fs.mkdirSync(root, {recursive: true, mode: 0o700});
     const initial = {
       version: 1, disabled: [], sources: [], projects: [], sessions: [], selected: '',
-      receipts: {}, theme: 'system', devices: [], phone: {enabled: false, mode: 'direct', address: ''},
+      receipts: {}, theme: 'system', updateChecks: true, devices: [], phone: {enabled: false, mode: 'direct', address: ''},
       defaults: {provider: '', model: '', mode: 'agent', auto: true},
       // Extra Codex accounts. Removed rows keep only the name for old turns.
       accounts: [], codexDefault: 'codex'

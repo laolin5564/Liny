@@ -223,6 +223,7 @@ Desktop/lib/repos.cjs
 Desktop/lib/search.cjs
 Desktop/lib/store.cjs
 Desktop/lib/studio.cjs
+Desktop/lib/updates.cjs
 Desktop/lib/workspace.cjs
 Desktop/main.cjs
 Desktop/pack/Liny.ico
@@ -283,6 +284,7 @@ Desktop/test/studio-gui.cjs
 Desktop/test/studio.test.cjs
 Desktop/test/transcript.test.cjs
 Desktop/test/tree-gui.cjs
+Desktop/test/updates.test.cjs
 Desktop/test/workspace-files.test.cjs
 Desktop/test/workspace-helpers.cjs
 Desktop/test/workspace-store.test.cjs

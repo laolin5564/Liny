@@ -16,14 +16,22 @@ struct UpdateRelease: Codable, Equatable {
     var size: Int64
     var notes: String
     var published: String?
+    /// GitHub keeps every version at its own address. Our own server leaves this out.
+    var url: URL?
 
     var file: String { sha256 + ".zip" }
 
-    static func read(_ data: Data, app: String) throws -> UpdateRelease {
+    func archive(from feed: URL) -> URL { url ?? feed.appendingPathComponent(file) }
+
+    static func read(_ data: Data, app: String, feed: URL) throws -> UpdateRelease {
         guard let item = try? JSONDecoder().decode(UpdateRelease.self, from: data) else {
             throw UpdateFailure("更新服务器返回的版本信息无法识别。")
         }
         guard item.app == app else { throw UpdateFailure("更新服务器上的版本不属于这个应用。") }
+        if let url = item.url {
+            guard url.scheme == feed.scheme, url.host == feed.host, url.port == feed.port, url.user == nil
+            else { throw UpdateFailure("更新服务器返回的下载地址无效。") }
+        }
         let digits = Set("0123456789abcdef")
         guard item.sha256.count == 64, item.sha256.allSatisfy(digits.contains),
             (1...2_000_000_000).contains(item.size), numbers(item.build) != nil, numbers(item.version) != nil,
@@ -311,7 +319,7 @@ final class AppUpdater: ObservableObject {
         requirement = address == nil ? nil : UpdateSignature.ownRequirement()
     }
 
-    /// Only our signed builds carry a server address. Source and community builds have no updater.
+    /// Only builds with a lasting signature carry a server address. Source and community builds have no updater.
     var enabled: Bool { feed != nil && requirement != nil }
     var version: String { bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
     var build: String { bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "" }
@@ -387,7 +395,7 @@ final class AppUpdater: ObservableObject {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard status != 404 else { throw UpdateFailure("更新服务器上还没有发布版本。") }
                 guard status == 200, data.count < 1_000_000 else { throw UpdateFailure("更新服务器暂时不可用（\(status)）。") }
-                let found = try UpdateRelease.read(data, app: app)
+                let found = try UpdateRelease.read(data, app: app, feed: feed)
                 lastCheck = Date()
                 // A download can start while a quiet check is still waiting for the server.
                 guard phase == (quiet ? before : .checking) else { return }
@@ -430,7 +438,7 @@ final class AppUpdater: ObservableObject {
                         if case .downloading = self.phase { self.phase = .downloading(value) }
                     }
                 }
-                try await job.run(feed.appendingPathComponent(release.file), configuration: Self.configuration())
+                try await job.run(release.archive(from: feed), configuration: Self.configuration())
                 phase = .preparing
                 try await Task.detached {
                     defer { try? FileManager.default.removeItem(at: files.incoming) }

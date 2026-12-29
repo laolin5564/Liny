@@ -1,7 +1,7 @@
 'use strict';
 // Run in Electron with an isolated user profile and an in-process loopback API.
 ;(() => {
-  const {app,dialog}=require('electron');
+  const {app,dialog,net,shell}=require('electron');
   const http=require('node:http');
   const assert=require('node:assert').strict;
   const fs=require('node:fs');
@@ -26,6 +26,10 @@
   fs.writeFileSync(p+'/.liny/prompts/check.md','---\ndescription: 检查文件\n---\n检查 $1');
   fs.writeFileSync(p+'/.liny/prompts/compare.md','对比 $1');
   dialog.showOpenDialog=async()=>({filePaths:[p],canceled:false});
+  const opened=[];
+  let desktop=require('../package.json').version;
+  net.fetch=async()=>Response.json({desktop});
+  shell.openExternal=async url=>{opened.push(url);};
   const turns=[];
   let stream;
   function sendChunk(content,done=false) {
@@ -292,6 +296,22 @@
         assert.equal(state.value.sources.length,0);
         assert.equal(state.value.current.turns.length,3);
         assert(!JSON.stringify(state).includes('temporary-key-for-demo'));
+        await click('#settings');await label('通用设置');
+        await click('#update-action');
+        await condition('document.querySelector("#update-note").textContent==="已是最新版本。"');
+        assert(await js('document.querySelector("#update").hidden'));
+        desktop='99.0.0';
+        await click('#update-action');
+        await condition('document.querySelector("#update-action").textContent==="打开下载页"');
+        await snap('update');
+        await click('#update-action');
+        await label('自动检查更新');
+        await condition('!document.querySelector("#settings-body [aria-label=自动检查更新]").checked');
+        await js('document.querySelector("#dialog").close()');
+        assert.equal(await js('document.querySelector("#update-version").textContent'),'99.0.0');
+        await click('#update');
+        assert.deepEqual(opened,Array(2).fill('https://github.com/laolin5564/Liny/releases/latest'));
+        assert.equal((await js('window.liny.call("state")')).value.update.automatic,false);
         await js('window.liny.call("theme",{choice:"dark"})');
         await wait(400);
         await snap('dark');

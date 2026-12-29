@@ -19,7 +19,7 @@
   <img src="docs/showcase/workbench.webp" width="100%" alt="The Mac workspace. Projects are on the left. ChatGPT has collected two patches from Claude and DeepSeek. The right panel shows the resulting three-file diff.">
 </picture>
 
-**[v2.2.1][release]** · [macOS][mac] · [Windows / Linux](#downloads) · [Android][apk] · [iPhone](#downloads) · [MIT](LICENSE)
+**[v2.2.2][release]** · [macOS][mac] · [Windows / Linux](#downloads) · [Android][apk] · [iPhone](#downloads) · [MIT](LICENSE)
 
 Each desktop app runs independently. **On Mac**, agents can start from the same snapshot and run the same tests. You choose which patch to apply. The UI is in Simplified Chinese. Screenshots use sample data from Star Notes.
 
@@ -27,14 +27,16 @@ Each desktop app runs independently. **On Mac**, agents can start from the same 
 
 Start with one computer. The phone apps connect to that computer over your local network. No NAS, domain name or hosted service is required for a direct connection.
 
-| Platform | Download 2.2.1 | Notes |
+| Platform | Download 2.2.2 | Notes |
 | --- | --- | --- |
-| **macOS** | [Apple Silicon][mac] | macOS 14+. Ad hoc signature, no notarization. [Upgrading](docs/Portable-2.1.md#从旧版升级) |
+| **macOS** | [Apple Silicon][mac] | macOS 14+. Self-signed, not notarized. [First launch and upgrading](docs/Portable-2.1.md#从旧版升级) |
 | **Windows** | [x64][win-x] · [ARM64][win-a] | Unsigned. Also available as portable ZIPs for [x64][zip-x] and [ARM64][zip-a]. |
 | **Ubuntu / Debian** | [amd64][deb-x] · [arm64][deb-a] | Debian packages. [Install with apt](Desktop/README.md#选择安装包). |
 | **Other Linux** | [x64][linux-x] · [ARM64][linux-a] | Extract the tar.gz archive. Requires glibc, desktop libraries and sandbox support. |
 | **Android** | [APK][apk] | Android 8.0+, test certificate. [Setup](Android/README.md) |
 | **iPhone** | [IPA][ipa] | iOS 17+. Unsigned. Sign before installing or [build with Xcode](iOS/README.md). |
+
+**Updates.** The Mac app updates itself from 2.2.2 onwards. Install it by hand once if you have an earlier version. Windows and Linux show a reminder that opens the download page. The desktop apps ask GitHub for a new version every six hours without sending project or account details. You can turn this off in settings.
 
 [Release notes][release] · [SHA-256][sums] · [Source ZIP][src] · [Platforms](#platforms) · [User guide](docs/Guide.md)
 
@@ -301,19 +303,19 @@ See [component contracts](docs/Contracts.md) and the [provider interface](docs/P
 Liny is distributed under the [MIT license](LICENSE). Third-party software, services and trademarks retain their own terms.
 
 [guide]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip
-[release]: https://github.com/laolin5564/Liny/releases/tag/v2.2.1
-[mac]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-macOS-arm64.zip
-[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-x64-setup.exe
-[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-arm64-setup.exe
-[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-x64-portable.zip
-[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-arm64-portable.zip
-[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/liny_2.2.1_amd64.deb
-[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/liny_2.2.1_arm64.deb
-[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Linux-x64.tar.gz
-[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Linux-arm64.tar.gz
-[apk]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-Android-2.2.1-3-test.apk
-[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-iPhone-2.2.0-11-unsigned.ipa
-[relay]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Relay.zip
-[demo]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Demo.zip
-[sums]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/SHA256SUMS
-[src]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-source.zip
+[release]: https://github.com/laolin5564/Liny/releases/tag/v2.2.2
+[mac]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-macOS-arm64.zip
+[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Windows-x64-setup.exe
+[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Windows-arm64-setup.exe
+[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Windows-x64-portable.zip
+[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Windows-arm64-portable.zip
+[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/liny_2.2.2_amd64.deb
+[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/liny_2.2.2_arm64.deb
+[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Linux-x64.tar.gz
+[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Linux-arm64.tar.gz
+[apk]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-Android-2.2.1-3-test.apk
+[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-iPhone-2.2.0-11-unsigned.ipa
+[relay]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Relay.zip
+[demo]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-Demo.zip
+[sums]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/SHA256SUMS
+[src]: https://github.com/laolin5564/Liny/releases/download/v2.2.2/Liny-2.2.2-source.zip

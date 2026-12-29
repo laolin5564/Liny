@@ -1,4 +1,4 @@
-# Liny for Android 2.1.1
+# Liny for Android 2.2.1
 
 用 Android 手机接着电脑上的项目和对话工作。桌面端可以是 macOS、Windows 或 Linux。手机从电脑取得项目、智能体、模型目录和支持的工作模式，模型账号与 API 密钥由电脑管理。
 
@@ -6,7 +6,7 @@
 
 适用于 Android 8.0（API 26）及以上。界面由 APK 内置，建议使用较新的 Android System WebView。无需安装额外的扫码应用。
 
-1. 在手机上安装 `Liny-Android-2.1.1-2-test.apk`。这是测试签名包，应用标识为 `org.liny.phone`。
+1. 在手机上安装 `Liny-Android-2.2.1-3-test.apk`。这是测试签名包，应用标识为 `org.liny.phone`。
 2. 在电脑打开 Liny 的手机连接设置。两台设备可以互访时选「局域网直连」。跨网络使用时，按[自托管指南](../Relay/README.md)配置 HTTPS 中继。
 3. 在 Android 的 Liny 点「扫描二维码」，或点「粘贴」并连接。首次配对要使用含 `#pair=` 的完整链接。只有扫码需要相机权限，粘贴链接可以直接使用。
 4. 从最近对话进入原会话，或在输入区选项目、智能体和模型。输入消息发送后，可以查看回复、继续追问、停止正在进行的任务。其他操作按电脑提供的能力显示。系统返回键依次退出面板、对话和搜索。
@@ -62,7 +62,7 @@
 Android/build.sh
 ```
 
-产物在 `.dist/Liny-Android-2.1.1-2-test.apk`，同目录有 SHA‑256 文件。脚本同时执行压缩包对齐检查与 APK 验签。每个工作区首次构建会在 `.build/android-signing/` 生成独立测试签名，用于后续原地更新。发布版本需要自行管理正式签名。测试签名文件、密码和 SDK 均不随源码或 APK 分发。
+产物在 `.dist/Liny-Android-2.2.1-3-test.apk`，同目录有 SHA‑256 文件。脚本同时执行压缩包对齐检查与 APK 验签。每个工作区首次构建会在 `.build/android-signing/` 生成独立测试签名，用于后续原地更新。发布版本需要自行管理正式签名。测试签名文件、密码和 SDK 均不随源码或 APK 分发。
 
 ## 测试
 
@@ -84,7 +84,7 @@ Android/check.sh --desktop
 
 ```sh
 adb -s emulator-5554 reverse tcp:19029 tcp:19029
-adb -s emulator-5554 install -r .dist/Liny-Android-2.1.1-2-test.apk
+adb -s emulator-5554 install -r .dist/Liny-Android-2.2.1-3-test.apk
 adb -s emulator-5554 shell am start -n org.liny.phone/.MainActivity
 ```
 

@@ -6,16 +6,16 @@
 
 ## 选择安装包
 
-| 电脑 | 2.1.1 安装包 | 如何打开 |
+| 电脑 | 2.2.1 安装包 | 如何打开 |
 | --- | --- | --- |
-| Windows x64 或 ARM64 | `Liny-2.1.1-Windows-架构-setup.exe` | 按系统架构选择，运行安装器后从开始菜单打开。装在当前用户目录，卸载保留资料库。 |
-| Windows 免安装 | `Liny-2.1.1-Windows-架构-portable.zip` | 解压整个文件夹，再双击 `Liny.exe`。免安装版和安装版共用当前用户的资料库。 |
-| Ubuntu 或 Debian | `liny_2.1.1_amd64.deb` 或 `liny_2.1.1_arm64.deb` | 在下载目录运行下方命令。可在应用程序菜单或终端中启动。 |
-| 其他 glibc Linux 桌面 | `Liny-2.1.1-Linux-架构.tar.gz` | 解压后运行 `./Liny/liny`。系统要有 GTK、NSS 等图形运行库，且允许 Chromium 使用用户命名空间。 |
+| Windows x64 或 ARM64 | `Liny-2.2.1-Windows-架构-setup.exe` | 按系统架构选择，运行安装器后从开始菜单打开。装在当前用户目录，卸载保留资料库。 |
+| Windows 免安装 | `Liny-2.2.1-Windows-架构-portable.zip` | 解压整个文件夹，再双击 `Liny.exe`。免安装版和安装版共用当前用户的资料库。 |
+| Ubuntu 或 Debian | `liny_2.2.1_amd64.deb` 或 `liny_2.2.1_arm64.deb` | 在下载目录运行下方命令。可在应用程序菜单或终端中启动。 |
+| 其他 glibc Linux 桌面 | `Liny-2.2.1-Linux-架构.tar.gz` | 解压后运行 `./Liny/liny`。系统要有 GTK、NSS 等图形运行库，且允许 Chromium 使用用户命名空间。 |
 
 ```sh
 dpkg --print-architecture
-sudo apt install "./liny_2.1.1_$(dpkg --print-architecture).deb"
+sudo apt install "./liny_2.2.1_$(dpkg --print-architecture).deb"
 liny
 ```
 
@@ -28,7 +28,7 @@ liny
 3. 点击「使用」开始自由对话。要处理文件，按 **Ctrl + O** 选择项目。通过输入框左下角切换模型和工作模式，按 **Enter** 发送，**Shift + Enter** 换行。
 4. 用 **Ctrl + N** 新建自由对话，或点项目名右侧加号开启项目对话。要让多个模型各自给出答案，在新对话点双人图标选择成员。每位成员拥有独立的项目副本和后续对话。
 
-**开发版的提示词与技能**　在输入框开头输入 `/`，用 **↑ ↓** 选择，按 **Tab** 或点候选填入草稿。试试 `/review 手机消息重试`、`/handoff` 和 `/skill:triage`。**Esc** 收起，**Enter** 原样提交。项目也可自带 Markdown 文件，见[目录和参数示例](../docs/Pi-Liny.md)。
+**提示词与技能**　在输入框开头输入 `/`，用 **↑ ↓** 选择，按 **Tab** 或点候选填入草稿。试试 `/review 手机消息重试`、`/handoff` 和 `/skill:triage`。**Esc** 收起，**Enter** 原样提交。项目也可自带 Markdown 文件，见[目录和参数示例](../docs/Pi-Liny.md)。
 
 ![添加自定义模型](../docs/portable/desktop-api.png)
 

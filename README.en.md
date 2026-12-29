@@ -19,7 +19,7 @@
   <img src="docs/showcase/workbench.webp" width="100%" alt="The Mac workspace. Projects are on the left. ChatGPT has collected two patches from Claude and DeepSeek. The right panel shows the resulting three-file diff.">
 </picture>
 
-**[v2.1.1][release]** · [macOS][mac] · [Windows / Linux](#downloads) · [Android][apk] · [iPhone](#downloads) · [MIT](LICENSE)
+**[v2.2.1][release]** · [macOS][mac] · [Windows / Linux](#downloads) · [Android][apk] · [iPhone](#downloads) · [MIT](LICENSE)
 
 Each desktop app runs independently. **On Mac**, agents can start from the same snapshot and run the same tests. You choose which patch to apply. The UI is in Simplified Chinese. Screenshots use sample data from Star Notes.
 
@@ -27,7 +27,7 @@ Each desktop app runs independently. **On Mac**, agents can start from the same 
 
 Start with one computer. The phone apps connect to that computer over your local network. No NAS, domain name or hosted service is required for a direct connection.
 
-| Platform | Download 2.1.1 | Notes |
+| Platform | Download 2.2.1 | Notes |
 | --- | --- | --- |
 | **macOS** | [Apple Silicon][mac] | macOS 14+. Ad hoc signature, no notarization. [Upgrading](docs/Portable-2.1.md#从旧版升级) |
 | **Windows** | [x64][win-x] · [ARM64][win-a] | Unsigned. Also available as portable ZIPs for [x64][zip-x] and [ARM64][zip-a]. |
@@ -301,19 +301,19 @@ See [component contracts](docs/Contracts.md) and the [provider interface](docs/P
 Liny is distributed under the [MIT license](LICENSE). Third-party software, services and trademarks retain their own terms.
 
 [guide]: https://github.com/laolin5564/Liny/releases/download/v2.1.0/Liny-2.1.0-Guide.zip
-[release]: https://github.com/laolin5564/Liny/releases/tag/v2.1.1
-[mac]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-macOS-arm64.zip
-[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-x64-setup.exe
-[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-arm64-setup.exe
-[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-x64-portable.zip
-[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Windows-arm64-portable.zip
-[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/liny_2.1.1_amd64.deb
-[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/liny_2.1.1_arm64.deb
-[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Linux-x64.tar.gz
-[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Linux-arm64.tar.gz
-[apk]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-Android-2.1.1-2-test.apk
-[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-iPhone-2.1.1-10-unsigned.ipa
-[relay]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Relay.zip
-[demo]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-Demo.zip
-[sums]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/SHA256SUMS
-[src]: https://github.com/laolin5564/Liny/releases/download/v2.1.1/Liny-2.1.1-source.zip
+[release]: https://github.com/laolin5564/Liny/releases/tag/v2.2.1
+[mac]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-macOS-arm64.zip
+[win-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-x64-setup.exe
+[win-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-arm64-setup.exe
+[zip-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-x64-portable.zip
+[zip-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Windows-arm64-portable.zip
+[deb-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/liny_2.2.1_amd64.deb
+[deb-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/liny_2.2.1_arm64.deb
+[linux-x]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Linux-x64.tar.gz
+[linux-a]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Linux-arm64.tar.gz
+[apk]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-Android-2.2.1-3-test.apk
+[ipa]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-iPhone-2.2.0-11-unsigned.ipa
+[relay]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Relay.zip
+[demo]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-Demo.zip
+[sums]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/SHA256SUMS
+[src]: https://github.com/laolin5564/Liny/releases/download/v2.2.1/Liny-2.2.1-source.zip

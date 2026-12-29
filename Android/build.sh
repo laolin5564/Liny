@@ -50,7 +50,7 @@ if [[ ! -f "$SIGN/test.p12" ]]; then
             -keyalg RSA -keysize 3072 -validity 10000
     )
 fi
-NAME="Liny-Android-2.1.1-2-test.apk"
+NAME="Liny-Android-2.2.1-3-test.apk"
 "$TOOLS/apksigner" sign --ks "$SIGN/test.p12" --ks-key-alias test --ks-pass "file:$SIGN/password" \
     --v4-signing-enabled false --out "$TMP/$NAME" "$TMP/aligned.apk"
 "$TOOLS/zipalign" -c -p 4 "$TMP/$NAME"

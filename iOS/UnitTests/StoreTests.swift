@@ -1836,6 +1836,104 @@ extension StoreTests {
             member: "模拟成员", project: "图册", groupID: nil, kind: "clarification", choices: [], acceptsText: true)
     }
 
+    @MainActor func testIgnoreOneReminderSurvivesRelaunchButNotNewWorkOrPairing() async throws {
+        let domain = "liny.tests.ignore." + UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { preferences.removePersistentDomain(forName: domain) }
+        let peer = StorePeer()
+        let vault = MemoryVault()
+        let store = PhoneStore(api: peer, vault: vault, preferences: preferences)
+        await store.pair("fixture")
+        var session = inboxSession("s", "p", 1, "未完成", reason: "待合并", job: "review", unread: true)
+        session.lastTurnID = "failure"
+        session.lastPhase = "error"
+        peer.sessions = [session]
+        await store.refresh()
+        let items = store.reminders(for: "s")
+        XCTAssertEqual(items.map(\.jid), ["failure", "review"])
+        let failure = try XCTUnwrap(items.first)
+        let review = try XCTUnwrap(items.last)
+        let pairing = store.draftSession
+        store.setIgnored(true, entry: failure, pairing: pairing)
+        XCTAssertEqual(store.projectIndex.counts.attention, 1)
+        let digest = InboxDigest(catalog: try XCTUnwrap(store.catalog), questions: [])
+        XCTAssertEqual(digest.visible(excluding: store.ignoredReminders).map(\.jid), ["review"])
+        store.setIgnored(true, entry: review, pairing: pairing)
+        XCTAssertTrue(digest.visible(excluding: store.ignoredReminders).isEmpty)
+        let host = ComputerDirectory.Host(id: "fixture", store: store)
+        XCTAssertTrue(ComputerTask.rows(host).isEmpty)
+        XCTAssertEqual(store.projectIndex.counts.attention, 0)
+        XCTAssertEqual(store.projectIndex.counts.unread, 1)
+        XCTAssertEqual(store.catalog?.sessions, [session])
+        let search = store.projectIndex.results(scope: .attention, query: "核对", pinned: [], order: .recent)
+        XCTAssertTrue(search.rows.isEmpty)
+        XCTAssertEqual(search.counts.total, 1)
+        XCTAssertEqual(search.counts.attention, 0)
+        XCTAssertEqual(store.projectIndex.groups.first?.counts.attention, 0)
+        XCTAssertTrue(peer.detailRequests.isEmpty && peer.actions.isEmpty && peer.replies.isEmpty)
+        let restored = PhoneStore(api: peer, vault: vault, preferences: preferences)
+        await restored.refresh()
+        XCTAssertEqual(restored.projectIndex.counts.attention, 0)
+        restored.setIgnored(false, entry: review, pairing: restored.draftSession)
+        XCTAssertEqual(restored.projectIndex.counts.attention, 1)
+        restored.setIgnored(true, entry: review, pairing: restored.draftSession)
+        peer.stateError = LinkFailure.offline
+        await restored.refresh()
+        XCTAssertEqual(restored.ignoredReminders.count, 2)
+        peer.stateError = nil
+        peer.sessions[0].lastTurnID = "another"
+        await restored.refresh()
+        XCTAssertEqual(restored.projectIndex.counts.attention, 1)
+        peer.sessions[0].lastPhase = "done"
+        peer.sessions[0].attentionReason = "合并出错"
+        await restored.refresh()
+        XCTAssertEqual(restored.projectIndex.counts.attention, 1)
+        restored.setIgnored(true, entry: review, pairing: restored.draftSession)
+        XCTAssertEqual(restored.projectIndex.counts.attention, 1)
+        try restored.forget()
+        await restored.pair("another")
+        await restored.refresh()
+        XCTAssertTrue(restored.ignoredReminders.isEmpty)
+        restored.setIgnored(true, entry: try XCTUnwrap(restored.reminders(for: "s").first), pairing: pairing)
+        XCTAssertTrue(restored.ignoredReminders.isEmpty)
+    }
+
+    @MainActor func testIgnoredQuestionLeavesDraftAndRealQuestionIntactAndReusedIDVisible() async throws {
+        let (store, peer, _) = await makeStore()
+        let item = inboxProjectQuestion("s", "p")
+        peer.sessions = [inboxSession("s", "p", 1, "等我回答", reason: "等我回答", job: item.jid, running: true)]
+        peer.questions = [item]
+        await store.refresh()
+        store.questionDrafts[item.key] = "草稿"
+        let entry = try XCTUnwrap(store.reminders(for: "s").first)
+        store.setIgnored(true, entry: entry, pairing: store.draftSession)
+        await store.refresh()
+        XCTAssertTrue(store.inboxQuestions.isEmpty)
+        XCTAssertEqual(store.projectIndex.counts.attention, 0)
+        XCTAssertEqual(store.projectIndex.counts.active, 1)
+        XCTAssertTrue(store.isCurrentQuestion(item))
+        XCTAssertEqual(store.questionDrafts[item.key], "草稿")
+        XCTAssertTrue(peer.replies.isEmpty && peer.actions.isEmpty)
+        let changed = PhoneQuestion(
+            id: item.id, jid: item.jid, sid: item.sid, pid: item.pid, title: "新的问题", detail: "",
+            member: item.member, project: item.project, groupID: nil, kind: item.kind, choices: [], acceptsText: true)
+        peer.questions = [changed]
+        await store.refresh()
+        XCTAssertEqual(store.inboxQuestions, [changed])
+        XCTAssertEqual(store.projectIndex.counts.attention, 1)
+        store.setIgnored(true, entry: entry, pairing: store.draftSession)
+        XCTAssertEqual(store.inboxQuestions, [changed])
+        let replacement = try XCTUnwrap(store.reminders(for: "s").first)
+        store.setIgnored(true, entry: replacement, pairing: store.draftSession)
+        peer.questions = []
+        await store.refresh()
+        XCTAssertTrue(store.ignoredReminders.isEmpty)
+        peer.questions = [changed]
+        await store.refresh()
+        XCTAssertEqual(store.inboxQuestions, [changed])
+        try store.forget()
+    }
+
     @MainActor func testInboxFirstPairAndReturnAfterHalfHourWithDesktopResolutions() async throws {
         let domain = "liny.tests.inbox." + UUID().uuidString
         let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))

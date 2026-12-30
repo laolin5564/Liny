@@ -2,7 +2,7 @@ import Combine
 import CryptoKit
 import Foundation
 
-private extension PhoneQuestion {
+extension PhoneQuestion {
     // A provider may reuse ids. An old tap or receipt must never approve or hide
     // a different operation that happened to be given the same identifiers.
     var replyBasis: Data {
@@ -39,7 +39,10 @@ enum PhoneRoute: Hashable {
     @Published private(set) var sending = false
     @Published private(set) var catalog: Catalog?
     private var knownProviders: KnownProviders?
-    private(set) var projectIndex = ProjectIndex()
+    private var listing = InboxListing()
+    var projectIndex: ProjectIndex { listing.projects }
+    @Published private(set) var ignoredReminders = Set<InboxDigest.IgnoreKey>()
+    private static let ignoredKey = "liny.ignoredReminders.v1"
     @Published private(set) var pinnedProjects: Set<String> = []
     @Published private(set) var conversation: Conversation?
     private var knownTurns: KnownTurns?
@@ -194,6 +197,11 @@ enum PhoneRoute: Hashable {
                 legacyPendingTaskID = pending.requestID
             }
             restoreDrafts(token: record.token)
+            if let data = preferences.data(forKey: Self.ignoredKey),
+                let saved = try? PropertyListDecoder().decode(Set<InboxDigest.IgnoreKey>.self, from: data)
+            {
+                ignoredReminders = saved
+            }
             pinnedProjects = Set(preferences.stringArray(forKey: Self.pinsKey) ?? [])
             if let client {
                 guard let raw = record.address,
@@ -301,6 +309,36 @@ enum PhoneRoute: Hashable {
         }
     }
 
+    var inboxQuestions: [PhoneQuestion] {
+        guard !ignoredReminders.isEmpty else { return questions }
+        return questions.filter { !ignoredReminders.contains(.init(question: $0)) }
+    }
+
+    func reminders(for sid: String) -> [InboxDigest.Entry] {
+        listing.reminders[sid] ?? []
+    }
+
+    func setIgnored(_ ignored: Bool, entry: InboxDigest.Entry, pairing: UUID) {
+        guard paired, pairing == draftSession, let catalog, entry.kind != .completed else { return }
+        let key = InboxDigest.IgnoreKey(entry: entry)
+        guard reminders(for: entry.sid).contains(where: { InboxDigest.IgnoreKey(entry: $0) == key }) else { return }
+        var keys = ignoredReminders
+        if ignored { keys.insert(key) } else { keys.remove(key) }
+        guard keys != ignoredReminders else { return }
+        listing = InboxListing(catalog: catalog, acknowledged: acknowledgedBases, ignored: keys)
+        saveIgnored(keys)
+    }
+
+    private func saveIgnored(_ keys: Set<InboxDigest.IgnoreKey>) {
+        guard keys != ignoredReminders else { return }
+        if keys.isEmpty {
+            preferences.removeObject(forKey: Self.ignoredKey)
+        } else if let data = try? PropertyListEncoder().encode(keys) {
+            preferences.set(data, forKey: Self.ignoredKey)
+        }
+        ignoredReminders = keys
+    }
+
     func togglePin(_ pid: String) {
         if !pinnedProjects.insert(pid).inserted { pinnedProjects.remove(pid) }
         preferences.set(pinnedProjects.sorted(), forKey: Self.pinsKey)
@@ -309,6 +347,8 @@ enum PhoneRoute: Hashable {
     private func clearPins() {
         pinnedProjects.removeAll()
         preferences.removeObject(forKey: Self.pinsKey)
+        ignoredReminders.removeAll()
+        preferences.removeObject(forKey: Self.ignoredKey)
         preferences.removeObject(forKey: Self.inboxVisitKey)
         preferences.removeObject(forKey: Self.patchReviewKey)
         preferences.removeObject(forKey: Self.readingKey)
@@ -428,7 +468,7 @@ enum PhoneRoute: Hashable {
         deliveryNotice = nil
         receiptSaveIssue = ""
         deliveryUpdates.removeAll()
-        projectIndex = ProjectIndex()
+        listing = InboxListing()
         catalog = nil
         knownProviders = nil
         knownTurns = nil
@@ -559,16 +599,30 @@ enum PhoneRoute: Hashable {
             // The revision changes on every poll. Even a no-op comparison can walk
             // thousands of sessions and models, so compare beside the index builder.
             let previous = catalog
+            let ignored = ignoredReminders
+            let acknowledged = acknowledgedBases
             let (sessionsChanged, index) = await Task.detached(priority: .userInitiated) {
                 let changed = previous?.sessions != next.sessions
                 let rebuild =
                     changed || previous?.projects != next.projects
                     || previous?.providers != next.providers || previous?.bots != next.bots
                     || previous?.orchestration != next.orchestration
-                return (changed, rebuild ? ProjectIndex(catalog: next) : nil)
+                    || previous?.questions != next.questions || !acknowledged.isEmpty
+                return (changed, rebuild ? InboxListing(catalog: next, acknowledged: acknowledged, ignored: ignored) : nil)
             }.value
             guard current == refreshID, !Task.isCancelled else { return false }
-            if let index { projectIndex = index }
+            // A local swipe may have completed while the index was building.
+            if ignored != ignoredReminders || acknowledged != acknowledgedBases {
+                listing = InboxListing(catalog: next, acknowledged: acknowledgedBases, ignored: ignoredReminders)
+            } else if let index {
+                listing = index
+            }
+            // Only a successful state response can retire a local dismissal.
+            if index != nil && !ignoredReminders.isEmpty {
+                saveIgnored(ignoredReminders.filter { key in
+                    reminders(for: key.event.sid).contains { InboxDigest.IgnoreKey(entry: $0) == key }
+                })
+            }
             knownProviders = KnownProviders(next)
             catalog = next
             if sessionsChanged || previous?.liny2 != next.liny2 { goalWatch.update(next) }

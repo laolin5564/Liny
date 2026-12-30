@@ -76,6 +76,32 @@ final class InboxLayoutTests: XCTestCase {
         XCTAssertFalse(source.contains(projectPrefix + String(3 - number)), source)
     }
 
+    func testIgnoreReminderUpdatesCountsAndCanBeRestoredAfterRelaunch() {
+        pair()
+        let first = find(failure)
+        let other = find(review)
+        capture("忽略前")
+        find("ignore." + failure).tap()
+        XCTAssertTrue(first.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(other.exists)
+        XCTAssertTrue(app.buttons["待处理 1"].waitForExistence(timeout: 4))
+        launch()
+        _ = find(review)
+        XCTAssertFalse(first.exists)
+        capture("忽略后")
+        app.buttons["待处理 1"].tap()
+        let second = find("session.open." + String(repeating: "2", count: 32))
+        second.swipeLeft()
+        app.buttons["忽略"].firstMatch.tap()
+        _ = find("filter.reset")
+        find("filter.reset").tap()
+        let pid = projectPrefix + "1" + String(repeating: "0", count: 22)
+        reachable("project.open." + pid).tap()
+        find("session.open." + String(repeating: "1", count: 32)).press(forDuration: 0.8)
+        find("恢复提醒").tap()
+        XCTAssertTrue(app.buttons["待处理 1"].waitForExistence(timeout: 5))
+    }
+
     func testCompactActionsKeepOriginAndOpenTheMatchingThread() {
         pair()
         XCUIDevice.shared.orientation = .landscapeLeft

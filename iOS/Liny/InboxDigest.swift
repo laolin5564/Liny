@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// One projection of /state. Nothing here opens a conversation or changes a read flag.
@@ -21,6 +22,28 @@ struct InboxDigest {
         let viewedAt: Date
     }
 
+    // Distinguish changes to a reused question or review without saving any text.
+    struct IgnoreKey: Hashable, Codable {
+        let event: Event
+        let pid: String
+        let basis: Data
+        let legacyUpdate: Double?
+
+        init(question: PhoneQuestion) {
+            event = Event(kind: .question, sid: question.sid, jid: question.jid, questionID: question.id)
+            pid = question.pid
+            basis = question.replyBasis
+            legacyUpdate = nil
+        }
+
+        init(entry: Entry) {
+            event = entry.id
+            pid = entry.session.pid
+            basis = entry.question?.replyBasis ?? Data(SHA256.hash(data: Data(entry.reason.utf8)))
+            legacyUpdate = entry.jid == nil ? entry.session.updated : nil
+        }
+    }
+
     struct Entry: Identifiable {
         let id: Event
         let session: Session
@@ -36,6 +59,11 @@ struct InboxDigest {
 
     let entries: [Entry]
     let snapshot: Snapshot
+
+    func visible(excluding ignored: Set<IgnoreKey>) -> [Entry] {
+        guard !ignored.isEmpty else { return entries }
+        return entries.filter { $0.kind == .completed || !ignored.contains(IgnoreKey(entry: $0)) }
+    }
 
     init(catalog: Catalog, questions: [PhoneQuestion], previous: Snapshot? = nil) {
         let sessions = Dictionary(catalog.sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -137,5 +165,33 @@ struct InboxDigest {
         if let phase = session.lastPhase, !phase.isEmpty && phase != "done" { return false }
         return ["已完成", "已合并", "已合并到本机", "已合并到 Mac", "本机已有相同内容", "目标验收通过"]
             .contains(session.status) || session.status.hasPrefix("已汇总 · ")
+    }
+}
+
+/// Only the project list gets projected statuses. The transcript, replies, and
+/// desktop commands always use the original catalog.
+struct InboxListing {
+    var projects = ProjectIndex()
+    var reminders: [String: [InboxDigest.Entry]] = [:]
+
+    init() {}
+
+    init(catalog: Catalog, acknowledged: [QuestionKey: Data], ignored: Set<InboxDigest.IgnoreKey>) {
+        let questions = (catalog.questions ?? []).filter {
+            acknowledged[$0.key] == nil || acknowledged[$0.key] != $0.replyBasis
+        }
+        let digest = InboxDigest(catalog: catalog, questions: questions)
+        reminders = Dictionary(grouping: digest.entries.filter { $0.kind != .completed }, by: \.sid)
+        let listed = catalog.sessions.map { session -> Session in
+            let items = reminders[session.id] ?? []
+            let first = items.first { ignored.isEmpty || !ignored.contains(.init(entry: $0)) }
+            if let first, session.needsAttention, first.jid == session.attentionID { return session }
+            if first == nil && !session.needsAttention { return session }
+            var row = session
+            row.attentionReason = first.map { $0.question == nil ? $0.reason : "等我回答" } ?? ""
+            row.attentionID = first?.jid
+            return row
+        }
+        projects = ProjectIndex(catalog: catalog, listedSessions: listed)
     }
 }

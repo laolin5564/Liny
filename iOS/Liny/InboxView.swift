@@ -420,11 +420,11 @@ struct ComputerTask: Identifiable {
     @MainActor static func rows(_ host: ComputerDirectory.Host) -> [ComputerTask] {
         guard host.store.paired, let catalog = host.store.catalog else { return [] }
         let projects = Dictionary(catalog.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { p, _ in p })
-        let digest = InboxDigest(catalog: catalog, questions: host.store.questions)
-        let attention = Dictionary(digest.entries.filter { $0.kind != .completed }.map { ($0.sid, $0.reason) },
-                                   uniquingKeysWith: { first, _ in first })
-        return catalog.sessions.map { session in
-            let reason = attention[session.id]
+        return catalog.sessions.compactMap { session in
+            let items = host.store.reminders(for: session.id)
+            let reason = items.first { !host.store.ignoredReminders.contains(.init(entry: $0)) }?.reason
+            // A hidden review or failure is not a completed task.
+            if reason == nil && !session.running && !items.isEmpty { return nil }
             return Self(host: host, project: projects[session.pid] ?? "自由对话", session: session,
                         lane: reason != nil ? .attention : session.running ? .running : .finished,
                         status: reason ?? session.status)
@@ -486,6 +486,7 @@ private struct ComputerInbox: View {
                                     Text(item.status).font(.caption).foregroundStyle(.secondary)
                                 }
                             }.foregroundStyle(.primary)
+                            .modifier(ReminderActions(store: item.host.store, sid: item.session.id))
                         }
                     }
                 }
@@ -552,6 +553,7 @@ private struct ComputerPoll: View {
         Color.clear
             .onChange(of: store.lastUpdate, initial: true) { _, _ in update() }
             .onChange(of: store.paired) { _, _ in update() }
+            .onChange(of: store.ignoredReminders) { _, _ in update() }
             .task(id: phase) {
                 if !selected && phase == .active { await store.poll() }
             }

@@ -279,6 +279,7 @@ private struct SessionLink: View {
             .accessibilityElement(children: .combine)
         }
         .accessibilityIdentifier("session.open." + session.id)
+        .modifier(ReminderActions(store: store, sid: session.id))
     }
 
     @ViewBuilder private var metadata: some View {
@@ -314,6 +315,42 @@ struct UpdateTime: View {
         if timestamp > 0 {
             Text(Date(timeIntervalSince1970: timestamp), format: .relative(presentation: .numeric))
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+        }
+    }
+}
+
+/// A conversation can have both an older review and a new failure. Never
+/// dismiss an entire thread when the user selected a single reminder.
+struct ReminderActions: ViewModifier {
+    @ObservedObject var store: PhoneStore
+    let sid: String
+
+    func body(content: Content) -> some View {
+        let items = store.reminders(for: sid)
+        let pairing = store.draftSession
+        if items.isEmpty {
+            content
+        } else {
+            content
+                .swipeActions {
+                    // Offer the next visible reminder first. The context menu lists every choice.
+                    if let item = items.first(where: { !store.ignoredReminders.contains(.init(entry: $0)) }) ?? items.first {
+                        action(item, pairing: pairing, detailed: items.count > 1).tint(.indigo)
+                    }
+                }
+                .contextMenu {
+                    ForEach(items) { item in
+                        action(item, pairing: pairing, detailed: items.count > 1)
+                    }
+                }
+        }
+    }
+
+    private func action(_ item: InboxDigest.Entry, pairing: UUID, detailed: Bool) -> some View {
+        let hidden = store.ignoredReminders.contains(.init(entry: item))
+        let verb = hidden ? "恢复提醒" : "忽略"
+        return Button(detailed ? verb + " · " + item.reason : verb, systemImage: hidden ? "eye" : "eye.slash") {
+            store.setIgnored(!hidden, entry: item, pairing: pairing)
         }
     }
 }

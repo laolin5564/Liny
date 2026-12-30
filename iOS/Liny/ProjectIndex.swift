@@ -164,12 +164,13 @@ struct ProjectIndex {
 
     init() {}
 
-    init(catalog: Catalog) {
-        let sessions = Dictionary(grouping: catalog.sessions, by: \.pid)
+    init(catalog: Catalog, listedSessions: [Session]? = nil) {
+        let listed = listedSessions ?? catalog.sessions
+        let sessions = Dictionary(grouping: listed, by: \.pid)
         var seen = Set<String>()
         let ids = catalog.projects.map(\.id) + sessions.keys.sorted() + ["scratch"]
         let known = Set(catalog.projects.map(\.id))
-        counts = ConversationCounts(catalog.sessions)
+        counts = ConversationCounts(listed)
         for id in ids where seen.insert(id).inserted {
             let items = (sessions[id] ?? []).sorted {
                 $0.updated != $1.updated ? $0.updated > $1.updated : $0.id < $1.id

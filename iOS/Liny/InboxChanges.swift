@@ -40,7 +40,7 @@ struct InboxChanges: View {
 
     var body: some View {
         let digest = InboxDigest(catalog: catalog, questions: store.questions, previous: previous)
-        let rows = ordered(digest.entries)
+        let rows = ordered(digest.visible(excluding: store.ignoredReminders))
         let groups = Dictionary(grouping: rows, by: \.kind)
         let firsts = rows.filter { groups[$0.kind]?.first?.id == $0.id }
         let urgent = firsts.filter { $0.kind != .completed }
@@ -187,7 +187,7 @@ private struct InboxChangeButton: View {
             .filter { !$0.isEmpty }.joined(separator: "，")
         let hint: String = entry.kind == .question ? "回答这个问题" : "打开原对话"
         let pairing = store.draftSession
-        return Button(action: { store.openInboxChange(entry, pairing: pairing) }) {
+        let open = Button(action: { store.openInboxChange(entry, pairing: pairing) }) {
             row(label: label, title: title, project: project, detail: detail, metadata: metadata)
         }
         .buttonStyle(.plain)
@@ -195,6 +195,28 @@ private struct InboxChangeButton: View {
         .accessibilityValue(Text(verbatim: value))
         .accessibilityHint(Text(verbatim: hint))
         .accessibilityIdentifier(identifier)
+
+        return HStack(spacing: 6) {
+            open
+            if entry.kind != .completed && !compact {
+                Button {
+                    store.setIgnored(true, entry: entry, pairing: pairing)
+                } label: {
+                    Text("忽略").font(.subheadline).fixedSize()
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .foregroundStyle(.secondary).buttonStyle(.borderless)
+                .accessibilityHint("仅隐藏这条提醒，保留原对话")
+                .accessibilityIdentifier("ignore." + identifier)
+            }
+        }
+        .contextMenu {
+            if entry.kind != .completed {
+                Button("忽略这条提醒", systemImage: "eye.slash") {
+                    store.setIgnored(true, entry: entry, pairing: pairing)
+                }
+            }
+        }
     }
 
     private func row(label: String, title: String, project: String, detail: String, metadata: String) -> some View {
@@ -227,7 +249,7 @@ private struct InboxChangeButton: View {
             }
             Spacer(minLength: 0)
             if entry.unread { Circle().fill(Color.accentColor).frame(width: 7, height: 7) }
-            if !compact {
+            if !compact && entry.kind == .completed {
                 Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
             }
         }

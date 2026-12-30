@@ -130,7 +130,7 @@ struct QuestionLink: View {
     var projectID: String?
 
     var body: some View {
-        let items = store.questions.filter { projectID == nil || $0.pid == projectID }
+        let items = store.inboxQuestions.filter { projectID == nil || $0.pid == projectID }
         let deferred = Set(review?.later ?? [])
         let preferred = review?.preferred(in: projectID)
         let first = items.first { $0.key == preferred } ?? items.first { !deferred.contains($0.key) } ?? items.first
@@ -148,7 +148,7 @@ struct QuestionLink: View {
                     Text("\(items.count)").font(.headline.monospacedDigit()).foregroundStyle(.tint)
                 }.padding(.vertical, 5)
             }.accessibilityIdentifier("questions.open")
-        } else if let drafts = review?.recoverable(in: projectID, excluding: items, store: store), !drafts.isEmpty {
+        } else if let drafts = review?.recoverable(in: projectID, excluding: store.questions, store: store), !drafts.isEmpty {
             NavigationLink(value: PhoneRoute.questions(projectID)) {
                 Label("查看保留的答复草稿（\(drafts.count)）", systemImage: "doc.text")
             }.accessibilityIdentifier("questions.drafts")
@@ -175,11 +175,11 @@ struct QuestionInbox: View {
     var initialQuestion: QuestionKey? = nil
 
     var body: some View {
-        let items = store.questions.filter { projectID == nil || $0.pid == projectID }
+        let items = store.inboxQuestions.filter { projectID == nil || $0.pid == projectID }
         let byKey = Dictionary(uniqueKeysWithValues: items.map { ($0.key, $0) })
         let active = queue.active.compactMap { byKey[$0] }
         let later = queue.later.compactMap { byKey[$0] }
-        let drafts = review?.recoverable(in: projectID, excluding: items, store: store) ?? []
+        let drafts = review?.recoverable(in: projectID, excluding: store.questions, store: store) ?? []
         List {
             SyncIssueRow()
             if missing {
@@ -277,6 +277,16 @@ struct QuestionInbox: View {
             }
         }
         .toolbar {
+            if let key = queue.current, let current = byKey[key],
+                let entry = store.reminders(for: current.sid).first(where: { $0.question == current })
+            {
+                let pairing = store.draftSession
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("忽略") { store.setIgnored(true, entry: entry, pairing: pairing) }
+                        .accessibilityHint("仅隐藏这条提醒，保留答复草稿")
+                        .accessibilityIdentifier("question.ignore")
+                }
+            }
             if items.count > 1 {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
